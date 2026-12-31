@@ -79,6 +79,7 @@ pub fn show_editor_view(
     find_bar: &mut FindBarState,
     font_size: f32,
     editor_focus_id: Id,
+    request_focus: bool,
 ) -> EditorViewOutput {
     let mut output = EditorViewOutput {
         save_requested: false,
@@ -99,7 +100,8 @@ pub fn show_editor_view(
     }
 
     let avail = ui.available_size().max(egui::vec2(64.0, 64.0));
-    let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+    let (_, rect) = ui.allocate_space(avail);
+    let response = ui.interact(rect, editor_focus_id, Sense::click_and_drag());
 
     // Sync SweetEditor viewport whenever size changes
     let vp_w = rect.width().round().max(1.0) as i32;
@@ -110,16 +112,42 @@ pub fn show_editor_view(
         tab.render_model = None;
     }
 
-    if response.clicked() || response.drag_started() || response.secondary_clicked() {
-        ui.memory_mut(|m| m.request_focus(editor_focus_id));
+    if (request_focus
+        || response.clicked()
+        || response.drag_started()
+        || response.secondary_clicked()
+        || response.is_pointer_button_down_on())
+        && !response.has_focus()
+    {
+        response.request_focus();
+        tab.cursor_blink_epoch = Instant::now();
+    } else if response.gained_focus() {
+        tab.cursor_blink_epoch = Instant::now();
     }
 
-    let has_focus = ui.memory(|m| m.has_focus(editor_focus_id));
+    let has_focus = response.has_focus();
+    if has_focus {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                editor_focus_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+    }
     let mut needs_rebuild = tab.render_model.is_none();
 
     // Pointer / Mouse / Wheel forwarding to SweetEditor
     let modifiers = ui.input(|i| map_modifiers(i.modifiers));
-    if response.hovered() || response.dragged() || response.clicked() || response.secondary_clicked()
+    if response.hovered()
+        || response.dragged()
+        || response.clicked()
+        || response.secondary_clicked()
+        || response.is_pointer_button_down_on()
     {
         let events = ui.input(|i| i.events.clone());
         for ev in &events {
@@ -345,11 +373,14 @@ pub fn show_editor_view(
                 rect.min + egui::vec2(cx, cy),
                 egui::vec2(2.0, ch.max(line_height)),
             );
+            let to_global = ctx
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default();
             ctx.output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
                     purpose: egui::IMEPurpose::Normal,
-                    rect,
-                    cursor_rect: caret_rect,
+                    rect: to_global * rect,
+                    cursor_rect: to_global * caret_rect,
                     should_interrupt_composition: false,
                 });
             });
@@ -842,5 +873,271 @@ fn map_special_key(key: Key) -> Option<KeyCode> {
         Key::ArrowDown => Some(KeyCode::Down),
         Key::Delete => Some(KeyCode::Delete),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sweeteditor::{Document, Editor, EditorOptions};
+
+    fn make_test_tab(ctx: &egui::Context, initial_text: &str) -> EditorTab {
+        let mut measurer = EguiTextMeasurer::new(ctx, 14.0);
+        let mut editor = Editor::new(&EditorOptions::default(), &mut measurer);
+        let doc = Document::from_utf8(initial_text);
+        editor.set_document(doc, &mut measurer).unwrap();
+        EditorTab {
+            path: "/srv/test.rs".to_string(),
+            title: "test.rs".to_string(),
+            language: None,
+            editor,
+            render_model: None,
+            dirty: false,
+            saving: false,
+            needs_highlight: false,
+            last_edit_at: None,
+            last_viewport: (0, 0),
+            ime_preedit: String::new(),
+            cursor_blink_epoch: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn editor_view_retains_focus_and_accepts_text_and_ime_across_frames() {
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_real_editor_canvas");
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 420.0));
+        let mut tab = make_test_tab(&ctx, "");
+        let mut find_bar = FindBarState::default();
+
+        let run_frame = |tab: &mut EditorTab,
+                         find_bar: &mut FindBarState,
+                         raw_input: egui::RawInput,
+                         request_focus: bool|
+         -> (bool, bool) {
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                egui::Panel::top("test_tab_strip").show(ui, |ui| {
+                    let _ = ui.button("test.rs");
+                });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show_editor_view(ui, tab, find_bar, 14.0, focus_id, request_focus);
+                });
+            });
+            let ime_enabled = out.platform_output.ime.is_some();
+            out.textures_delta.clear();
+            let focused = ctx.memory(|m| m.has_focus(focus_id));
+            (focused, ime_enabled)
+        };
+
+        // Frame 1: initial layout
+        let (focused, _) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!focused);
+
+        // Frame 2: pointer down inside editor canvas -> immediately gains focus & enables IME
+        let (focused, ime_enabled) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(150.0, 150.0)),
+                    Event::PointerButton {
+                        pos: Pos2::new(150.0, 150.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "editor should focus on pointer down");
+        assert!(ime_enabled, "editor should expose IMEOutput while focused");
+
+        // Frame 3: pointer release -> focus MUST persist (not cleared by dead-man's-switch)
+        let (focused, ime_enabled) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![Event::PointerButton {
+                    pos: Pos2::new(150.0, 150.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "editor must retain focus on pointer release");
+        assert!(ime_enabled);
+
+        // Frame 4: idle repaint frame -> focus MUST persist
+        let (focused, _) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "editor must retain focus across idle repaints");
+
+        // Frame 5: type ASCII + Enter + Tab + Chinese IME commit
+        let (focused, _) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::Text("hello_yare".to_string()),
+                    Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Ime(ImeEvent::Commit("你好".to_string())),
+                ],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "editor must keep focus during typing and Tab");
+        assert!(tab.dirty, "editor tab should be marked dirty after typing");
+        let content = tab.editor.document().unwrap().text_utf8();
+        assert!(
+            content.contains("hello_yare") && content.contains('\n') && content.contains("你好"),
+            "unexpected SweetEditor content: {content:?}"
+        );
+
+        // Frame 6: Escape and Arrow keys must NOT release focus
+        let (focused, _) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Key {
+                        key: Key::ArrowLeft,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "Escape/Arrows must keep editor focused");
+
+        // Frame 7: clicking outside (top strip) without request_focus surrenders focus
+        let _ = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(20.0, 10.0)),
+                    Event::PointerButton {
+                        pos: Pos2::new(20.0, 10.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            false,
+        );
+        let (focused, _) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![Event::PointerButton {
+                    pos: Pos2::new(20.0, 10.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!focused, "clicking outside should surrender editor focus");
+
+        // Frame 8: clicking top tab bar with request_focus=true must NOT immediately surrender focus
+        let _ = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![Event::PointerButton {
+                    pos: Pos2::new(20.0, 10.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            false,
+        );
+        let (focused, _) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![Event::PointerButton {
+                    pos: Pos2::new(20.0, 10.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(
+            focused,
+            "programmatic focus on tab switch must survive same-frame click outside"
+        );
+        let (focused, _) = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "programmatic focus must persist into next frame");
     }
 }

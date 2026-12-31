@@ -42,7 +42,7 @@ pub enum PtyEvent {
 }
 
 #[derive(Debug)]
-pub(crate) enum PtyCommand {
+pub enum PtyCommand {
     Input(Vec<u8>),
     Resize { cols: u32, rows: u32 },
     Close,
@@ -54,6 +54,12 @@ pub struct PtyWriter {
 }
 
 impl PtyWriter {
+    /// Creates an in-memory `(PtyWriter, Receiver<PtyCommand>)` pair (useful for tests/adapters).
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<PtyCommand>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, rx)
+    }
+
     pub fn write_bytes(&self, data: Vec<u8>) -> Result<(), String> {
         self.tx
             .send(PtyCommand::Input(data))

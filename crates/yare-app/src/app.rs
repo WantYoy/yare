@@ -58,6 +58,8 @@ pub struct YareApp {
 
     editor_focus_id: Id,
     terminal_focus_id: Id,
+    pending_editor_focus: bool,
+    pending_terminal_focus: bool,
 }
 
 impl YareApp {
@@ -116,6 +118,8 @@ impl YareApp {
             toast: None,
             editor_focus_id: Id::unique("yare_sweeteditor_canvas"),
             terminal_focus_id: Id::unique("yare_remote_terminal_canvas"),
+            pending_editor_focus: false,
+            pending_terminal_focus: false,
         }
     }
 
@@ -288,8 +292,7 @@ impl YareApp {
     fn request_open_file(&mut self, entry: RemoteEntry) {
         if let Some(existing_idx) = self.tabs.iter().position(|t| t.path == entry.path) {
             self.active_tab = Some(existing_idx);
-            self.egui_ctx
-                .memory_mut(|m| m.request_focus(self.editor_focus_id));
+            self.pending_editor_focus = true;
             return;
         }
         if entry.size > MAX_DIRECT_OPEN_BYTES {
@@ -423,8 +426,8 @@ impl YareApp {
         {
             let line = format!("{cmd}\n");
             let _ = term.writer.write_bytes(line.into_bytes());
-            self.egui_ctx
-                .memory_mut(|m| m.request_focus(self.terminal_focus_id));
+            self.pending_terminal_focus = true;
+            self.egui_ctx.request_repaint();
             return;
         }
         // No running terminal yet: open one in remote project root and execute command immediately.
@@ -487,8 +490,7 @@ impl YareApp {
             cursor_blink_epoch: Instant::now(),
         });
         self.active_tab = Some(self.tabs.len() - 1);
-        self.egui_ctx
-            .memory_mut(|m| m.request_focus(self.editor_focus_id));
+        self.pending_editor_focus = true;
     }
 
     fn drain_events(&mut self) {
@@ -593,6 +595,7 @@ impl YareApp {
                     let term = TerminalTab::new(id, title, writer.clone(), 100, 24);
                     self.terminals.push(term);
                     self.active_terminal = Some(self.terminals.len() - 1);
+                    self.pending_terminal_focus = true;
                     if let Some(cmd) = initial_command {
                         let _ = writer.write_bytes(format!("{cmd}\n").into_bytes());
                     }
@@ -1022,12 +1025,15 @@ impl eframe::App for YareApp {
                         .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE)),
                 )
                 .show(ui, |ui| {
+                    let request_terminal_focus = self.active_terminal.is_some()
+                        && std::mem::take(&mut self.pending_terminal_focus);
                     if let Some(act) = show_terminal_panel(
                         ui,
                         &mut self.terminals,
                         self.active_terminal,
                         self.connection_info.is_some(),
                         self.terminal_focus_id,
+                        request_terminal_focus,
                     ) {
                         match act {
                             TerminalPanelAction::NewTerminal => {
@@ -1040,7 +1046,8 @@ impl eframe::App for YareApp {
                             }
                             TerminalPanelAction::SelectTerminal(idx) => {
                                 self.active_terminal = Some(idx);
-                                ctx.memory_mut(|m| m.request_focus(self.terminal_focus_id));
+                                self.pending_terminal_focus = true;
+                                ctx.request_repaint();
                             }
                             TerminalPanelAction::CloseTerminal(idx) => {
                                 if idx < self.terminals.len() {
@@ -1069,7 +1076,7 @@ impl eframe::App for YareApp {
                     match tab_action {
                         TabBarAction::Select(idx) => {
                             self.active_tab = Some(idx);
-                            ctx.memory_mut(|m| m.request_focus(self.editor_focus_id));
+                            self.pending_editor_focus = true;
                         }
                         TabBarAction::Close(idx) => {
                             if self.tabs.get(idx).is_some_and(|t| t.dirty) {
@@ -1086,12 +1093,14 @@ impl eframe::App for YareApp {
 
                 if let Some(active_idx) = self.active_tab.filter(|&i| i < self.tabs.len()) {
                     let font_size = self.config.editor.font_size;
+                    let request_editor_focus = std::mem::take(&mut self.pending_editor_focus);
                     let ev_out = show_editor_view(
                         ui,
                         &mut self.tabs[active_idx],
                         &mut self.find_bar,
                         font_size,
                         self.editor_focus_id,
+                        request_editor_focus,
                     );
                     if ev_out.save_requested {
                         self.request_save_tab(active_idx);

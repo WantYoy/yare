@@ -15,8 +15,8 @@ pub use relay::{
 };
 pub use ssh::{HostKeyVerifier, SshBackend};
 pub use types::{
-    ConnectionInfo, EntryKind, ExecOutput, HostKeyDecision, HostKeyPrompt, PtyEvent, PtySession,
-    PtyWriter, RemoteEntry, join_remote_path, parent_remote_path, remote_file_name,
+    ConnectionInfo, EntryKind, ExecOutput, HostKeyDecision, HostKeyPrompt, PtyCommand, PtyEvent,
+    PtySession, PtyWriter, RemoteEntry, join_remote_path, parent_remote_path, remote_file_name,
 };
 pub use yare_protocol::MachineInfo;
 

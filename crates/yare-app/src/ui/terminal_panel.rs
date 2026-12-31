@@ -1,6 +1,6 @@
 use std::num::NonZeroU16;
 
-use egui::{Color32, Event, FontId, Id, Key, Modifiers, Pos2, Rect, RichText, Sense, Vec2};
+use egui::{Color32, Event, FontId, Id, ImeEvent, Key, Modifiers, Pos2, Rect, RichText, Sense, Vec2};
 
 use crate::state::TerminalTab;
 use crate::ui::theme;
@@ -18,6 +18,7 @@ pub fn show_terminal_panel(
     active: Option<usize>,
     connected: bool,
     terminal_focus_id: Id,
+    request_focus: bool,
 ) -> Option<TerminalPanelAction> {
     let mut action = None;
 
@@ -80,12 +81,30 @@ pub fn show_terminal_panel(
 
     let term = &mut terminals[active_idx];
     let avail = ui.available_size().max(Vec2::new(64.0, 48.0));
-    let (rect, response) = ui.allocate_exact_size(avail, Sense::click());
+    let (_, rect) = ui.allocate_space(avail);
+    let response = ui.interact(rect, terminal_focus_id, Sense::click());
 
-    if response.clicked() {
-        ui.memory_mut(|m| m.request_focus(terminal_focus_id));
+    let should_focus = request_focus
+        || matches!(action, Some(TerminalPanelAction::SelectTerminal(_)))
+        || response.clicked()
+        || response.is_pointer_button_down_on();
+    if should_focus && !response.has_focus() {
+        response.request_focus();
     }
-    let has_focus = ui.memory(|m| m.has_focus(terminal_focus_id));
+    let has_focus = response.has_focus();
+    if has_focus {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                terminal_focus_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+    }
 
     let font_size = 13.5f32;
     let font_id = FontId::monospace(font_size);
@@ -143,6 +162,13 @@ pub fn show_terminal_panel(
                 }
                 Event::Text(text) => {
                     if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
+                        term.scrollback_offset = 0;
+                        term.parser.screen_mut().set_scrollback(0);
+                        let _ = term.writer.write_bytes(text.into_bytes());
+                    }
+                }
+                Event::Ime(ImeEvent::Commit(text)) => {
+                    if !text.is_empty() {
                         term.scrollback_offset = 0;
                         term.parser.screen_mut().set_scrollback(0);
                         let _ = term.writer.write_bytes(text.into_bytes());
@@ -245,7 +271,7 @@ pub fn show_terminal_panel(
         }
     }
 
-    // Subtle focus indicator border
+    // Subtle focus indicator border + IME candidate area tracking
     if has_focus {
         painter.rect_stroke(
             rect.shrink(0.5),
@@ -253,6 +279,27 @@ pub fn show_terminal_panel(
             egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x7A, 0xA2, 0xF7, 0x70)),
             egui::StrokeKind::Inside,
         );
+        if !term.exited {
+            let cursor_rect = Rect::from_min_size(
+                Pos2::new(
+                    origin.x + f32::from(cur_col) * cell_w,
+                    origin.y + f32::from(cur_row) * cell_h,
+                ),
+                Vec2::new(cell_w, cell_h),
+            );
+            let to_global = ui
+                .ctx()
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default();
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect: to_global * rect,
+                    cursor_rect: to_global * cursor_rect,
+                    should_interrupt_composition: false,
+                });
+            });
+        }
     }
 
     action
@@ -415,5 +462,199 @@ mod tests {
             vt100_color_to_color32(cell.fgcolor(), true),
             theme::ACCENT_GREEN
         );
+    }
+
+    #[test]
+    fn terminal_panel_retains_focus_and_forwards_keys_across_frames() {
+        use yare_remote::{PtyCommand, PtyWriter};
+
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_real_terminal_canvas");
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+
+        let (writer, mut rx) = PtyWriter::channel();
+        let mut terminals = vec![TerminalTab::new(1, "Shell #1".to_string(), writer, 80, 24)];
+
+        let mut run_frame = |raw_input: egui::RawInput, request_focus: bool| -> (bool, bool) {
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                egui::Panel::bottom("test_term_panel")
+                    .exact_size(200.0)
+                    .show(ui, |ui| {
+                        show_terminal_panel(
+                            ui,
+                            &mut terminals,
+                            Some(0),
+                            true,
+                            focus_id,
+                            request_focus,
+                        );
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = ui.button("Outside");
+                });
+            });
+            let ime_enabled = out.platform_output.ime.is_some();
+            out.textures_delta.clear();
+            let focused = ctx.memory(|m| m.has_focus(focus_id));
+            (focused, ime_enabled)
+        };
+
+        // Frame 1: initial layout pass
+        let (focused, _) = run_frame(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!focused);
+
+        // Drain initial resize command
+        while rx.try_recv().is_ok() {}
+
+        // Frame 2: pointer down inside bottom terminal panel (y=280 is well inside bottom 200px)
+        let (focused, ime_enabled) = run_frame(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(120.0, 280.0)),
+                    Event::PointerButton {
+                        pos: Pos2::new(120.0, 280.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "terminal should gain focus on pointer down");
+        assert!(ime_enabled, "terminal should expose IMEOutput while focused");
+
+        // Frame 3: pointer release -> focus MUST persist (not cleared by dead-man's-switch!)
+        let (focused, ime_enabled) = run_frame(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![Event::PointerButton {
+                    pos: Pos2::new(120.0, 280.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "terminal must retain focus on pointer release");
+        assert!(ime_enabled);
+
+        // Frame 4: idle repaint frame -> focus MUST still persist
+        let (focused, _) = run_frame(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "terminal must retain focus across idle repaints");
+
+        // Frame 5: ASCII text + Tab + Enter + Chinese IME commit forwarded to PTY
+        let (focused, _) = run_frame(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::Text("echo hi".to_string()),
+                    Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Ime(ImeEvent::Commit("测试".to_string())),
+                ],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "terminal must keep focus during typing and Tab");
+
+        // Frame 6: Escape + ArrowUp stay focused and send VT100 sequences
+        let (focused, _) = run_frame(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Key {
+                        key: Key::ArrowUp,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(focused, "Escape/Arrows must keep terminal focused");
+
+        let mut sent = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let PtyCommand::Input(bytes) = cmd {
+                sent.extend_from_slice(&bytes);
+            }
+        }
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"echo hi\t\r");
+        expected.extend_from_slice("测试".as_bytes());
+        expected.extend_from_slice(b"\x1b\x1b[A");
+        assert_eq!(sent, expected);
+
+        // Frame 7: clicking outside (top CentralPanel) surrenders focus cleanly
+        let _ = run_frame(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(40.0, 20.0)),
+                    Event::PointerButton {
+                        pos: Pos2::new(40.0, 20.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            false,
+        );
+        let (focused, _) = run_frame(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![Event::PointerButton {
+                    pos: Pos2::new(40.0, 20.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(!focused, "clicking outside should surrender terminal focus");
     }
 }
