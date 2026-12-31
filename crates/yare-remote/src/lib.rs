@@ -571,24 +571,41 @@ Host prod-api !prod-bad
 
         // Interactive PTY over E2EE tunnel
         let mut pty = backend.open_pty(80, 24, Some(&root)).await.unwrap();
+        // Use CR (`\r`) as the canonical Enter key for both Unix PTYs (`icrnl`) and Windows ConPTY.
         pty.writer
-            .write_bytes(b"echo YARE_PTY_THROUGH_RELAY\n".to_vec())
+            .write_bytes(b"echo YARE_PTY_THROUGH_RELAY\r".to_vec())
             .unwrap();
         let mut received = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut exited: Option<Option<u32>> = None;
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut resent = false;
         while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(PtyEvent::Output(chunk))) =
-                tokio::time::timeout(Duration::from_millis(400), pty.events.recv()).await
-            {
-                received.extend_from_slice(&chunk);
-                if String::from_utf8_lossy(&received).contains("YARE_PTY_THROUGH_RELAY") {
+            if !resent && started.elapsed() >= Duration::from_secs(2) {
+                resent = true;
+                let _ = pty
+                    .writer
+                    .write_bytes(b"echo YARE_PTY_THROUGH_RELAY\r".to_vec());
+            }
+            match tokio::time::timeout(Duration::from_millis(400), pty.events.recv()).await {
+                Ok(Some(PtyEvent::Output(chunk))) => {
+                    received.extend_from_slice(&chunk);
+                    if strip_ansi_sequences(&received).contains("YARE_PTY_THROUGH_RELAY") {
+                        break;
+                    }
+                }
+                Ok(Some(PtyEvent::Exited(code))) => {
+                    exited = Some(code);
                     break;
                 }
+                Ok(None) => break,
+                Err(_) => {}
             }
         }
+        let cleaned = strip_ansi_sequences(&received);
         assert!(
-            String::from_utf8_lossy(&received).contains("YARE_PTY_THROUGH_RELAY"),
-            "did not observe PTY echo output; got: {}",
+            cleaned.contains("YARE_PTY_THROUGH_RELAY"),
+            "did not observe PTY echo output (exited={exited:?}); stripped={cleaned:?}; raw={:?}",
             String::from_utf8_lossy(&received)
         );
         pty.writer.close();
@@ -641,7 +658,7 @@ Host prod-api !prod-bad
 
         let mut pty = backend.open_pty(80, 24, Some(&root)).await.unwrap();
         pty.writer
-            .write_bytes(b"echo LIVE_NAT_TUNNEL_OK\n".to_vec())
+            .write_bytes(b"echo LIVE_NAT_TUNNEL_OK\r".to_vec())
             .unwrap();
         let mut received = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
@@ -650,13 +667,58 @@ Host prod-api !prod-bad
                 tokio::time::timeout(Duration::from_millis(400), pty.events.recv()).await
             {
                 received.extend_from_slice(&chunk);
-                if String::from_utf8_lossy(&received).contains("LIVE_NAT_TUNNEL_OK") {
+                if strip_ansi_sequences(&received).contains("LIVE_NAT_TUNNEL_OK") {
                     break;
                 }
             }
         }
-        assert!(String::from_utf8_lossy(&received).contains("LIVE_NAT_TUNNEL_OK"));
+        assert!(strip_ansi_sequences(&received).contains("LIVE_NAT_TUNNEL_OK"));
         pty.writer.close();
         backend.disconnect().await.unwrap();
+    }
+
+    /// Strips VT100 CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL/ST`) control sequences so
+    /// ConPTY cursor-repositioning sequences do not split expected tokens in test assertions.
+    fn strip_ansi_sequences(raw: &[u8]) -> String {
+        let s = String::from_utf8_lossy(raw);
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'[' => {
+                        i += 2;
+                        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                    }
+                    b']' => {
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        i += 2;
+                    }
+                }
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
     }
 }

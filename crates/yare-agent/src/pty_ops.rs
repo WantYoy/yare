@@ -1,5 +1,9 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::sync::Condvar;
+#[cfg(windows)]
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -8,7 +12,7 @@ use yare_protocol::AgentFrame;
 
 pub struct LocalPty {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
 }
 
@@ -46,10 +50,17 @@ impl LocalPty {
             .master
             .try_clone_reader()
             .context("failed to clone PTY reader")?;
-        let writer = pair
-            .master
-            .take_writer()
-            .context("failed to acquire PTY writer")?;
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .context("failed to acquire PTY writer")?,
+        ));
+        #[cfg(windows)]
+        let writer_for_reader = Arc::clone(&writer);
+        #[cfg(windows)]
+        let conpty_ready = Arc::new((Mutex::new(false), Condvar::new()));
+        #[cfg(windows)]
+        let conpty_ready_for_reader = Arc::clone(&conpty_ready);
 
         let child_arc: Arc<Mutex<Box<dyn Child + Send + Sync>>> = Arc::new(Mutex::new(child));
         let child_for_thread = Arc::clone(&child_arc);
@@ -58,14 +69,42 @@ impl LocalPty {
             .name(format!("yare-pty-{pty_id}"))
             .spawn(move || {
                 let mut buf = [0u8; 4096];
+                #[cfg(windows)]
+                let mut dsr_state = 0usize;
+                #[cfg(windows)]
+                let mut signaled_ready = false;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            let chunk = &buf[..n];
+                            #[cfg(windows)]
+                            {
+                                // portable-pty enables PSEUDOCONSOLE_INHERIT_CURSOR on Windows,
+                                // which makes ConHost emit ESC[6n and block child output until
+                                // the host replies with ESC[<row>;<col>R.
+                                let queries = count_dsr_cursor_queries(&mut dsr_state, chunk);
+                                if queries > 0
+                                    && let Ok(mut w) = writer_for_reader.lock()
+                                {
+                                    for _ in 0..queries {
+                                        let _ = w.write_all(b"\x1b[1;1R");
+                                    }
+                                    let _ = w.flush();
+                                }
+                                if !signaled_ready && (queries > 0 || dsr_state == 0) {
+                                    signaled_ready = true;
+                                    let (lock, cvar) = &*conpty_ready_for_reader;
+                                    if let Ok(mut ready) = lock.lock() {
+                                        *ready = true;
+                                        cvar.notify_all();
+                                    }
+                                }
+                            }
                             if out_tx
                                 .send(AgentFrame::PtyOutput {
                                     pty_id,
-                                    data: buf[..n].to_vec(),
+                                    data: chunk.to_vec(),
                                 })
                                 .is_err()
                             {
@@ -73,6 +112,14 @@ impl LocalPty {
                             }
                         }
                         Err(_) => break,
+                    }
+                }
+                #[cfg(windows)]
+                if !signaled_ready {
+                    let (lock, cvar) = &*conpty_ready_for_reader;
+                    if let Ok(mut ready) = lock.lock() {
+                        *ready = true;
+                        cvar.notify_all();
                     }
                 }
                 let exit_code = child_for_thread
@@ -84,9 +131,19 @@ impl LocalPty {
             })
             .context("failed to spawn PTY reader thread")?;
 
+        // Give Windows ConPTY a brief moment to complete its initial ESC[6n -> ESC[1;1R
+        // handshake before returning so subsequent client PtyInput cannot race ahead of it.
+        #[cfg(windows)]
+        {
+            let (lock, cvar) = &*conpty_ready;
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |ready| !*ready);
+            }
+        }
+
         Ok(Self {
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer,
             child: child_arc,
         })
     }
@@ -141,7 +198,31 @@ fn default_shell_command() -> CommandBuilder {
 
 #[cfg(windows)]
 fn default_shell_command() -> CommandBuilder {
-    CommandBuilder::new("powershell.exe")
+    // Use the system default command processor (COMSPEC / cmd.exe) for fast startup and clean
+    // ConPTY rendering; users can still invoke powershell/pwsh interactively inside the session.
+    CommandBuilder::new_default_prog()
+}
+
+/// Counts occurrences of VT100 Device Status Report cursor-position queries (`ESC [ 6 n`)
+/// across arbitrarily chunked byte streams.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn count_dsr_cursor_queries(state: &mut usize, bytes: &[u8]) -> usize {
+    const PATTERN: &[u8] = b"\x1b[6n";
+    let mut hits = 0usize;
+    for &b in bytes {
+        if b == PATTERN[*state] {
+            *state += 1;
+            if *state == PATTERN.len() {
+                hits += 1;
+                *state = 0;
+            }
+        } else if b == PATTERN[0] {
+            *state = 1;
+        } else {
+            *state = 0;
+        }
+    }
+    hits
 }
 
 pub async fn exec_command(
@@ -172,4 +253,18 @@ pub async fn exec_command(
         .with_context(|| format!("failed to execute `{command}`"))?;
     let code = out.status.code().and_then(|c| u32::try_from(c).ok());
     Ok((out.stdout, out.stderr, code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_dsr_cursor_queries_across_chunks() {
+        let mut st = 0;
+        assert_eq!(count_dsr_cursor_queries(&mut st, b"hello \x1b["), 0);
+        assert_eq!(count_dsr_cursor_queries(&mut st, b"6n world\x1b[6n"), 2);
+        assert_eq!(count_dsr_cursor_queries(&mut st, b"\x1b\x1b[6n"), 1);
+        assert_eq!(count_dsr_cursor_queries(&mut st, b"\x1b[5n"), 0);
+    }
 }

@@ -255,8 +255,13 @@ fn map_rpc_entry(e: RpcRemoteEntry) -> RemoteEntry {
     }
 }
 
+enum PtySlot {
+    Buffered(Vec<PtyEvent>),
+    Active(mpsc::UnboundedSender<PtyEvent>),
+}
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<RpcResponse, String>>>>>;
-type PtyMap = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<PtyEvent>>>>;
+type PtyMap = Arc<Mutex<HashMap<u64, PtySlot>>>;
 
 /// End-to-End Encrypted Relay implementation of `RemoteBackend`.
 /// Connects to a NAT / no-public-IP cloud computer running `yare-agent` through `yare-relay`.
@@ -378,13 +383,40 @@ impl RelayBackend {
                                 }
                             }
                             AgentFrame::PtyOutput { pty_id, data } => {
-                                if let Some(tx) = ptys_reader.lock().await.get(&pty_id) {
-                                    let _ = tx.send(PtyEvent::Output(data));
+                                let mut map = ptys_reader.lock().await;
+                                match map.get_mut(&pty_id) {
+                                    Some(PtySlot::Active(tx)) => {
+                                        let _ = tx.send(PtyEvent::Output(data));
+                                    }
+                                    Some(PtySlot::Buffered(buf)) => {
+                                        if buf.len() < 256 {
+                                            buf.push(PtyEvent::Output(data));
+                                        }
+                                    }
+                                    None => {
+                                        map.insert(
+                                            pty_id,
+                                            PtySlot::Buffered(vec![PtyEvent::Output(data)]),
+                                        );
+                                    }
                                 }
                             }
                             AgentFrame::PtyExited { pty_id, exit_code } => {
-                                if let Some(tx) = ptys_reader.lock().await.remove(&pty_id) {
-                                    let _ = tx.send(PtyEvent::Exited(exit_code));
+                                let mut map = ptys_reader.lock().await;
+                                match map.remove(&pty_id) {
+                                    Some(PtySlot::Active(tx)) => {
+                                        let _ = tx.send(PtyEvent::Exited(exit_code));
+                                    }
+                                    Some(PtySlot::Buffered(mut buf)) => {
+                                        buf.push(PtyEvent::Exited(exit_code));
+                                        map.insert(pty_id, PtySlot::Buffered(buf));
+                                    }
+                                    None => {
+                                        map.insert(
+                                            pty_id,
+                                            PtySlot::Buffered(vec![PtyEvent::Exited(exit_code)]),
+                                        );
+                                    }
                                 }
                             }
                             AgentFrame::Pong => {}
@@ -399,8 +431,10 @@ impl RelayBackend {
             for (_, tx) in pending_reader.lock().await.drain() {
                 let _ = tx.send(Err("relay tunnel disconnected".to_string()));
             }
-            for (_, tx) in ptys_reader.lock().await.drain() {
-                let _ = tx.send(PtyEvent::Exited(None));
+            for (_, slot) in ptys_reader.lock().await.drain() {
+                if let PtySlot::Active(tx) = slot {
+                    let _ = tx.send(PtyEvent::Exited(None));
+                }
             }
         });
 
@@ -586,7 +620,21 @@ impl RemoteBackend for RelayBackend {
         };
 
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        self.ptys.lock().await.insert(pty_id, ev_tx);
+        {
+            let mut map = self.ptys.lock().await;
+            let mut already_exited = false;
+            if let Some(PtySlot::Buffered(early)) = map.remove(&pty_id) {
+                for ev in early {
+                    if matches!(ev, PtyEvent::Exited(_)) {
+                        already_exited = true;
+                    }
+                    let _ = ev_tx.send(ev);
+                }
+            }
+            if !already_exited {
+                map.insert(pty_id, PtySlot::Active(ev_tx));
+            }
+        }
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PtyCommand>();
         let out_tx = self.out_tx.clone();

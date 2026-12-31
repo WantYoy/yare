@@ -424,7 +424,7 @@ impl YareApp {
             && let Some(term) = self.terminals.get_mut(active_idx)
             && !term.exited
         {
-            let line = format!("{cmd}\n");
+            let line = format!("{cmd}\r");
             let _ = term.writer.write_bytes(line.into_bytes());
             self.pending_terminal_focus = true;
             self.egui_ctx.request_repaint();
@@ -597,7 +597,7 @@ impl YareApp {
                     self.active_terminal = Some(self.terminals.len() - 1);
                     self.pending_terminal_focus = true;
                     if let Some(cmd) = initial_command {
-                        let _ = writer.write_bytes(format!("{cmd}\n").into_bytes());
+                        let _ = writer.write_bytes(format!("{cmd}\r").into_bytes());
                     }
                 }
                 AppEvent::TerminalOutput { id, bytes } => {

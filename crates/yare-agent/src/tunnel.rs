@@ -200,15 +200,15 @@ async fn dispatch_rpc(
             let effective_cwd = cwd
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .or(Some(default_root));
-            let pty = Arc::new(LocalPty::spawn(
-                pty_id,
-                cols,
-                rows,
-                effective_cwd,
-                out_tx.clone(),
-            )?);
-            ptys.lock().await.insert(pty_id, pty);
+                .or(Some(default_root))
+                .map(String::from);
+            let pty_out_tx = out_tx.clone();
+            let pty = tokio::task::spawn_blocking(move || {
+                LocalPty::spawn(pty_id, cols, rows, effective_cwd.as_deref(), pty_out_tx)
+            })
+            .await
+            .context("PTY spawn task panicked")??;
+            ptys.lock().await.insert(pty_id, Arc::new(pty));
             Ok(RpcResponse::PtyOpened { pty_id })
         }
         RpcRequest::ExecCommand { command, cwd } => {
