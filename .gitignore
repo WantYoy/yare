@@ -1,0 +1,13 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+*.exe
+*.msi
+*.dll
+*.so
+*.dylib
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

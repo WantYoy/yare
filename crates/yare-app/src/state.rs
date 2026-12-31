@@ -1,0 +1,187 @@
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::time::Instant;
+
+use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState};
+use yare_remote::{
+    ConnectionInfo, HostKeyPrompt, HostProfile, PtyWriter, RemoteBackend, RemoteEntry,
+};
+use yare_syntax::LanguageId;
+
+/// Maximum remote file size opened directly without confirmation (10 MiB).
+pub const MAX_DIRECT_OPEN_BYTES: u64 = 10 * 1024 * 1024;
+
+pub enum AppEvent {
+    HostKeyPrompt(HostKeyPrompt),
+    Connected {
+        backend: Arc<dyn RemoteBackend>,
+        info: ConnectionInfo,
+        root_entries: Vec<RemoteEntry>,
+    },
+    ConnectFailed(String),
+    Disconnected,
+    DirListed {
+        path: String,
+        entries: Vec<RemoteEntry>,
+    },
+    DirListFailed {
+        path: String,
+        error: String,
+    },
+    FileLoaded {
+        path: String,
+        content: String,
+    },
+    FileLoadFailed {
+        path: String,
+        error: String,
+    },
+    FileSaved {
+        path: String,
+    },
+    FileSaveFailed {
+        path: String,
+        error: String,
+    },
+    FsMutationDone {
+        parent_dir: String,
+        message: String,
+    },
+    FsMutationFailed(String),
+    TerminalOpened {
+        id: u64,
+        title: String,
+        writer: PtyWriter,
+        initial_command: Option<String>,
+    },
+    TerminalOutput {
+        id: u64,
+        bytes: Vec<u8>,
+    },
+    TerminalExited {
+        id: u64,
+        exit_code: Option<u32>,
+    },
+    TerminalError(String),
+}
+
+pub struct EditorTab {
+    pub path: String,
+    pub title: String,
+    pub language: Option<LanguageId>,
+    pub editor: Editor,
+    pub render_model: Option<EditorRenderModel>,
+    pub dirty: bool,
+    pub saving: bool,
+    pub needs_highlight: bool,
+    pub last_edit_at: Option<Instant>,
+    pub last_viewport: (i32, i32),
+    pub ime_preedit: String,
+    pub cursor_blink_epoch: Instant,
+}
+
+pub struct TerminalTab {
+    pub id: u64,
+    pub title: String,
+    pub parser: vt100::Parser,
+    pub writer: PtyWriter,
+    pub cols: u16,
+    pub rows: u16,
+    pub exited: bool,
+    pub exit_code: Option<u32>,
+    pub scrollback_offset: usize,
+}
+
+impl TerminalTab {
+    pub fn new(id: u64, title: String, writer: PtyWriter, cols: u16, rows: u16) -> Self {
+        let nz_rows = NonZeroU16::new(rows.max(2)).unwrap();
+        let nz_cols = NonZeroU16::new(cols.max(10)).unwrap();
+        Self {
+            id,
+            title,
+            parser: vt100::Parser::new(nz_rows, nz_cols, 2000),
+            writer,
+            cols: nz_cols.get(),
+            rows: nz_rows.get(),
+            exited: false,
+            exit_code: None,
+            scrollback_offset: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct FileTreeState {
+    pub root_dir: String,
+    pub root_input: String,
+    pub expanded: HashSet<String>,
+    pub loading: HashSet<String>,
+    pub children: HashMap<String, Vec<RemoteEntry>>,
+    pub selected_path: Option<String>,
+    pub pending_dialog: Option<FsDialogState>,
+}
+
+pub enum FsDialogState {
+    NewFile { parent_dir: String, name: String },
+    NewDir { parent_dir: String, name: String },
+    Rename { old_path: String, new_name: String },
+    ConfirmDelete { entry: RemoteEntry },
+}
+
+pub struct ConnectModalState {
+    pub open: bool,
+    pub form: HostProfile,
+    pub auth_is_password: bool,
+    pub password_buf: String,
+    pub passphrase_buf: String,
+    pub connecting: bool,
+    pub error: Option<String>,
+    pub pending_host_key: Option<HostKeyPrompt>,
+}
+
+impl Default for ConnectModalState {
+    fn default() -> Self {
+        let form = HostProfile::default();
+        let auth_is_password = matches!(form.auth, yare_remote::AuthConfig::AskPassword);
+        Self {
+            open: true,
+            form,
+            auth_is_password,
+            password_buf: String::new(),
+            passphrase_buf: String::new(),
+            connecting: false,
+            error: None,
+            pending_host_key: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct FindBarState {
+    pub open: bool,
+    pub show_replace: bool,
+    pub query: String,
+    pub replace_with: String,
+    pub options: SearchOptions,
+    pub last_state: Option<SearchState>,
+    pub request_focus: bool,
+}
+
+#[derive(Default)]
+pub struct QuickRunState {
+    pub open: bool,
+    pub custom_command: String,
+    pub request_focus: bool,
+}
+
+pub struct UnsavedClosePrompt {
+    pub tab_index: usize,
+    pub path: String,
+}
+
+pub struct ToastMessage {
+    pub text: String,
+    pub is_error: bool,
+    pub created_at: Instant,
+}

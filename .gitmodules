@@ -1,0 +1,3 @@
+[submodule "vendor/SweetEditor"]
+	path = vendor/SweetEditor
+	url = https://github.com/FinalScave/SweetEditor.git

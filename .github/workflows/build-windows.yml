@@ -1,0 +1,128 @@
+name: Build & Package yare (Windows + Linux CI)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-check-and-test:
+    name: Linux Check, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with SweetEditor submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux GUI/build system headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            g++ \
+            pkg-config \
+            libx11-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & SSH/SFTP/PTY integration tests
+        run: cargo test --workspace
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  windows-build-and-package:
+    name: Windows MSVC Build & NSIS Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository with SweetEditor submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust stable MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests on Windows MSVC
+        run: cargo test --workspace
+
+      - name: Build release binary (yare.exe)
+        run: cargo build --release -p yare-app
+
+      - name: Package Windows NSIS Installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\yare.exe dist\yare-portable-x86_64.exe
+
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          if (-not $makensis) {
+            $defaultNsis = "C:\Program Files (x86)\NSIS\makensis.exe"
+            if (Test-Path $defaultNsis) {
+              $makensis = $defaultNsis
+            } else {
+              choco install nsis -y
+              $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+            }
+          } else {
+            $makensis = $makensis.Source
+          }
+
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $env:GITHUB_REF_NAME.TrimStart("v")
+          } else {
+            "0.1.0"
+          }
+
+          & $makensis "/DVERSION=$version" packaging\windows\yare.nsi
+
+          Get-FileHash dist\yare-setup-x86_64.exe, dist\yare-portable-x86_64.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content -Encoding Ascii dist\SHA256SUMS.txt
+
+          Get-ChildItem dist
+
+      - name: Upload Windows Installer & Binary Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yare-windows-x86_64
+          path: |
+            dist/yare-setup-x86_64.exe
+            dist/yare-portable-x86_64.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/yare-setup-x86_64.exe
+            dist/yare-portable-x86_64.exe
+            dist/SHA256SUMS.txt

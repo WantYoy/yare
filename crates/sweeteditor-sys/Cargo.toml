@@ -1,0 +1,9 @@
+[package]
+name = "sweeteditor-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "sweeteditor_static"
+
+[build-dependencies]
+cmake = "0.1"

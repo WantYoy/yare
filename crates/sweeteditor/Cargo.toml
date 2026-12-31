@@ -1,0 +1,9 @@
+[package]
+name = "sweeteditor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sweeteditor-sys = { path = "../sweeteditor-sys" }
+thiserror.workspace = true
