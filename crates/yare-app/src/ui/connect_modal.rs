@@ -92,7 +92,7 @@ pub fn show_connect_modal(
                                     RichText::new("Trust & Save to known_hosts")
                                         .color(Color32::WHITE),
                                 )
-                                .fill(Color32::from_rgb(0x2F, 0x6B, 0x48)),
+                                .fill(theme::ACCENT_REMOTE),
                             )
                             .clicked()
                     {
@@ -403,7 +403,7 @@ fn show_ssh_tab(
                     })
                     .color(Color32::WHITE),
                 )
-                .fill(Color32::from_rgb(0x36, 0x52, 0x8F));
+                .fill(theme::ACCENT_BLUE);
 
                 let can_connect = !state.connecting
                     && !state.form.host.trim().is_empty()
@@ -495,7 +495,7 @@ fn show_relay_tab(
                         })
                         .color(Color32::WHITE),
                     )
-                    .fill(Color32::from_rgb(0x36, 0x52, 0x8F)),
+                    .fill(theme::ACCENT_BLUE),
                 )
                 .clicked()
             {
@@ -611,7 +611,7 @@ fn show_relay_tab(
                                                         })
                                                         .color(Color32::WHITE),
                                                     )
-                                                    .fill(Color32::from_rgb(0x2F, 0x6B, 0x48)),
+                                                    .fill(theme::ACCENT_REMOTE),
                                                 )
                                                 .clicked()
                                             {

@@ -1,7 +1,8 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, Id, Key, RichText, Window};
+use egui::{Align2, Color32, CornerRadius, Id, Key, RichText, Stroke, Vec2, Window};
 use sweeteditor::{
     AutoIndentMode, CurrentLineRenderMode, Document, Editor, EditorOptions, FoldArrowMode,
     ScrollbarConfig, SpanLayer, WrapMode,
@@ -16,10 +17,14 @@ use yare_remote::{
 };
 use yare_syntax::{LanguageId, SyntaxEngine, dark_syntax_styles};
 
+use crate::dialogs::{self, DialogOutcome};
+use crate::local_fs;
 use crate::state::{
-    AppEvent, ConnectModalState, EditorTab, FileTreeState, FindBarState, MAX_DIRECT_OPEN_BYTES,
-    QuickRunState, TerminalTab, ToastMessage, UnsavedClosePrompt,
+    AppEvent, ConnectModalState, DialogKind, EditorTab, ExplorerMode, FileTreeState, FindBarState,
+    MAX_DIRECT_OPEN_BYTES, PathPromptState, QuickRunState, TabSource, TerminalTab, ToastMessage,
+    UnsavedClosePrompt,
 };
+use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
 use crate::ui::editor_view::{EguiTextMeasurer, show_editor_view};
 use crate::ui::file_tree::{FileTreeAction, show_file_tree};
@@ -41,18 +46,23 @@ pub struct YareApp {
     connection_info: Option<ConnectionInfo>,
 
     syntax: SyntaxEngine,
-    file_tree: FileTreeState,
+    explorer_mode: ExplorerMode,
+    local_tree: FileTreeState,
+    remote_tree: FileTreeState,
     tabs: Vec<EditorTab>,
     active_tab: Option<usize>,
+    next_untitled_id: u64,
     terminals: Vec<TerminalTab>,
     active_terminal: Option<usize>,
     next_terminal_id: u64,
 
     sidebar_visible: bool,
     terminal_visible: bool,
+    settings_open: bool,
     connect_modal: ConnectModalState,
     find_bar: FindBarState,
     quick_run: QuickRunState,
+    path_prompt: Option<PathPromptState>,
     unsaved_prompt: Option<UnsavedClosePrompt>,
     toast: Option<ToastMessage>,
 
@@ -63,7 +73,7 @@ pub struct YareApp {
 }
 
 impl YareApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup_paths: Vec<PathBuf>) -> Self {
         crate::fonts::configure_fonts(&cc.egui_ctx);
         theme::apply_egui_theme(&cc.egui_ctx);
 
@@ -93,7 +103,7 @@ impl YareApp {
             connect_modal.mode = crate::state::ConnectMode::RelayTunnel;
         }
 
-        Self {
+        let mut app = Self {
             rt,
             egui_ctx: cc.egui_ctx.clone(),
             event_tx,
@@ -103,24 +113,36 @@ impl YareApp {
             backend: None,
             connection_info: None,
             syntax: SyntaxEngine::new(),
-            file_tree: FileTreeState::default(),
+            explorer_mode: ExplorerMode::Local,
+            local_tree: FileTreeState::default(),
+            remote_tree: FileTreeState::default(),
             tabs: Vec::new(),
             active_tab: None,
+            next_untitled_id: 1,
             terminals: Vec::new(),
             active_terminal: None,
             next_terminal_id: 1,
             sidebar_visible: true,
-            terminal_visible: true,
+            // Collapse remote terminal panel by default until user opens it or connects remotely
+            terminal_visible: false,
+            settings_open: false,
             connect_modal,
             find_bar: FindBarState::default(),
             quick_run: QuickRunState::default(),
+            path_prompt: None,
             unsaved_prompt: None,
             toast: None,
             editor_focus_id: Id::unique("yare_sweeteditor_canvas"),
             terminal_focus_id: Id::unique("yare_remote_terminal_canvas"),
             pending_editor_focus: false,
             pending_terminal_focus: false,
+        };
+
+        for path in startup_paths {
+            app.open_local_path_auto(&path);
         }
+
+        app
     }
 
     fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
@@ -129,6 +151,185 @@ impl YareApp {
             is_error,
             created_at: Instant::now(),
         });
+    }
+
+    fn active_local_dir_hint(&self) -> Option<PathBuf> {
+        if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i))
+            && let TabSource::Local(p) = &tab.source
+            && let Some(parent) = p.parent()
+        {
+            return Some(parent.to_path_buf());
+        }
+        if !self.local_tree.root_dir.is_empty() {
+            return Some(PathBuf::from(&self.local_tree.root_dir));
+        }
+        std::env::current_dir().ok()
+    }
+
+    fn spawn_file_dialog(&mut self, kind: DialogKind) {
+        let start_dir = self.active_local_dir_hint();
+        let suggested_name = match kind {
+            DialogKind::SaveAs { tab_index } => self
+                .tabs
+                .get(tab_index)
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "untitled.txt".to_string()),
+            _ => String::new(),
+        };
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let outcome = match kind {
+                DialogKind::OpenFile => dialogs::pick_open_file(start_dir.as_deref()),
+                DialogKind::OpenFolder => dialogs::pick_open_folder(start_dir.as_deref()),
+                DialogKind::SaveAs { .. } => {
+                    dialogs::pick_save_file(start_dir.as_deref(), &suggested_name)
+                }
+            };
+            let _ = tx.send(AppEvent::DialogFinished { kind, outcome });
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_local_path_auto(&mut self, path: &Path) {
+        if path.is_dir() {
+            self.open_local_folder(path.to_path_buf());
+        } else if path.is_file() {
+            self.open_local_file(path.to_path_buf());
+        } else if !path.as_os_str().is_empty() {
+            // Allow `yare newfile.txt` from CLI to open a new local buffer pointing to that path
+            self.create_editor_tab(
+                TabSource::Local(path.to_path_buf()),
+                String::new(),
+                true,
+            );
+        }
+    }
+
+    fn open_local_folder(&mut self, dir: PathBuf) {
+        let dir_str = dir.to_string_lossy().into_owned();
+        match local_fs::list_local_dir(&dir) {
+            Ok(entries) => {
+                self.local_tree = FileTreeState {
+                    root_dir: dir_str.clone(),
+                    root_input: dir_str.clone(),
+                    ..Default::default()
+                };
+                self.local_tree.expanded.insert(dir_str.clone());
+                self.local_tree.children.insert(dir_str.clone(), entries);
+                self.explorer_mode = ExplorerMode::Local;
+                self.sidebar_visible = true;
+                self.show_toast(format!("Opened folder {dir_str}"), false);
+            }
+            Err(err) => {
+                self.show_toast(format!("{err:#}"), true);
+            }
+        }
+    }
+
+    fn refresh_local_dir(&mut self, dir_str: &str) {
+        let path = Path::new(dir_str);
+        match local_fs::list_local_dir(path) {
+            Ok(entries) => {
+                self.local_tree
+                    .children
+                    .insert(dir_str.to_string(), entries);
+            }
+            Err(err) => {
+                self.show_toast(format!("{err:#}"), true);
+            }
+        }
+    }
+
+    fn open_local_file(&mut self, path: PathBuf) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(&t.source, TabSource::Local(p) if p == &canonical))
+        {
+            self.active_tab = Some(existing_idx);
+            self.pending_editor_focus = true;
+            return;
+        }
+
+        if let Ok(meta) = std::fs::metadata(&canonical)
+            && meta.len() > MAX_DIRECT_OPEN_BYTES
+        {
+            self.show_toast(
+                format!(
+                    "Skipped `{}` ({:.1} MiB exceeds 10 MiB direct-open limit)",
+                    local_fs::local_file_name(&canonical),
+                    meta.len() as f64 / (1024.0 * 1024.0)
+                ),
+                true,
+            );
+            return;
+        }
+
+        match std::fs::read(&canonical) {
+            Ok(bytes) => {
+                if bytes.iter().take(4096).any(|&b| b == 0) {
+                    self.show_toast(
+                        format!(
+                            "Cannot open `{}`: binary file detected.",
+                            local_fs::local_file_name(&canonical)
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                let content = String::from_utf8_lossy(&bytes).into_owned();
+                self.create_editor_tab(TabSource::Local(canonical), content, false);
+            }
+            Err(err) => {
+                self.show_toast(format!("Failed to open `{}`: {err}", canonical.display()), true);
+            }
+        }
+    }
+
+    fn create_untitled_tab(&mut self) {
+        let index = self.next_untitled_id;
+        self.next_untitled_id += 1;
+        self.create_editor_tab(TabSource::Untitled { index }, String::new(), false);
+    }
+
+    fn save_tab_to_local_path(&mut self, tab_idx: usize, dest: PathBuf) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let Some(doc) = tab.editor.document() else {
+            return;
+        };
+        let content = doc.text_utf8();
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&dest, content.as_bytes()) {
+            Ok(()) => {
+                let path_str = dest.to_string_lossy().into_owned();
+                let title = local_fs::local_file_name(&dest);
+                let lang = LanguageId::from_path(&path_str);
+                tab.source = TabSource::Local(dest.clone());
+                tab.path = path_str.clone();
+                tab.title = title;
+                tab.language = lang;
+                tab.dirty = false;
+                tab.saving = false;
+                tab.needs_highlight = true;
+
+                let parent_dir = local_fs::parent_local_path(&path_str);
+                if self.local_tree.children.contains_key(&parent_dir) {
+                    self.refresh_local_dir(&parent_dir);
+                }
+                self.show_toast(format!("Saved {path_str}"), false);
+            }
+            Err(err) => {
+                self.show_toast(format!("Save failed (`{}`): {err}", dest.display()), true);
+            }
+        }
     }
 
     fn start_connect(&mut self, profile: HostProfile, credentials: ConnectCredentials) {
@@ -250,9 +451,15 @@ impl YareApp {
         }
         self.terminals.clear();
         self.active_terminal = None;
-        self.tabs.clear();
-        self.active_tab = None;
-        self.file_tree = FileTreeState::default();
+        // Close only Remote tabs on disconnect; keep Local and Untitled tabs open!
+        self.tabs.retain(|t| !t.source.is_remote());
+        if self.tabs.is_empty() {
+            self.active_tab = None;
+        } else if let Some(idx) = self.active_tab {
+            self.active_tab = Some(idx.min(self.tabs.len() - 1));
+        }
+        self.remote_tree = FileTreeState::default();
+        self.explorer_mode = ExplorerMode::Local;
         self.connection_info = None;
 
         if let Some(backend) = self.backend.take() {
@@ -266,11 +473,11 @@ impl YareApp {
         }
     }
 
-    fn request_list_dir(&mut self, path: String) {
+    fn request_list_remote_dir(&mut self, path: String) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.file_tree.loading.insert(path.clone());
+        self.remote_tree.loading.insert(path.clone());
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
@@ -289,8 +496,12 @@ impl YareApp {
         });
     }
 
-    fn request_open_file(&mut self, entry: RemoteEntry) {
-        if let Some(existing_idx) = self.tabs.iter().position(|t| t.path == entry.path) {
+    fn request_open_remote_file(&mut self, entry: RemoteEntry) {
+        if let Some(existing_idx) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(&t.source, TabSource::Remote(p) if p == &entry.path))
+        {
             self.active_tab = Some(existing_idx);
             self.pending_editor_focus = true;
             return;
@@ -339,35 +550,48 @@ impl YareApp {
     }
 
     fn request_save_tab(&mut self, tab_idx: usize) {
-        let Some(backend) = self.backend.clone() else {
+        let Some(source) = self.tabs.get(tab_idx).map(|t| t.source.clone()) else {
             return;
         };
-        let Some(tab) = self.tabs.get_mut(tab_idx) else {
-            return;
-        };
-        let Some(doc) = tab.editor.document() else {
-            return;
-        };
-        let content = doc.text_utf8().into_bytes();
-        let path = tab.path.clone();
-        tab.saving = true;
-
-        let tx = self.event_tx.clone();
-        let ctx = self.egui_ctx.clone();
-        self.rt.spawn(async move {
-            match backend.write_file(&path, &content).await {
-                Ok(()) => {
-                    let _ = tx.send(AppEvent::FileSaved { path });
-                }
-                Err(err) => {
-                    let _ = tx.send(AppEvent::FileSaveFailed {
-                        path,
-                        error: format!("{err:#}"),
-                    });
-                }
+        match source {
+            TabSource::Untitled { .. } => {
+                self.spawn_file_dialog(DialogKind::SaveAs { tab_index: tab_idx });
             }
-            ctx.request_repaint();
-        });
+            TabSource::Local(path) => {
+                self.save_tab_to_local_path(tab_idx, path);
+            }
+            TabSource::Remote(path) => {
+                let Some(backend) = self.backend.clone() else {
+                    self.show_toast("Remote host disconnected; use Save As to save locally", true);
+                    return;
+                };
+                let Some(tab) = self.tabs.get_mut(tab_idx) else {
+                    return;
+                };
+                let Some(doc) = tab.editor.document() else {
+                    return;
+                };
+                let content = doc.text_utf8().into_bytes();
+                tab.saving = true;
+
+                let tx = self.event_tx.clone();
+                let ctx = self.egui_ctx.clone();
+                self.rt.spawn(async move {
+                    match backend.write_file(&path, &content).await {
+                        Ok(()) => {
+                            let _ = tx.send(AppEvent::FileSaved { path });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AppEvent::FileSaveFailed {
+                                path,
+                                error: format!("{err:#}"),
+                            });
+                        }
+                    }
+                    ctx.request_repaint();
+                });
+            }
+        }
     }
 
     fn spawn_terminal(&mut self, cwd: Option<String>, initial_command: Option<String>) {
@@ -430,16 +654,15 @@ impl YareApp {
             self.egui_ctx.request_repaint();
             return;
         }
-        // No running terminal yet: open one in remote project root and execute command immediately.
-        let root = if self.file_tree.root_dir.is_empty() {
+        let root = if self.remote_tree.root_dir.is_empty() {
             None
         } else {
-            Some(self.file_tree.root_dir.clone())
+            Some(self.remote_tree.root_dir.clone())
         };
         self.spawn_terminal(root, Some(cmd));
     }
 
-    fn create_editor_tab(&mut self, path: String, content: String) {
+    fn create_editor_tab(&mut self, source: TabSource, content: String, initial_dirty: bool) {
         let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
         let mut editor = Editor::new(&EditorOptions::default(), &mut measurer);
         let _ = editor.set_render_colors(&theme::editor_render_colors());
@@ -455,18 +678,30 @@ impl YareApp {
         let _ = editor.set_line_spacing(4.0, 1.0);
         let _ = editor.set_current_line_render_mode(CurrentLineRenderMode::Background);
         let _ = editor.set_fold_arrow_mode(FoldArrowMode::Auto);
-        let _ = editor.set_wrap_mode(if self.config.editor.wrap_lines {
-            WrapMode::WordBreak
-        } else {
-            WrapMode::None
-        }, &mut measurer);
+        let _ = editor.set_wrap_mode(
+            if self.config.editor.wrap_lines {
+                WrapMode::WordBreak
+            } else {
+                WrapMode::None
+            },
+            &mut measurer,
+        );
         let _ = editor.set_scrollbar_config(&ScrollbarConfig::default());
         let _ = editor.register_batch_text_styles(&dark_syntax_styles());
 
         let doc = Document::from_utf8(&content);
         let _ = editor.set_document(doc, &mut measurer);
 
-        let language = LanguageId::from_path(&path);
+        let path = source.display_path();
+        let title = match &source {
+            TabSource::Untitled { index } => format!("Untitled-{index}"),
+            TabSource::Local(p) => local_fs::local_file_name(p),
+            TabSource::Remote(p) => remote_file_name(p).to_string(),
+        };
+        let language = match &source {
+            TabSource::Untitled { .. } => None,
+            TabSource::Local(_) | TabSource::Remote(_) => LanguageId::from_path(&path),
+        };
         if let Some(lang) = language {
             let spans = self.syntax.highlight(lang, &content);
             if !spans.is_empty() {
@@ -474,14 +709,14 @@ impl YareApp {
             }
         }
 
-        let title = remote_file_name(&path).to_string();
         self.tabs.push(EditorTab {
+            source,
             path,
             title,
             language,
             editor,
             render_model: None,
-            dirty: false,
+            dirty: initial_dirty,
             saving: false,
             needs_highlight: false,
             last_edit_at: None,
@@ -496,6 +731,39 @@ impl YareApp {
     fn drain_events(&mut self) {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
+                AppEvent::DialogFinished { kind, outcome } => match outcome {
+                    DialogOutcome::Selected(path) => match kind {
+                        DialogKind::OpenFile => self.open_local_file(path),
+                        DialogKind::OpenFolder => self.open_local_folder(path),
+                        DialogKind::SaveAs { tab_index } => {
+                            self.save_tab_to_local_path(tab_index, path);
+                        }
+                    },
+                    DialogOutcome::Cancelled => {}
+                    DialogOutcome::Unavailable => {
+                        let default_input = match kind {
+                            DialogKind::SaveAs { tab_index } => {
+                                let name = self
+                                    .tabs
+                                    .get(tab_index)
+                                    .map(|t| t.title.clone())
+                                    .unwrap_or_else(|| "untitled.txt".to_string());
+                                self.active_local_dir_hint()
+                                    .map(|d| d.join(&name).to_string_lossy().into_owned())
+                                    .unwrap_or(name)
+                            }
+                            DialogKind::OpenFile | DialogKind::OpenFolder => self
+                                .active_local_dir_hint()
+                                .map(|d| d.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        };
+                        self.path_prompt = Some(PathPromptState {
+                            kind,
+                            input: default_input,
+                            request_focus: true,
+                        });
+                    }
+                },
                 AppEvent::HostKeyPrompt(prompt) => {
                     self.connect_modal.pending_host_key = Some(prompt);
                 }
@@ -523,13 +791,15 @@ impl YareApp {
                     self.connect_modal.password_buf.clear();
                     self.connect_modal.passphrase_buf.clear();
 
-                    self.file_tree = FileTreeState {
+                    self.remote_tree = FileTreeState {
                         root_dir: root.clone(),
                         root_input: root.clone(),
                         ..Default::default()
                     };
-                    self.file_tree.expanded.insert(root.clone());
-                    self.file_tree.children.insert(root.clone(), root_entries);
+                    self.remote_tree.expanded.insert(root.clone());
+                    self.remote_tree.children.insert(root.clone(), root_entries);
+                    self.explorer_mode = ExplorerMode::Remote;
+                    self.sidebar_visible = true;
                     self.show_toast(format!("Connected to {}", info.label), false);
 
                     // Auto-launch an interactive remote shell ready to build/run code!
@@ -550,28 +820,36 @@ impl YareApp {
                     self.show_toast("Disconnected from remote host", false);
                 }
                 AppEvent::DirListed { path, entries } => {
-                    self.file_tree.loading.remove(&path);
-                    self.file_tree.children.insert(path, entries);
+                    self.remote_tree.loading.remove(&path);
+                    self.remote_tree.children.insert(path, entries);
                 }
                 AppEvent::DirListFailed { path, error } => {
-                    self.file_tree.loading.remove(&path);
+                    self.remote_tree.loading.remove(&path);
                     self.show_toast(format!("Failed to list `{path}`: {error}"), true);
                 }
                 AppEvent::FileLoaded { path, content } => {
-                    self.create_editor_tab(path, content);
+                    self.create_editor_tab(TabSource::Remote(path), content, false);
                 }
                 AppEvent::FileLoadFailed { path, error } => {
                     self.show_toast(format!("Failed to open `{path}`: {error}"), true);
                 }
                 AppEvent::FileSaved { path } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| matches!(&t.source, TabSource::Remote(p) if p == &path))
+                    {
                         tab.dirty = false;
                         tab.saving = false;
                     }
                     self.show_toast(format!("Saved {path}"), false);
                 }
                 AppEvent::FileSaveFailed { path, error } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| matches!(&t.source, TabSource::Remote(p) if p == &path))
+                    {
                         tab.saving = false;
                     }
                     self.show_toast(format!("Save failed (`{path}`): {error}"), true);
@@ -581,7 +859,7 @@ impl YareApp {
                     message,
                 } => {
                     self.show_toast(message, false);
-                    self.request_list_dir(parent_dir);
+                    self.request_list_remote_dir(parent_dir);
                 }
                 AppEvent::FsMutationFailed(err) => {
                     self.show_toast(err, true);
@@ -660,6 +938,47 @@ impl YareApp {
         }
     }
 
+    fn toggle_word_wrap(&mut self) {
+        self.config.editor.wrap_lines = !self.config.editor.wrap_lines;
+        let mode = if self.config.editor.wrap_lines {
+            WrapMode::WordBreak
+        } else {
+            WrapMode::None
+        };
+        let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+        for tab in &mut self.tabs {
+            let _ = tab.editor.set_wrap_mode(mode, &mut measurer);
+            tab.render_model = None;
+        }
+        let _ = save_config(&self.config);
+    }
+
+    fn apply_indent_settings(&mut self) {
+        let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+        for tab in &mut self.tabs {
+            let _ = tab
+                .editor
+                .set_tab_size(i32::from(self.config.editor.tab_size), &mut measurer);
+            let _ = tab
+                .editor
+                .set_insert_spaces(self.config.editor.insert_spaces);
+            tab.render_model = None;
+        }
+        let _ = save_config(&self.config);
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        if self.tabs.get(idx).is_some_and(|t| t.dirty) {
+            self.unsaved_prompt = Some(UnsavedClosePrompt {
+                tab_index: idx,
+                title: self.tabs[idx].title.clone(),
+                is_remote: self.tabs[idx].source.is_remote(),
+            });
+        } else {
+            self.close_tab_immediate(idx);
+        }
+    }
+
     fn close_tab_immediate(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
@@ -678,134 +997,249 @@ impl YareApp {
 
     fn handle_file_tree_action(&mut self, action: FileTreeAction) {
         match action {
-            FileTreeAction::ChangeRoot(new_root) => {
-                self.file_tree.root_dir = new_root.clone();
-                self.file_tree.root_input = new_root.clone();
-                self.file_tree.expanded.clear();
-                self.file_tree.expanded.insert(new_root.clone());
-                self.request_list_dir(new_root);
+            FileTreeAction::SwitchMode(mode) => {
+                self.explorer_mode = mode;
             }
+            FileTreeAction::OpenLocalFolderDialog => {
+                self.spawn_file_dialog(DialogKind::OpenFolder);
+            }
+            FileTreeAction::OpenLocalFileDialog => {
+                self.spawn_file_dialog(DialogKind::OpenFile);
+            }
+            FileTreeAction::NewUntitledFile => {
+                self.create_untitled_tab();
+            }
+            FileTreeAction::OpenConnectModal => {
+                self.connect_modal.open = true;
+            }
+            FileTreeAction::ChangeRoot(new_root) => match self.explorer_mode {
+                ExplorerMode::Local => self.open_local_folder(PathBuf::from(new_root)),
+                ExplorerMode::Remote => {
+                    self.remote_tree.root_dir = new_root.clone();
+                    self.remote_tree.root_input = new_root.clone();
+                    self.remote_tree.expanded.clear();
+                    self.remote_tree.expanded.insert(new_root.clone());
+                    self.request_list_remote_dir(new_root);
+                }
+            },
             FileTreeAction::RefreshDir(dir) | FileTreeAction::ExpandDir(dir) => {
-                self.request_list_dir(dir);
+                match self.explorer_mode {
+                    ExplorerMode::Local => self.refresh_local_dir(&dir),
+                    ExplorerMode::Remote => self.request_list_remote_dir(dir),
+                }
             }
-            FileTreeAction::OpenFile(entry) => {
-                self.request_open_file(entry);
-            }
+            FileTreeAction::OpenFile(entry) => match self.explorer_mode {
+                ExplorerMode::Local => self.open_local_file(PathBuf::from(&entry.path)),
+                ExplorerMode::Remote => self.request_open_remote_file(entry),
+            },
             FileTreeAction::OpenTerminalInDir(dir) => {
                 self.spawn_terminal(Some(dir), None);
             }
-            FileTreeAction::CreateFile { parent_dir, path } => {
-                let Some(backend) = self.backend.clone() else {
-                    return;
-                };
-                let tx = self.event_tx.clone();
-                let ctx = self.egui_ctx.clone();
-                self.rt.spawn(async move {
-                    match backend.create_file(&path).await {
+            FileTreeAction::CreateFile { parent_dir, path } => match self.explorer_mode {
+                ExplorerMode::Local => {
+                    let p = PathBuf::from(&path);
+                    match local_fs::create_local_file(&p) {
                         Ok(()) => {
-                            let _ = tx.send(AppEvent::FsMutationDone {
-                                parent_dir,
-                                message: format!("Created file {path}"),
-                            });
-                            let _ = tx.send(AppEvent::FileLoaded {
-                                path,
-                                content: String::new(),
-                            });
+                            self.refresh_local_dir(&parent_dir);
+                            self.open_local_file(p);
+                            self.show_toast(format!("Created {path}"), false);
                         }
-                        Err(err) => {
-                            let _ = tx.send(AppEvent::FsMutationFailed(format!("{err:#}")));
-                        }
+                        Err(err) => self.show_toast(format!("{err:#}"), true),
                     }
-                    ctx.request_repaint();
-                });
-            }
-            FileTreeAction::CreateDir { parent_dir, path } => {
-                let Some(backend) = self.backend.clone() else {
-                    return;
-                };
-                let tx = self.event_tx.clone();
-                let ctx = self.egui_ctx.clone();
-                self.rt.spawn(async move {
-                    match backend.create_dir(&path).await {
-                        Ok(()) => {
-                            let _ = tx.send(AppEvent::FsMutationDone {
-                                parent_dir,
-                                message: format!("Created directory {path}"),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(AppEvent::FsMutationFailed(format!("{err:#}")));
-                        }
-                    }
-                    ctx.request_repaint();
-                });
-            }
-            FileTreeAction::Rename { old_path, new_path } => {
-                let Some(backend) = self.backend.clone() else {
-                    return;
-                };
-                let parent_dir = parent_remote_path(&old_path);
-                if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == old_path) {
-                    tab.path = new_path.clone();
-                    tab.title = remote_file_name(&new_path).to_string();
-                    tab.language = LanguageId::from_path(&new_path);
-                    tab.needs_highlight = true;
                 }
-                let tx = self.event_tx.clone();
-                let ctx = self.egui_ctx.clone();
-                self.rt.spawn(async move {
-                    match backend.rename(&old_path, &new_path).await {
-                        Ok(()) => {
-                            let _ = tx.send(AppEvent::FsMutationDone {
-                                parent_dir,
-                                message: format!("Renamed to {new_path}"),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(AppEvent::FsMutationFailed(format!("{err:#}")));
-                        }
-                    }
-                    ctx.request_repaint();
-                });
-            }
-            FileTreeAction::Delete(entry) => {
-                let Some(backend) = self.backend.clone() else {
-                    return;
-                };
-                let parent_dir = parent_remote_path(&entry.path);
-                let tx = self.event_tx.clone();
-                let ctx = self.egui_ctx.clone();
-                self.rt.spawn(async move {
-                    let res = if entry.kind == EntryKind::Directory {
-                        backend.remove_dir(&entry.path).await
-                    } else {
-                        backend.remove_file(&entry.path).await
+                ExplorerMode::Remote => {
+                    let Some(backend) = self.backend.clone() else {
+                        return;
                     };
-                    match res {
-                        Ok(()) => {
-                            let _ = tx.send(AppEvent::FsMutationDone {
-                                parent_dir,
-                                message: format!("Deleted {}", entry.path),
-                            });
+                    let tx = self.event_tx.clone();
+                    let ctx = self.egui_ctx.clone();
+                    self.rt.spawn(async move {
+                        match backend.create_file(&path).await {
+                            Ok(()) => {
+                                let _ = tx.send(AppEvent::FsMutationDone {
+                                    parent_dir,
+                                    message: format!("Created file {path}"),
+                                });
+                                let _ = tx.send(AppEvent::FileLoaded {
+                                    path,
+                                    content: String::new(),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::FsMutationFailed(format!("{err:#}")));
+                            }
                         }
-                        Err(err) => {
-                            let _ = tx.send(AppEvent::FsMutationFailed(format!("{err:#}")));
-                        }
+                        ctx.request_repaint();
+                    });
+                }
+            },
+            FileTreeAction::CreateDir { parent_dir, path } => match self.explorer_mode {
+                ExplorerMode::Local => match local_fs::create_local_dir(Path::new(&path)) {
+                    Ok(()) => {
+                        self.refresh_local_dir(&parent_dir);
+                        self.show_toast(format!("Created folder {path}"), false);
                     }
-                    ctx.request_repaint();
-                });
-            }
+                    Err(err) => self.show_toast(format!("{err:#}"), true),
+                },
+                ExplorerMode::Remote => {
+                    let Some(backend) = self.backend.clone() else {
+                        return;
+                    };
+                    let tx = self.event_tx.clone();
+                    let ctx = self.egui_ctx.clone();
+                    self.rt.spawn(async move {
+                        match backend.create_dir(&path).await {
+                            Ok(()) => {
+                                let _ = tx.send(AppEvent::FsMutationDone {
+                                    parent_dir,
+                                    message: format!("Created directory {path}"),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::FsMutationFailed(format!("{err:#}")));
+                            }
+                        }
+                        ctx.request_repaint();
+                    });
+                }
+            },
+            FileTreeAction::Rename { old_path, new_path } => match self.explorer_mode {
+                ExplorerMode::Local => {
+                    let parent_dir = local_fs::parent_local_path(&old_path);
+                    match local_fs::rename_local(Path::new(&old_path), Path::new(&new_path)) {
+                        Ok(()) => {
+                            let new_pb = PathBuf::from(&new_path);
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == old_path) {
+                                tab.source = TabSource::Local(new_pb.clone());
+                                tab.path = new_path.clone();
+                                tab.title = local_fs::local_file_name(&new_pb);
+                                tab.language = LanguageId::from_path(&new_path);
+                                tab.needs_highlight = true;
+                            }
+                            self.refresh_local_dir(&parent_dir);
+                            self.show_toast(format!("Renamed to {new_path}"), false);
+                        }
+                        Err(err) => self.show_toast(format!("{err:#}"), true),
+                    }
+                }
+                ExplorerMode::Remote => {
+                    let Some(backend) = self.backend.clone() else {
+                        return;
+                    };
+                    let parent_dir = parent_remote_path(&old_path);
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == old_path) {
+                        tab.source = TabSource::Remote(new_path.clone());
+                        tab.path = new_path.clone();
+                        tab.title = remote_file_name(&new_path).to_string();
+                        tab.language = LanguageId::from_path(&new_path);
+                        tab.needs_highlight = true;
+                    }
+                    let tx = self.event_tx.clone();
+                    let ctx = self.egui_ctx.clone();
+                    self.rt.spawn(async move {
+                        match backend.rename(&old_path, &new_path).await {
+                            Ok(()) => {
+                                let _ = tx.send(AppEvent::FsMutationDone {
+                                    parent_dir,
+                                    message: format!("Renamed to {new_path}"),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::FsMutationFailed(format!("{err:#}")));
+                            }
+                        }
+                        ctx.request_repaint();
+                    });
+                }
+            },
+            FileTreeAction::Delete(entry) => match self.explorer_mode {
+                ExplorerMode::Local => {
+                    let parent_dir = local_fs::parent_local_path(&entry.path);
+                    let is_dir = entry.kind == EntryKind::Directory;
+                    match local_fs::remove_local_entry(Path::new(&entry.path), is_dir) {
+                        Ok(()) => {
+                            self.refresh_local_dir(&parent_dir);
+                            self.show_toast(format!("Deleted {}", entry.path), false);
+                        }
+                        Err(err) => self.show_toast(format!("{err:#}"), true),
+                    }
+                }
+                ExplorerMode::Remote => {
+                    let Some(backend) = self.backend.clone() else {
+                        return;
+                    };
+                    let parent_dir = parent_remote_path(&entry.path);
+                    let tx = self.event_tx.clone();
+                    let ctx = self.egui_ctx.clone();
+                    self.rt.spawn(async move {
+                        let res = if entry.kind == EntryKind::Directory {
+                            backend.remove_dir(&entry.path).await
+                        } else {
+                            backend.remove_file(&entry.path).await
+                        };
+                        match res {
+                            Ok(()) => {
+                                let _ = tx.send(AppEvent::FsMutationDone {
+                                    parent_dir,
+                                    message: format!("Deleted {}", entry.path),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::FsMutationFailed(format!("{err:#}")));
+                            }
+                        }
+                        ctx.request_repaint();
+                    });
+                }
+            },
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        for path in dropped {
+            self.open_local_path_auto(&path);
         }
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        let (f5, ctrl_shift_r, ctrl_backtick, ctrl_w) = ctx.input(|i| {
+        let editor_has_focus = ctx.memory(|m| m.has_focus(self.editor_focus_id));
+        let (
+            f5,
+            ctrl_shift_r,
+            ctrl_backtick,
+            ctrl_j,
+            ctrl_b,
+            ctrl_n,
+            ctrl_o,
+            ctrl_shift_o,
+            ctrl_s,
+            ctrl_shift_s,
+            ctrl_w,
+            alt_z,
+        ) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
             (
                 i.key_pressed(Key::F5),
-                ctrl && i.modifiers.shift && i.key_pressed(Key::R),
+                ctrl && shift && i.key_pressed(Key::R),
                 ctrl && i.key_pressed(Key::Backtick),
-                ctrl && i.key_pressed(Key::W),
+                ctrl && !shift && i.key_pressed(Key::J),
+                ctrl && !shift && i.key_pressed(Key::B),
+                ctrl && !shift && i.key_pressed(Key::N),
+                ctrl && !shift && i.key_pressed(Key::O),
+                ctrl && shift && i.key_pressed(Key::O),
+                ctrl && !shift && i.key_pressed(Key::S),
+                ctrl && shift && i.key_pressed(Key::S),
+                ctrl && !shift && i.key_pressed(Key::W),
+                alt && !ctrl && i.key_pressed(Key::Z),
             )
         });
 
@@ -813,20 +1247,37 @@ impl YareApp {
             self.quick_run.open = true;
             self.quick_run.request_focus = true;
         }
-        if ctrl_backtick {
+        if ctrl_backtick || ctrl_j {
             self.terminal_visible = !self.terminal_visible;
+        }
+        if ctrl_b {
+            self.sidebar_visible = !self.sidebar_visible;
+        }
+        if ctrl_n {
+            self.create_untitled_tab();
+        }
+        if ctrl_shift_o {
+            self.spawn_file_dialog(DialogKind::OpenFolder);
+        } else if ctrl_o {
+            self.spawn_file_dialog(DialogKind::OpenFile);
+        }
+        if ctrl_shift_s
+            && let Some(idx) = self.active_tab
+        {
+            self.spawn_file_dialog(DialogKind::SaveAs { tab_index: idx });
+        } else if ctrl_s
+            && !editor_has_focus
+            && let Some(idx) = self.active_tab
+        {
+            self.request_save_tab(idx);
         }
         if ctrl_w
             && let Some(idx) = self.active_tab
         {
-            if self.tabs.get(idx).is_some_and(|t| t.dirty) {
-                self.unsaved_prompt = Some(UnsavedClosePrompt {
-                    tab_index: idx,
-                    path: self.tabs[idx].path.clone(),
-                });
-            } else {
-                self.close_tab_immediate(idx);
-            }
+            self.request_close_tab(idx);
+        }
+        if alt_z {
+            self.toggle_word_wrap();
         }
     }
 
@@ -840,16 +1291,36 @@ impl YareApp {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(format!("Save changes to `{}` on remote host before closing?", prompt.path));
-                ui.add_space(8.0);
+                let target = if prompt.is_remote {
+                    "on the remote host"
+                } else {
+                    "to disk"
+                };
+                ui.label(format!(
+                    "Do you want to save the changes you made to `{}` {target}?",
+                    prompt.title
+                ));
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Save & Close").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Save").color(theme::TEXT_BRIGHT))
+                                .fill(theme::ACCENT_BLUE),
+                        )
+                        .clicked()
+                    {
+                        let is_untitled = self
+                            .tabs
+                            .get(prompt.tab_index)
+                            .is_some_and(|t| matches!(t.source, TabSource::Untitled { .. }));
                         self.request_save_tab(prompt.tab_index);
-                        self.close_tab_immediate(prompt.tab_index);
+                        if !is_untitled {
+                            self.close_tab_immediate(prompt.tab_index);
+                        }
                         keep = false;
                     }
                     if ui
-                        .button(RichText::new("Discard").color(theme::ACCENT_RED))
+                        .button(RichText::new("Don't Save").color(theme::ACCENT_RED))
                         .clicked()
                     {
                         self.close_tab_immediate(prompt.tab_index);
@@ -864,12 +1335,270 @@ impl YareApp {
             self.unsaved_prompt = Some(prompt);
         }
     }
+
+    fn show_path_prompt_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.path_prompt.take() else {
+            return;
+        };
+        let mut keep = true;
+        let title = match prompt.kind {
+            DialogKind::OpenFile => "Open Local File",
+            DialogKind::OpenFolder => "Open Local Folder",
+            DialogKind::SaveAs { .. } => "Save File As",
+        };
+        let action_label = match prompt.kind {
+            DialogKind::SaveAs { .. } => "Save",
+            _ => "Open",
+        };
+
+        Window::new(title)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(460.0, 110.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Enter local path:")
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut prompt.input)
+                        .desired_width(430.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                if prompt.request_focus {
+                    edit.request_focus();
+                    prompt.request_focus = false;
+                }
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if (ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(action_label).color(theme::TEXT_BRIGHT),
+                            )
+                            .fill(theme::ACCENT_BLUE),
+                        )
+                        .clicked()
+                        || enter)
+                        && !prompt.input.trim().is_empty()
+                    {
+                        let p = PathBuf::from(prompt.input.trim());
+                        match prompt.kind {
+                            DialogKind::OpenFile => self.open_local_file(p),
+                            DialogKind::OpenFolder => self.open_local_folder(p),
+                            DialogKind::SaveAs { tab_index } => {
+                                self.save_tab_to_local_path(tab_index, p);
+                            }
+                        }
+                        keep = false;
+                    }
+                    if ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        keep = false;
+                    }
+                });
+            });
+
+        if keep {
+            self.path_prompt = Some(prompt);
+        }
+    }
+
+    fn show_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = self.settings_open;
+        Window::new("Editor Settings")
+            .anchor(Align2::LEFT_BOTTOM, egui::vec2(56.0, -34.0))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(270.0);
+                egui::Grid::new("yare_settings_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Font Size:");
+                        ui.horizontal(|ui| {
+                            if ui.small_button(" - ").clicked() {
+                                self.adjust_font_size(-1.0);
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.0} px", self.config.editor.font_size))
+                                    .monospace(),
+                            );
+                            if ui.small_button(" + ").clicked() {
+                                self.adjust_font_size(1.0);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Word Wrap:");
+                        let mut wrap = self.config.editor.wrap_lines;
+                        if ui.checkbox(&mut wrap, "Wrap long lines (Alt+Z)").changed() {
+                            self.toggle_word_wrap();
+                        }
+                        ui.end_row();
+
+                        ui.label("Tab Size:");
+                        ui.horizontal(|ui| {
+                            for size in [2u8, 4u8, 8u8] {
+                                if ui
+                                    .selectable_label(
+                                        self.config.editor.tab_size == size,
+                                        format!("{size}"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.config.editor.tab_size = size;
+                                    self.apply_indent_settings();
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Indentation:");
+                        let mut spaces = self.config.editor.insert_spaces;
+                        if ui.checkbox(&mut spaces, "Insert spaces").changed() {
+                            self.config.editor.insert_spaces = spaces;
+                            self.apply_indent_settings();
+                        }
+                        ui.end_row();
+                    });
+            });
+        self.settings_open = open;
+    }
+
+    fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+
+            // Signature VS Code far-left Remote/Local indicator badge (`><`)
+            let is_remote = self.connection_info.is_some();
+            let badge_fill = if is_remote {
+                theme::ACCENT_REMOTE
+            } else {
+                theme::ACCENT_BLUE
+            };
+            let badge_text = if let Some(info) = &self.connection_info {
+                format!(" ><  {} ", info.label)
+            } else if self.connect_modal.connecting {
+                " ><  Connecting... ".to_string()
+            } else {
+                " ><  Local ".to_string()
+            };
+            let badge_btn = egui::Button::new(
+                RichText::new(badge_text)
+                    .size(11.5)
+                    .color(theme::TEXT_BRIGHT),
+            )
+            .fill(badge_fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::ZERO);
+            if ui
+                .add_sized(Vec2::new(0.0, 22.0), badge_btn)
+                .on_hover_text("Open Remote Host Connection (SSH / Relay Tunnel)")
+                .clicked()
+            {
+                self.connect_modal.open = true;
+            }
+
+            if let Some(toast) = &self.toast {
+                let color = if toast.is_error {
+                    theme::ACCENT_RED
+                } else {
+                    theme::ACCENT_GREEN
+                };
+                ui.label(RichText::new(&toast.text).size(11.5).color(color));
+            } else if is_remote {
+                ui.label(
+                    RichText::new("Zero-Local-Cache Remote Mode")
+                        .size(11.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Ready — Drop files here or press Ctrl+N / Ctrl+O")
+                        .size(11.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.add_space(4.0);
+
+                // Clickable font-size indicator
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{:.0}px", self.config.editor.font_size))
+                                .size(11.5)
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Open Editor Settings")
+                    .clicked()
+                {
+                    self.settings_open = !self.settings_open;
+                }
+
+                if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
+                    let pos = tab.editor.cursor_position();
+                    let lang_name = tab
+                        .language
+                        .map(|l| l.display_name())
+                        .unwrap_or("Plain Text");
+                    let indent_str = if self.config.editor.insert_spaces {
+                        format!("Spaces: {}", self.config.editor.tab_size)
+                    } else {
+                        format!("Tab Size: {}", self.config.editor.tab_size)
+                    };
+
+                    ui.label(
+                        RichText::new(lang_name)
+                            .size(11.5)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("UTF-8")
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(indent_str)
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("Ln {}, Col {}", pos.line + 1, pos.column + 1))
+                            .size(11.5)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("SweetEditor")
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            });
+        });
+    }
 }
 
 impl eframe::App for YareApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events();
+        self.handle_dropped_files(&ctx);
         self.refresh_debounced_syntax();
         self.handle_global_shortcuts(&ctx);
 
@@ -880,139 +1609,202 @@ impl eframe::App for YareApp {
             self.toast = None;
         }
 
-        // Top Bar
+        // 1. Top Title / Menu Bar (30px VS Code Dark Modern chrome)
         egui::Panel::top("yare_top_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                    .fill(theme::BG_CHROME)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
             )
             .show(ui, |ui| {
                 let active_tab_ref = self.active_tab.and_then(|i| self.tabs.get(i));
+                let local_root_name = if self.local_tree.root_dir.is_empty() {
+                    None
+                } else {
+                    Path::new(&self.local_tree.root_dir)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .or(Some(self.local_tree.root_dir.as_str()))
+                };
                 if let Some(act) = show_top_bar(
                     ui,
                     self.connection_info.as_ref(),
                     self.connect_modal.connecting,
+                    local_root_name,
                     active_tab_ref.is_some_and(|t| t.dirty),
                     active_tab_ref.is_some(),
                     self.sidebar_visible,
                     self.terminal_visible,
-                    self.config.editor.font_size,
+                    self.config.editor.wrap_lines,
                 ) {
                     match act {
-                        TopBarAction::OpenConnectModal => self.connect_modal.open = true,
-                        TopBarAction::Disconnect => self.disconnect(),
+                        TopBarAction::NewUntitledFile => self.create_untitled_tab(),
+                        TopBarAction::OpenLocalFile => self.spawn_file_dialog(DialogKind::OpenFile),
+                        TopBarAction::OpenLocalFolder => {
+                            self.spawn_file_dialog(DialogKind::OpenFolder)
+                        }
                         TopBarAction::SaveActiveTab => {
                             if let Some(idx) = self.active_tab {
                                 self.request_save_tab(idx);
                             }
                         }
-                        TopBarAction::OpenQuickRun => {
-                            self.quick_run.open = true;
-                            self.quick_run.request_focus = true;
+                        TopBarAction::SaveAsActiveTab => {
+                            if let Some(idx) = self.active_tab {
+                                self.spawn_file_dialog(DialogKind::SaveAs { tab_index: idx });
+                            }
                         }
-                        TopBarAction::ToggleTerminal => {
-                            self.terminal_visible = !self.terminal_visible;
+                        TopBarAction::CloseActiveTab => {
+                            if let Some(idx) = self.active_tab {
+                                self.request_close_tab(idx);
+                            }
                         }
-                        TopBarAction::OpenNewTerminal => {
-                            let cwd = if self.file_tree.root_dir.is_empty() {
-                                None
-                            } else {
-                                Some(self.file_tree.root_dir.clone())
-                            };
-                            self.spawn_terminal(cwd, None);
+                        TopBarAction::ToggleFind => {
+                            self.find_bar.open = !self.find_bar.open;
+                            self.find_bar.show_replace = false;
+                            self.find_bar.request_focus = self.find_bar.open;
+                        }
+                        TopBarAction::ToggleReplace => {
+                            self.find_bar.open = true;
+                            self.find_bar.show_replace = true;
+                            self.find_bar.request_focus = true;
                         }
                         TopBarAction::ToggleSidebar => {
                             self.sidebar_visible = !self.sidebar_visible;
                         }
-                        TopBarAction::ToggleFind => {
-                            self.find_bar.open = !self.find_bar.open;
-                            self.find_bar.request_focus = self.find_bar.open;
+                        TopBarAction::ToggleTerminal => {
+                            self.terminal_visible = !self.terminal_visible;
                         }
+                        TopBarAction::ToggleWordWrap => {
+                            self.toggle_word_wrap();
+                        }
+                        TopBarAction::OpenNewTerminal => {
+                            let cwd = if self.remote_tree.root_dir.is_empty() {
+                                None
+                            } else {
+                                Some(self.remote_tree.root_dir.clone())
+                            };
+                            self.spawn_terminal(cwd, None);
+                        }
+                        TopBarAction::OpenQuickRun => {
+                            self.quick_run.open = true;
+                            self.quick_run.request_focus = true;
+                        }
+                        TopBarAction::OpenConnectModal => self.connect_modal.open = true,
+                        TopBarAction::Disconnect => self.disconnect(),
                         TopBarAction::ZoomIn => self.adjust_font_size(1.0),
                         TopBarAction::ZoomOut => self.adjust_font_size(-1.0),
                     }
                 }
             });
 
-        // Bottom Status Bar
+        // 2. Bottom Status Bar (24px signature VS Code status bar)
         egui::Panel::bottom("yare_status_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(10, 3))
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                    .fill(theme::BG_CHROME)
+                    .inner_margin(egui::Margin::ZERO)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(toast) = &self.toast {
-                        let color = if toast.is_error {
-                            theme::ACCENT_RED
-                        } else {
-                            theme::ACCENT_GREEN
-                        };
-                        ui.label(RichText::new(&toast.text).size(11.5).color(color));
-                    } else {
-                        ui.label(
-                            RichText::new("Zero-Local-Cache Mode: code & builds stay on remote host")
-                                .size(11.5)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
-                            let pos = tab.editor.cursor_position();
-                            let lang_name = tab
-                                .language
-                                .map(|l| l.display_name())
-                                .unwrap_or("Plain Text");
-                            ui.label(
-                                RichText::new(format!(
-                                    "Ln {}, Col {}   |   {}   |   UTF-8   |   SweetEditor",
-                                    pos.line + 1,
-                                    pos.column + 1,
-                                    lang_name
-                                ))
-                                .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("SweetEditor C++17 Core")
-                                    .size(11.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        }
-                    });
-                });
+                self.show_status_bar(ui);
             });
 
-        // Left Sidebar: Remote File Explorer
+        // 3. Far-Left Activity Bar (46px VS Code icon rail)
+        egui::Panel::left("yare_activity_bar")
+            .resizable(false)
+            .exact_size(46.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_CHROME)
+                    .inner_margin(egui::Margin::ZERO)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+            )
+            .show(ui, |ui| {
+                if let Some(act) = show_activity_bar(
+                    ui,
+                    self.sidebar_visible,
+                    self.find_bar.open,
+                    self.connection_info.is_some(),
+                    self.connect_modal.connecting,
+                    self.terminal_visible,
+                    self.settings_open,
+                ) {
+                    match act {
+                        ActivityBarAction::ToggleExplorer => {
+                            self.sidebar_visible = !self.sidebar_visible;
+                        }
+                        ActivityBarAction::OpenSearch => {
+                            if self.active_tab.is_some() {
+                                self.find_bar.open = !self.find_bar.open;
+                                self.find_bar.request_focus = self.find_bar.open;
+                            } else {
+                                self.show_toast("Open a file first to search inside it", false);
+                            }
+                        }
+                        ActivityBarAction::OpenRemoteModal => {
+                            self.connect_modal.open = true;
+                        }
+                        ActivityBarAction::OpenQuickRun => {
+                            if self.connection_info.is_some() {
+                                self.quick_run.open = true;
+                                self.quick_run.request_focus = true;
+                            } else {
+                                self.connect_modal.open = true;
+                                self.show_toast(
+                                    "Connect a remote host to run remote commands",
+                                    false,
+                                );
+                            }
+                        }
+                        ActivityBarAction::ToggleTerminal => {
+                            self.terminal_visible = !self.terminal_visible;
+                        }
+                        ActivityBarAction::ToggleSettings => {
+                            self.settings_open = !self.settings_open;
+                        }
+                    }
+                }
+            });
+
+        // 4. Primary Side Bar: Local & Remote File Explorer
         if self.sidebar_visible {
             egui::Panel::left("yare_file_explorer")
                 .resizable(true)
-                .default_size(260.0)
+                .default_size(256.0)
                 .size_range(170.0..=520.0)
                 .frame(
                     egui::Frame::new()
                         .fill(theme::BG_SIDEBAR)
-                        .inner_margin(egui::Margin::same(8))
-                        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
                 )
                 .show(ui, |ui| {
+                    let mode = self.explorer_mode;
+                    let remote_connected = self.connection_info.is_some();
+                    let remote_label = self
+                        .connection_info
+                        .as_ref()
+                        .map(|i| i.label.clone());
+                    let has_local_root = !self.local_tree.root_dir.is_empty();
+                    let active_tree = match mode {
+                        ExplorerMode::Local => &mut self.local_tree,
+                        ExplorerMode::Remote => &mut self.remote_tree,
+                    };
                     if let Some(act) = show_file_tree(
                         ui,
-                        &mut self.file_tree,
-                        self.connection_info.is_some(),
+                        active_tree,
+                        mode,
+                        remote_connected,
+                        remote_label.as_deref(),
+                        has_local_root,
                     ) {
                         self.handle_file_tree_action(act);
                     }
                 });
         }
 
-        // Bottom Collapsible Panel: Integrated Remote PTY Terminal
+        // 5. Bottom Collapsible Panel: Integrated Remote PTY Terminal
         if self.terminal_visible {
             egui::Panel::bottom("yare_terminal_panel")
                 .resizable(true)
@@ -1020,9 +1812,9 @@ impl eframe::App for YareApp {
                 .size_range(110.0..=520.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::BG_SIDEBAR)
-                        .inner_margin(egui::Margin::same(6))
-                        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                        .fill(theme::BG_CHROME)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
                 )
                 .show(ui, |ui| {
                     let request_terminal_focus = self.active_terminal.is_some()
@@ -1037,10 +1829,10 @@ impl eframe::App for YareApp {
                     ) {
                         match act {
                             TerminalPanelAction::NewTerminal => {
-                                let cwd = if self.file_tree.root_dir.is_empty() {
+                                let cwd = if self.remote_tree.root_dir.is_empty() {
                                     None
                                 } else {
-                                    Some(self.file_tree.root_dir.clone())
+                                    Some(self.remote_tree.root_dir.clone())
                                 };
                                 self.spawn_terminal(cwd, None);
                             }
@@ -1056,7 +1848,8 @@ impl eframe::App for YareApp {
                                     if self.terminals.is_empty() {
                                         self.active_terminal = None;
                                     } else {
-                                        self.active_terminal = Some(idx.min(self.terminals.len() - 1));
+                                        self.active_terminal =
+                                            Some(idx.min(self.terminals.len() - 1));
                                     }
                                 }
                             }
@@ -1068,10 +1861,12 @@ impl eframe::App for YareApp {
                 });
         }
 
-        // Central Panel: Tab Bar + SweetEditor Canvas (or Welcome Screen)
+        // 6. Central Panel: VS Code Tab Bar + Breadcrumb + SweetEditor Canvas (or Welcome Page)
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_EDITOR))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+
                 if let Some(tab_action) = show_tab_bar(ui, &self.tabs, self.active_tab) {
                     match tab_action {
                         TabBarAction::Select(idx) => {
@@ -1079,26 +1874,29 @@ impl eframe::App for YareApp {
                             self.pending_editor_focus = true;
                         }
                         TabBarAction::Close(idx) => {
-                            if self.tabs.get(idx).is_some_and(|t| t.dirty) {
-                                self.unsaved_prompt = Some(UnsavedClosePrompt {
-                                    tab_index: idx,
-                                    path: self.tabs[idx].path.clone(),
-                                });
-                            } else {
-                                self.close_tab_immediate(idx);
-                            }
+                            self.request_close_tab(idx);
+                        }
+                        TabBarAction::NewUntitled => {
+                            self.create_untitled_tab();
                         }
                     }
                 }
 
                 if let Some(active_idx) = self.active_tab.filter(|&i| i < self.tabs.len()) {
                     let font_size = self.config.editor.font_size;
+                    let wrap_lines = self.config.editor.wrap_lines;
+                    let remote_label = self
+                        .connection_info
+                        .as_ref()
+                        .map(|i| i.label.clone());
                     let request_editor_focus = std::mem::take(&mut self.pending_editor_focus);
                     let ev_out = show_editor_view(
                         ui,
                         &mut self.tabs[active_idx],
                         &mut self.find_bar,
                         font_size,
+                        wrap_lines,
+                        remote_label.as_deref(),
                         self.editor_focus_id,
                         request_editor_focus,
                     );
@@ -1118,12 +1916,15 @@ impl eframe::App for YareApp {
                     if ev_out.zoom_delta.abs() > 0.01 {
                         self.adjust_font_size(ev_out.zoom_delta);
                     }
+                    if ev_out.toggle_wrap {
+                        self.toggle_word_wrap();
+                    }
                 } else {
                     self.show_welcome_screen(ui);
                 }
             });
 
-        // Modals
+        // 7. Modals & Popovers
         if let Some(act) = show_connect_modal(
             &ctx,
             &mut self.connect_modal,
@@ -1197,8 +1998,9 @@ impl eframe::App for YareApp {
         let active_file = self
             .active_tab
             .and_then(|i| self.tabs.get(i))
+            .filter(|t| t.source.is_remote())
             .map(|t| t.path.clone());
-        let root_dir = self.file_tree.root_dir.clone();
+        let root_dir = self.remote_tree.root_dir.clone();
         if let Some(QuickRunAction::RunCommand(cmd)) = show_quick_run_modal(
             &ctx,
             &mut self.quick_run,
@@ -1209,6 +2011,8 @@ impl eframe::App for YareApp {
             self.run_command_in_terminal(cmd);
         }
 
+        self.show_settings_window(&ctx);
+        self.show_path_prompt_dialog(&ctx);
         self.show_unsaved_close_dialog(&ctx);
     }
 
@@ -1219,51 +2023,158 @@ impl eframe::App for YareApp {
 
 impl YareApp {
     fn show_welcome_screen(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.25);
-            ui.label(
-                RichText::new("yare")
-                    .size(40.0)
-                    .strong()
-                    .color(theme::ACCENT_BLUE),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Remote-First Native Code Editor  ·  Rust + SweetEditor")
-                    .size(14.5)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(18.0);
-            if self.connection_info.is_none() {
-                if ui
-                    .add_sized(
-                        egui::vec2(210.0, 36.0),
-                        egui::Button::new(
-                            RichText::new("Connect to Remote Host")
-                                .size(14.0)
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(0x36, 0x52, 0x8F)),
-                    )
-                    .clicked()
-                {
-                    self.connect_modal.open = true;
-                }
-            } else {
-                ui.label(
-                    RichText::new("Select any file from the left Remote Explorer to edit in RAM.")
-                        .size(13.5)
-                        .color(theme::TEXT_SECONDARY),
-                );
-            }
-            ui.add_space(20.0);
-            ui.label(
-                RichText::new(
-                    "Ctrl+S Save   ·   Ctrl+F Find   ·   F5 / Ctrl+Shift+R Quick Run   ·   Ctrl+` Terminal",
-                )
-                .size(12.0)
-                .color(theme::TEXT_MUTED),
-            );
+        let mut open_new = false;
+        let mut open_file = false;
+        let mut open_folder = false;
+        let mut open_remote = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let left_pad = ((ui.available_width() - 640.0) * 0.5).max(36.0);
+            ui.add_space(48.0);
+            ui.horizontal(|ui| {
+                ui.add_space(left_pad);
+                ui.vertical(|ui| {
+                    ui.set_max_width(640.0);
+
+                    ui.label(
+                        RichText::new("yare")
+                            .size(34.0)
+                            .color(theme::TEXT_BRIGHT),
+                    );
+                    ui.label(
+                        RichText::new("Fast native text & remote code editor")
+                            .size(15.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.add_space(28.0);
+
+                    ui.columns(2, |cols| {
+                        // Left column: Start actions (VS Code Get Started style)
+                        cols[0].label(
+                            RichText::new("Start")
+                                .size(15.5)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        cols[0].add_space(8.0);
+
+                        if welcome_link(&mut cols[0], "New Text File...", "Ctrl+N", theme::ACCENT_BLUE) {
+                            open_new = true;
+                        }
+                        if welcome_link(&mut cols[0], "Open Local File...", "Ctrl+O", theme::ACCENT_BLUE) {
+                            open_file = true;
+                        }
+                        if welcome_link(
+                            &mut cols[0],
+                            "Open Local Folder...",
+                            "Ctrl+Shift+O",
+                            theme::ACCENT_BLUE,
+                        ) {
+                            open_folder = true;
+                        }
+                        cols[0].add_space(6.0);
+                        if welcome_link(
+                            &mut cols[0],
+                            "Connect Remote Host (SSH / Relay)...",
+                            "",
+                            theme::ACCENT_CYAN,
+                        ) {
+                            open_remote = true;
+                        }
+
+                        // Right column: Shortcuts & Saved Hosts
+                        cols[1].label(
+                            RichText::new("Shortcuts")
+                                .size(15.5)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        cols[1].add_space(8.0);
+
+                        for (desc, keys) in [
+                            ("Save File", "Ctrl+S"),
+                            ("Find / Replace", "Ctrl+F / Ctrl+H"),
+                            ("Toggle Side Bar", "Ctrl+B"),
+                            ("Toggle Terminal", "Ctrl+`"),
+                            ("Toggle Word Wrap", "Alt+Z"),
+                            ("Quick Run (Remote)", "F5"),
+                        ] {
+                            cols[1].horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(desc)
+                                        .size(12.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(theme::BG_ELEVATED)
+                                            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                                            .corner_radius(CornerRadius::same(3))
+                                            .inner_margin(egui::Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(keys)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(theme::TEXT_PRIMARY),
+                                                );
+                                            });
+                                    },
+                                );
+                            });
+                            cols[1].add_space(4.0);
+                        }
+                    });
+
+                    ui.add_space(28.0);
+                    egui::Frame::new()
+                        .fill(theme::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Tip: Drag & drop any local file or folder into this window to edit immediately, or connect a remote SSH / Relay host when you want zero-local-cache remote development.")
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                });
+            });
         });
+
+        if open_new {
+            self.create_untitled_tab();
+        }
+        if open_file {
+            self.spawn_file_dialog(DialogKind::OpenFile);
+        }
+        if open_folder {
+            self.spawn_file_dialog(DialogKind::OpenFolder);
+        }
+        if open_remote {
+            self.connect_modal.open = true;
+        }
     }
+}
+
+fn welcome_link(ui: &mut egui::Ui, label: &str, shortcut: &str, color: Color32) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        if ui
+            .add(egui::Button::new(RichText::new(label).size(13.0).color(color)).frame(false))
+            .clicked()
+        {
+            clicked = true;
+        }
+        if !shortcut.is_empty() {
+            ui.label(
+                RichText::new(shortcut)
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+    });
+    ui.add_space(3.0);
+    clicked
 }

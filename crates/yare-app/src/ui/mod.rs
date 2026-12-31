@@ -1,3 +1,4 @@
+pub mod activity_bar;
 pub mod connect_modal;
 pub mod editor_view;
 pub mod file_tree;

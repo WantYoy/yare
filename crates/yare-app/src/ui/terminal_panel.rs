@@ -22,14 +22,23 @@ pub fn show_terminal_panel(
 ) -> Option<TerminalPanelAction> {
     let mut action = None;
 
-    // Terminal tab header strip
+    // VS Code-style Bottom Panel header strip
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("REMOTE TERMINAL")
-                .strong()
-                .size(11.5)
-                .color(theme::TEXT_SECONDARY),
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let tab_resp = ui.label(
+            RichText::new("TERMINAL")
+                .size(11.0)
+                .color(theme::TEXT_BRIGHT),
         );
+        // Active bottom panel underline
+        ui.painter().line_segment(
+            [
+                Pos2::new(tab_resp.rect.min.x, tab_resp.rect.max.y + 3.0),
+                Pos2::new(tab_resp.rect.max.x, tab_resp.rect.max.y + 3.0),
+            ],
+            egui::Stroke::new(1.5, theme::ACCENT_BLUE),
+        );
+
         ui.separator();
 
         for (idx, term) in terminals.iter().enumerate() {
@@ -39,11 +48,24 @@ pub fn show_terminal_panel(
             } else {
                 term.title.clone()
             };
-            if ui.selectable_label(is_active, label).clicked() {
+            if ui
+                .selectable_label(
+                    is_active,
+                    RichText::new(label).size(11.5).color(if is_active {
+                        theme::TEXT_BRIGHT
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
+                )
+                .clicked()
+            {
                 action = Some(TerminalPanelAction::SelectTerminal(idx));
             }
             if ui
-                .small_button("×")
+                .add(
+                    egui::Button::new(RichText::new("×").size(12.0).color(theme::TEXT_MUTED))
+                        .frame(false),
+                )
                 .on_hover_text("Close terminal session")
                 .clicked()
             {
@@ -52,16 +74,40 @@ pub fn show_terminal_panel(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Hide").clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("×").size(14.0).color(theme::TEXT_SECONDARY))
+                        .frame(false),
+                )
+                .on_hover_text("Hide Panel (Ctrl+`)")
+                .clicked()
+            {
                 action = Some(TerminalPanelAction::HidePanel);
             }
-            if connected && ui.small_button("+ New Shell").clicked() {
+            if connected
+                && ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("+ New Shell")
+                                .size(11.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+            {
                 action = Some(TerminalPanelAction::NewTerminal);
             }
         });
     });
 
-    ui.separator();
+    let sep = ui.available_rect_before_wrap();
+    ui.painter().line_segment(
+        [Pos2::new(sep.min.x, sep.min.y), Pos2::new(sep.max.x, sep.min.y)],
+        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+    );
+    ui.add_space(2.0);
 
     let Some(active_idx) = active.filter(|&i| i < terminals.len()) else {
         ui.centered_and_justified(|ui| {
@@ -276,7 +322,7 @@ pub fn show_terminal_panel(
         painter.rect_stroke(
             rect.shrink(0.5),
             0.0,
-            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x7A, 0xA2, 0xF7, 0x70)),
+            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x00, 0x78, 0xD4, 0x80)),
             egui::StrokeKind::Inside,
         );
         if !term.exited {
@@ -389,23 +435,24 @@ pub fn vt100_color_to_color32(color: vt100::Color, is_fg: bool) -> Color32 {
 }
 
 fn xterm_256_color(idx: u8) -> Color32 {
+    // VS Code Dark Modern terminal ANSI-16 palette
     const ANSI16: [(u8, u8, u8); 16] = [
-        (0x15, 0x16, 0x1E), // black
-        (0xF7, 0x76, 0x8E), // red
-        (0x9E, 0xCE, 0x6A), // green
-        (0xE0, 0xAF, 0x68), // yellow
-        (0x7A, 0xA2, 0xF7), // blue
-        (0xBB, 0x9A, 0xF7), // magenta
-        (0x7D, 0xCF, 0xFF), // cyan
-        (0xA9, 0xB1, 0xD6), // white
-        (0x41, 0x48, 0x68), // bright black
-        (0xFF, 0x89, 0x9D), // bright red
-        (0xB9, 0xF2, 0x7C), // bright green
-        (0xFF, 0xC7, 0x77), // bright yellow
-        (0x8D, 0xB0, 0xFF), // bright blue
-        (0xD2, 0xB5, 0xFF), // bright magenta
-        (0xA4, 0xE5, 0xFF), // bright cyan
-        (0xEB, 0xEF, 0xFF), // bright white
+        (0x18, 0x18, 0x18), // black
+        (0xCD, 0x31, 0x31), // red
+        (0x89, 0xD1, 0x85), // green
+        (0xE5, 0xE5, 0x10), // yellow
+        (0x24, 0x72, 0xC8), // blue
+        (0xBC, 0x3F, 0xBC), // magenta
+        (0x11, 0xA8, 0xCD), // cyan
+        (0xE5, 0xE5, 0xE5), // white
+        (0x66, 0x66, 0x66), // bright black
+        (0xF1, 0x4C, 0x4C), // bright red
+        (0x23, 0xD1, 0x8B), // bright green
+        (0xF5, 0xF5, 0x43), // bright yellow
+        (0x3B, 0x8E, 0xEA), // bright blue
+        (0xD6, 0x70, 0xD6), // bright magenta
+        (0x29, 0xB8, 0xDB), // bright cyan
+        (0xFF, 0xFF, 0xFF), // bright white
     ];
     if (idx as usize) < ANSI16.len() {
         let (r, g, b) = ANSI16[idx as usize];

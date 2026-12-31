@@ -71,13 +71,17 @@ pub struct EditorViewOutput {
     pub open_find: bool,
     pub open_replace: bool,
     pub zoom_delta: f32,
+    pub toggle_wrap: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_editor_view(
     ui: &mut egui::Ui,
     tab: &mut EditorTab,
     find_bar: &mut FindBarState,
     font_size: f32,
+    wrap_lines: bool,
+    remote_label: Option<&str>,
     editor_focus_id: Id,
     request_focus: bool,
 ) -> EditorViewOutput {
@@ -86,6 +90,7 @@ pub fn show_editor_view(
         open_find: false,
         open_replace: false,
         zoom_delta: 0.0,
+        toggle_wrap: false,
     };
 
     let ctx = ui.ctx().clone();
@@ -93,6 +98,9 @@ pub fn show_editor_view(
     let metrics = measurer.font_metrics();
     let ascent = metrics.ascent;
     let line_height = metrics.line_height();
+
+    // VS Code-style slim breadcrumb strip
+    show_breadcrumb_bar(ui, tab, wrap_lines, remote_label, &mut output);
 
     // Floating Find / Replace bar inside top-right of the editor area
     if find_bar.open {
@@ -174,7 +182,7 @@ pub fn show_editor_view(
                         }
                     }
                 }
-                Event::PointerMoved(pos) if response.dragged() => {
+                Event::PointerMoved(pos) if response.dragged() || (response.hovered() && rect.contains(*pos)) => {
                     let local = *pos - rect.min;
                     let ge = GestureEvent::mouse(
                         GestureEventType::MouseMove,
@@ -187,23 +195,33 @@ pub fn show_editor_view(
                     }
                 }
                 Event::MouseWheel {
+                    unit,
                     delta,
                     modifiers: mods,
                     ..
                 } if response.hovered() => {
                     if mods.ctrl || mods.command {
-                        output.zoom_delta += if delta.y > 0.0 { 1.0 } else { -1.0 };
+                        if delta.y.abs() > f32::EPSILON {
+                            output.zoom_delta += if delta.y > 0.0 { 1.0 } else { -1.0 };
+                        }
                     } else {
                         let pointer = ui
                             .input(|i| i.pointer.hover_pos())
                             .unwrap_or(rect.center());
                         let local = pointer - rect.min;
-                        // Scale scroll deltas to crisp pixel wheel offsets for SweetEditor
+                        // Convert MouseWheelUnit into pixels: on Windows/Linux standard mouse
+                        // wheels emit MouseWheelUnit::Line (e.g. ±1..3 lines per notch), whereas
+                        // trackpads emit MouseWheelUnit::Point.
+                        let px_delta = match unit {
+                            egui::MouseWheelUnit::Point => *delta,
+                            egui::MouseWheelUnit::Line => *delta * (line_height * 2.0).max(40.0),
+                            egui::MouseWheelUnit::Page => *delta * rect.height(),
+                        };
                         let ge = GestureEvent::wheel(
                             local.x,
                             local.y,
-                            delta.x * 2.5,
-                            delta.y * 2.5,
+                            px_delta.x,
+                            px_delta.y,
                             map_modifiers(*mods),
                         );
                         if let Ok(res) = tab.editor.handle_gesture_event(&ge, &mut measurer) {
@@ -670,6 +688,86 @@ fn paint_scrollbar(
     painter.rect_filled(thumb, 3.0, thumb_color);
 }
 
+fn show_breadcrumb_bar(
+    ui: &mut egui::Ui,
+    tab: &EditorTab,
+    wrap_lines: bool,
+    remote_label: Option<&str>,
+    output: &mut EditorViewOutput,
+) {
+    egui::Frame::new()
+        .fill(theme::BG_EDITOR)
+        .inner_margin(egui::Margin::symmetric(12, 3))
+        .stroke(Stroke::new(0.0, Color32::TRANSPARENT))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (origin_tag, origin_color) = match &tab.source {
+                    crate::state::TabSource::Remote(_) => {
+                        (remote_label.unwrap_or("Remote"), theme::ACCENT_CYAN)
+                    }
+                    crate::state::TabSource::Local(_) => ("Local", theme::TEXT_SECONDARY),
+                    crate::state::TabSource::Untitled { .. } => ("Scratch", theme::ACCENT_AMBER),
+                };
+                ui.label(RichText::new(origin_tag).size(11.5).color(origin_color));
+                ui.label(RichText::new("›").size(11.5).color(theme::TEXT_MUTED));
+
+                let segments: Vec<&str> = tab
+                    .path
+                    .split(['/', '\\'])
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let start = segments.len().saturating_sub(4);
+                if start > 0 {
+                    ui.label(RichText::new("…").size(11.5).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new("›").size(11.5).color(theme::TEXT_MUTED));
+                }
+                for (i, seg) in segments[start..].iter().enumerate() {
+                    let is_last = start + i + 1 == segments.len();
+                    let color = if is_last {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_SECONDARY
+                    };
+                    ui.label(RichText::new(*seg).size(11.5).color(color));
+                    if !is_last {
+                        ui.label(RichText::new("›").size(11.5).color(theme::TEXT_MUTED));
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let wrap_text = if wrap_lines { "Wrap: On" } else { "Wrap: Off" };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(wrap_text)
+                                    .size(11.0)
+                                    .color(if wrap_lines {
+                                        theme::TEXT_BRIGHT
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    }),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Toggle Word Wrap (Alt+Z)")
+                        .clicked()
+                    {
+                        output.toggle_wrap = true;
+                    }
+                });
+            });
+        });
+    let line_rect = ui.available_rect_before_wrap();
+    ui.painter().line_segment(
+        [
+            Pos2::new(line_rect.min.x, line_rect.min.y),
+            Pos2::new(line_rect.max.x, line_rect.min.y),
+        ],
+        Stroke::new(1.0, theme::BORDER_SUBTLE),
+    );
+}
+
 fn show_find_bar(
     ui: &mut egui::Ui,
     tab: &mut EditorTab,
@@ -677,10 +775,10 @@ fn show_find_bar(
     measurer: &mut EguiTextMeasurer<'_>,
 ) {
     egui::Frame::new()
-        .fill(theme::BG_PANEL)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::BG_ELEVATED)
+        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
         .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(8, 5))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Find:").size(12.0).color(theme::TEXT_SECONDARY));
@@ -887,6 +985,7 @@ mod tests {
         let doc = Document::from_utf8(initial_text);
         editor.set_document(doc, &mut measurer).unwrap();
         EditorTab {
+            source: crate::state::TabSource::Local(std::path::PathBuf::from("/srv/test.rs")),
             path: "/srv/test.rs".to_string(),
             title: "test.rs".to_string(),
             language: None,
@@ -920,7 +1019,16 @@ mod tests {
                     let _ = ui.button("test.rs");
                 });
                 egui::CentralPanel::default().show(ui, |ui| {
-                    show_editor_view(ui, tab, find_bar, 14.0, focus_id, request_focus);
+                    show_editor_view(
+                        ui,
+                        tab,
+                        find_bar,
+                        14.0,
+                        false,
+                        None,
+                        focus_id,
+                        request_focus,
+                    );
                 });
             });
             let ime_enabled = out.platform_output.ime.is_some();
@@ -1139,5 +1247,91 @@ mod tests {
             false,
         );
         assert!(focused, "programmatic focus must persist into next frame");
+    }
+
+    #[test]
+    fn editor_view_scrolls_smoothly_on_line_unit_mouse_wheel() {
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_wheel_editor_canvas");
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 300.0));
+        let long_doc: String = (0..150)
+            .map(|i| format!("line {i:03}: let value_{i} = {i} * 2;\n"))
+            .collect();
+        let mut tab = make_test_tab(&ctx, &long_doc);
+        let mut find_bar = FindBarState::default();
+
+        let run_frame = |tab: &mut EditorTab,
+                         find_bar: &mut FindBarState,
+                         raw_input: egui::RawInput|
+         -> i32 {
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show_editor_view(ui, tab, find_bar, 14.0, false, None, focus_id, false);
+                });
+            });
+            out.textures_delta.clear();
+            tab.render_model
+                .as_ref()
+                .and_then(|m| m.lines.first())
+                .map(|l| l.logical_line)
+                .unwrap_or(0)
+        };
+
+        // Frame 1: initial layout at top
+        let first_line = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![Event::PointerMoved(Pos2::new(200.0, 150.0))],
+                ..Default::default()
+            },
+        );
+        assert_eq!(first_line, 0);
+
+        // Frame 2: standard mouse wheel notch down (MouseWheelUnit::Line, delta.y = -3.0)
+        let scrolled_line = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(200.0, 150.0)),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, -3.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(
+            scrolled_line >= 3,
+            "mouse wheel down (Line -3.0) should scroll down several lines, got first visible line {scrolled_line}"
+        );
+
+        // Frame 3: mouse wheel back up returns to line 0
+        let back_top = run_frame(
+            &mut tab,
+            &mut find_bar,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::PointerMoved(Pos2::new(200.0, 150.0)),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, 10.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(back_top, 0, "scrolling back up should reach top of file");
     }
 }

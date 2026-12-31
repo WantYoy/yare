@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,10 +10,57 @@ use yare_remote::{
 };
 use yare_syntax::LanguageId;
 
-/// Maximum remote file size opened directly without confirmation (10 MiB).
+use crate::dialogs::DialogOutcome;
+
+/// Maximum file size opened directly without confirmation (10 MiB).
 pub const MAX_DIRECT_OPEN_BYTES: u64 = 10 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabSource {
+    Untitled { index: u64 },
+    Local(PathBuf),
+    Remote(String),
+}
+
+impl TabSource {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    pub fn display_path(&self) -> String {
+        match self {
+            Self::Untitled { index } => format!("Untitled-{index}"),
+            Self::Local(p) => p.to_string_lossy().into_owned(),
+            Self::Remote(p) => p.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExplorerMode {
+    #[default]
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    OpenFile,
+    OpenFolder,
+    SaveAs { tab_index: usize },
+}
+
+pub struct PathPromptState {
+    pub kind: DialogKind,
+    pub input: String,
+    pub request_focus: bool,
+}
+
 pub enum AppEvent {
+    DialogFinished {
+        kind: DialogKind,
+        outcome: DialogOutcome,
+    },
     HostKeyPrompt(HostKeyPrompt),
     RelayMachinesLoaded(Vec<MachineInfo>),
     RelayMachinesFailed(String),
@@ -69,6 +117,7 @@ pub enum AppEvent {
 }
 
 pub struct EditorTab {
+    pub source: TabSource,
     pub path: String,
     pub title: String,
     pub language: Option<LanguageId>,
@@ -163,7 +212,8 @@ impl Default for ConnectModalState {
         let form = HostProfile::default();
         let auth_is_password = matches!(form.auth, yare_remote::AuthConfig::AskPassword);
         Self {
-            open: true,
+            // Start directly in the editor workbench (usable offline as a local text editor).
+            open: false,
             mode: ConnectMode::DirectSsh,
             form,
             auth_is_password,
@@ -203,7 +253,8 @@ pub struct QuickRunState {
 
 pub struct UnsavedClosePrompt {
     pub tab_index: usize,
-    pub path: String,
+    pub title: String,
+    pub is_remote: bool,
 }
 
 pub struct ToastMessage {

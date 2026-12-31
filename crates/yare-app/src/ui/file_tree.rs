@@ -1,10 +1,18 @@
-use egui::{Align2, RichText, Window};
+use std::path::Path;
+
+use egui::{Align2, Pos2, RichText, Sense, Stroke, Vec2, Window};
 use yare_remote::{EntryKind, RemoteEntry, join_remote_path, parent_remote_path};
 
-use crate::state::{FileTreeState, FsDialogState};
+use crate::local_fs::{join_local_path, parent_local_path};
+use crate::state::{ExplorerMode, FileTreeState, FsDialogState};
 use crate::ui::theme;
 
 pub enum FileTreeAction {
+    SwitchMode(ExplorerMode),
+    OpenLocalFolderDialog,
+    OpenLocalFileDialog,
+    NewUntitledFile,
+    OpenConnectModal,
     ChangeRoot(String),
     RefreshDir(String),
     ExpandDir(String),
@@ -16,68 +24,217 @@ pub enum FileTreeAction {
     OpenTerminalInDir(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_file_tree(
     ui: &mut egui::Ui,
     state: &mut FileTreeState,
-    connected: bool,
+    mode: ExplorerMode,
+    remote_connected: bool,
+    remote_label: Option<&str>,
+    has_local_root: bool,
 ) -> Option<FileTreeAction> {
     let mut action = None;
 
+    // Top EXPLORER header bar
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("REMOTE EXPLORER")
-                .strong()
-                .size(11.5)
+            RichText::new("EXPLORER")
+                .size(11.0)
                 .color(theme::TEXT_SECONDARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if connected {
-                if ui
-                    .small_button("↻")
-                    .on_hover_text("Refresh root directory")
-                    .clicked()
-                {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let has_workspace = !state.root_dir.is_empty();
+            if has_workspace {
+                if small_icon_btn(ui, "↻", "Refresh Explorer") {
                     action = Some(FileTreeAction::RefreshDir(state.root_dir.clone()));
                 }
-                if ui
-                    .small_button("+Dir")
-                    .on_hover_text("New directory in root")
-                    .clicked()
-                {
+                if small_icon_btn(ui, "+D", "New Folder") {
                     state.pending_dialog = Some(FsDialogState::NewDir {
                         parent_dir: state.root_dir.clone(),
                         name: String::new(),
                     });
                 }
-                if ui
-                    .small_button("+File")
-                    .on_hover_text("New file in root")
-                    .clicked()
-                {
+                if small_icon_btn(ui, "+F", "New File") {
                     state.pending_dialog = Some(FsDialogState::NewFile {
                         parent_dir: state.root_dir.clone(),
                         name: String::new(),
                     });
                 }
             }
+            if mode == ExplorerMode::Local
+                && small_icon_btn(ui, "Folder", "Open Local Folder (Ctrl+Shift+O)")
+            {
+                action = Some(FileTreeAction::OpenLocalFolderDialog);
+            }
         });
     });
 
-    if !connected {
-        ui.add_space(16.0);
-        ui.label(
-            RichText::new("Connect to a remote SSH host to browse files without local copies.")
-                .size(12.0)
-                .color(theme::TEXT_MUTED),
-        );
-        return None;
+    // Mode switcher when remote is connected (lets user browse either Local or Remote)
+    if remote_connected {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let local_btn = egui::Button::new(
+                RichText::new("Local")
+                    .size(11.5)
+                    .color(if mode == ExplorerMode::Local {
+                        theme::TEXT_BRIGHT
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
+            )
+            .fill(if mode == ExplorerMode::Local {
+                theme::BG_LIST_ACTIVE
+            } else {
+                theme::BG_ELEVATED
+            });
+            if ui.add(local_btn).clicked() && mode != ExplorerMode::Local {
+                action = Some(FileTreeAction::SwitchMode(ExplorerMode::Local));
+            }
+
+            let remote_title = remote_label.unwrap_or("Remote");
+            let remote_btn = egui::Button::new(
+                RichText::new(remote_title)
+                    .size(11.5)
+                    .color(if mode == ExplorerMode::Remote {
+                        theme::TEXT_BRIGHT
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
+            )
+            .fill(if mode == ExplorerMode::Remote {
+                theme::ACCENT_REMOTE
+            } else {
+                theme::BG_ELEVATED
+            });
+            if ui.add(remote_btn).clicked() && mode != ExplorerMode::Remote {
+                action = Some(FileTreeAction::SwitchMode(ExplorerMode::Remote));
+            }
+        });
     }
 
-    // Root directory switcher bar
+    ui.add_space(2.0);
+    let divider = ui.available_rect_before_wrap();
+    ui.painter().line_segment(
+        [
+            Pos2::new(divider.min.x, divider.min.y),
+            Pos2::new(divider.max.x, divider.min.y),
+        ],
+        Stroke::new(1.0, theme::BORDER_SUBTLE),
+    );
+    ui.add_space(4.0);
+
+    // Empty Explorer state (VS Code "No Folder Opened" experience)
+    if state.root_dir.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(if mode == ExplorerMode::Local {
+                "You have not yet opened a folder."
+            } else {
+                "No remote directory loaded."
+            })
+            .size(12.5)
+            .color(theme::TEXT_PRIMARY),
+        );
+        ui.add_space(10.0);
+
+        let btn_w = (ui.available_width() - 4.0).max(120.0);
+        if ui
+            .add_sized(
+                Vec2::new(btn_w, 28.0),
+                egui::Button::new(RichText::new("Open Folder").color(theme::TEXT_BRIGHT))
+                    .fill(theme::ACCENT_BLUE),
+            )
+            .clicked()
+        {
+            action = Some(FileTreeAction::OpenLocalFolderDialog);
+        }
+        ui.add_space(4.0);
+        if ui
+            .add_sized(
+                Vec2::new(btn_w, 26.0),
+                egui::Button::new(RichText::new("Open File...").color(theme::TEXT_PRIMARY)),
+            )
+            .clicked()
+        {
+            action = Some(FileTreeAction::OpenLocalFileDialog);
+        }
+        ui.add_space(4.0);
+        if ui
+            .add_sized(
+                Vec2::new(btn_w, 26.0),
+                egui::Button::new(RichText::new("New Text File").color(theme::TEXT_PRIMARY)),
+            )
+            .clicked()
+        {
+            action = Some(FileTreeAction::NewUntitledFile);
+        }
+
+        if !remote_connected {
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Or edit directly on a remote Linux host with zero local cache:")
+                    .size(11.5)
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    Vec2::new(btn_w, 28.0),
+                    egui::Button::new(
+                        RichText::new("Connect Remote Host").color(theme::TEXT_BRIGHT),
+                    )
+                    .fill(theme::ACCENT_REMOTE),
+                )
+                .clicked()
+            {
+                action = Some(FileTreeAction::OpenConnectModal);
+            }
+        } else if has_local_root && mode == ExplorerMode::Remote {
+            ui.add_space(8.0);
+            if ui.button("Switch to Local Folder").clicked() {
+                action = Some(FileTreeAction::SwitchMode(ExplorerMode::Local));
+            }
+        }
+
+        return action;
+    }
+
+    // Active workspace root bar (compact, editable path input)
+    let folder_title = Path::new(&state.root_dir)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.root_dir.clone());
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(folder_title.to_uppercase())
+                .strong()
+                .size(11.5)
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let tag = if mode == ExplorerMode::Remote {
+                "REMOTE"
+            } else {
+                "LOCAL"
+            };
+            let color = if mode == ExplorerMode::Remote {
+                theme::ACCENT_CYAN
+            } else {
+                theme::TEXT_MUTED
+            };
+            ui.label(RichText::new(tag).size(10.0).color(color));
+        });
+    });
+
     ui.horizontal(|ui| {
         let edit = ui.add(
             egui::TextEdit::singleline(&mut state.root_input)
-                .desired_width(ui.available_width() - 44.0)
+                .desired_width((ui.available_width() - 36.0).max(80.0))
                 .font(egui::TextStyle::Monospace),
         );
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -88,21 +245,32 @@ pub fn show_file_tree(
         }
     });
 
-    ui.separator();
+    ui.add_space(4.0);
 
     let root = state.root_dir.clone();
-    egui::ScrollArea::both()
+    egui::ScrollArea::vertical()
+        .id_salt(("yare_explorer_scroll", mode as u8))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            render_dir_children(ui, state, &root, 0, &mut action);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            render_dir_children(ui, state, &root, 0, mode, &mut action);
         });
 
-    // Handle modal dialog for New File / New Dir / Rename / Delete
-    if let Some(dialog_action) = show_fs_dialog(ui.ctx(), state) {
+    // Modal dialog for New File / New Dir / Rename / Delete
+    if let Some(dialog_action) = show_fs_dialog(ui.ctx(), state, mode) {
         action = Some(dialog_action);
     }
 
     action
+}
+
+fn small_icon_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.0).color(theme::TEXT_SECONDARY))
+            .frame(false),
+    )
+    .on_hover_text(tooltip)
+    .clicked()
 }
 
 fn render_dir_children(
@@ -110,11 +278,12 @@ fn render_dir_children(
     state: &mut FileTreeState,
     dir_path: &str,
     depth: usize,
+    mode: ExplorerMode,
     action: &mut Option<FileTreeAction>,
 ) {
     if state.loading.contains(dir_path) {
         ui.horizontal(|ui| {
-            ui.add_space((depth as f32) * 14.0 + 16.0);
+            ui.add_space((depth as f32) * 14.0 + 18.0);
             ui.label(
                 RichText::new("Loading...")
                     .size(11.5)
@@ -131,7 +300,7 @@ fn render_dir_children(
 
     if entries.is_empty() && depth == 0 {
         ui.label(
-            RichText::new("(empty directory)")
+            RichText::new("(empty folder)")
                 .size(12.0)
                 .color(theme::TEXT_MUTED),
         );
@@ -143,114 +312,181 @@ fn render_dir_children(
         let is_expanded = state.expanded.contains(&entry.path);
         let is_selected = state.selected_path.as_deref() == Some(entry.path.as_str());
 
-        let indent = (depth as f32) * 14.0;
-        let prefix = if is_dir {
-            if is_expanded { "▾ " } else { "▸ " }
-        } else {
-            "  "
-        };
+        let row_h = 22.0;
+        let full_w = ui.available_width().max(120.0);
+        let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, row_h), Sense::click());
 
-        let text_color = if is_dir {
-            theme::ACCENT_BLUE
-        } else if entry.kind == EntryKind::Symlink {
-            theme::ACCENT_CYAN
-        } else {
-            theme::TEXT_PRIMARY
-        };
+        let painter = ui.painter_at(row_rect);
+        if is_selected {
+            painter.rect_filled(row_rect, 2.0, theme::BG_LIST_ACTIVE);
+        } else if resp.hovered() {
+            painter.rect_filled(row_rect, 2.0, theme::BG_HOVER);
+        }
 
-        ui.horizontal(|ui| {
-            ui.add_space(indent);
-            let resp = ui.selectable_label(
-                is_selected,
-                RichText::new(format!("{prefix}{}", entry.name))
-                    .size(13.0)
-                    .color(text_color),
+        // Subtle VS Code tree indent guides
+        for lvl in 0..depth {
+            let gx = row_rect.min.x + 8.0 + (lvl as f32) * 14.0;
+            painter.line_segment(
+                [Pos2::new(gx, row_rect.min.y), Pos2::new(gx, row_rect.max.y)],
+                Stroke::new(1.0, theme::BORDER_SUBTLE),
             );
+        }
 
-            if resp.clicked() {
-                state.selected_path = Some(entry.path.clone());
-                if is_dir {
-                    if is_expanded {
-                        state.expanded.remove(&entry.path);
-                    } else {
-                        state.expanded.insert(entry.path.clone());
-                        if !state.children.contains_key(&entry.path) {
-                            *action = Some(FileTreeAction::ExpandDir(entry.path.clone()));
-                        }
-                    }
+        let x = row_rect.min.x + 6.0 + (depth as f32) * 14.0;
+        let cy = row_rect.center().y;
+
+        if is_dir {
+            // Chevron
+            let chevron = if is_expanded { "▾" } else { "▸" };
+            painter.text(
+                Pos2::new(x, cy),
+                Align2::LEFT_CENTER,
+                chevron,
+                egui::FontId::proportional(11.0),
+                theme::TEXT_SECONDARY,
+            );
+            // Folder name
+            painter.text(
+                Pos2::new(x + 14.0, cy),
+                Align2::LEFT_CENTER,
+                &entry.name,
+                egui::FontId::proportional(12.5),
+                if is_selected {
+                    theme::TEXT_BRIGHT
                 } else {
-                    *action = Some(FileTreeAction::OpenFile(entry.clone()));
+                    theme::TEXT_PRIMARY
+                },
+            );
+        } else {
+            // Language extension badge
+            let (badge, badge_color) = theme::file_badge(&entry.name);
+            painter.text(
+                Pos2::new(x + 10.0, cy),
+                Align2::CENTER_CENTER,
+                badge,
+                egui::FontId::monospace(9.0),
+                badge_color,
+            );
+            let name_color = if is_selected {
+                theme::TEXT_BRIGHT
+            } else if entry.kind == EntryKind::Symlink {
+                theme::ACCENT_CYAN
+            } else {
+                theme::TEXT_PRIMARY
+            };
+            painter.text(
+                Pos2::new(x + 24.0, cy),
+                Align2::LEFT_CENTER,
+                &entry.name,
+                egui::FontId::proportional(12.5),
+                name_color,
+            );
+        }
+
+        if resp.clicked() {
+            state.selected_path = Some(entry.path.clone());
+            if is_dir {
+                if is_expanded {
+                    state.expanded.remove(&entry.path);
+                } else {
+                    state.expanded.insert(entry.path.clone());
+                    if !state.children.contains_key(&entry.path) {
+                        *action = Some(FileTreeAction::ExpandDir(entry.path.clone()));
+                    }
                 }
+            } else {
+                *action = Some(FileTreeAction::OpenFile(entry.clone()));
             }
+        }
 
-            resp.context_menu(|ui| {
-                if is_dir {
-                    if ui.button("Refresh").clicked() {
-                        *action = Some(FileTreeAction::RefreshDir(entry.path.clone()));
-                        ui.close();
-                    }
-                    if ui.button("New File Here...").clicked() {
-                        state.pending_dialog = Some(FsDialogState::NewFile {
-                            parent_dir: entry.path.clone(),
-                            name: String::new(),
-                        });
-                        ui.close();
-                    }
-                    if ui.button("New Folder Here...").clicked() {
-                        state.pending_dialog = Some(FsDialogState::NewDir {
-                            parent_dir: entry.path.clone(),
-                            name: String::new(),
-                        });
-                        ui.close();
-                    }
-                    if ui.button("Open Terminal Here").clicked() {
-                        *action = Some(FileTreeAction::OpenTerminalInDir(entry.path.clone()));
-                        ui.close();
-                    }
-                    ui.separator();
-                } else {
-                    if ui.button("Open").clicked() {
-                        *action = Some(FileTreeAction::OpenFile(entry.clone()));
-                        ui.close();
-                    }
-                }
-                if ui.button("Copy Remote Path").clicked() {
-                    ui.ctx().copy_text(entry.path.clone());
+        resp.context_menu(|ui| {
+            if is_dir {
+                if ui.button("Refresh").clicked() {
+                    *action = Some(FileTreeAction::RefreshDir(entry.path.clone()));
                     ui.close();
                 }
-                if ui.button("Rename...").clicked() {
-                    state.pending_dialog = Some(FsDialogState::Rename {
-                        old_path: entry.path.clone(),
-                        new_name: entry.name.clone(),
+                if ui.button("New File...").clicked() {
+                    state.pending_dialog = Some(FsDialogState::NewFile {
+                        parent_dir: entry.path.clone(),
+                        name: String::new(),
                     });
                     ui.close();
                 }
-                if ui
-                    .button(RichText::new("Delete...").color(theme::ACCENT_RED))
-                    .clicked()
-                {
-                    state.pending_dialog = Some(FsDialogState::ConfirmDelete {
-                        entry: entry.clone(),
+                if ui.button("New Folder...").clicked() {
+                    state.pending_dialog = Some(FsDialogState::NewDir {
+                        parent_dir: entry.path.clone(),
+                        name: String::new(),
                     });
                     ui.close();
                 }
-            });
+                if mode == ExplorerMode::Remote && ui.button("Open Terminal Here").clicked() {
+                    *action = Some(FileTreeAction::OpenTerminalInDir(entry.path.clone()));
+                    ui.close();
+                }
+                ui.separator();
+            } else if ui.button("Open").clicked() {
+                *action = Some(FileTreeAction::OpenFile(entry.clone()));
+                ui.close();
+            }
+            if ui.button("Copy Path").clicked() {
+                ui.ctx().copy_text(entry.path.clone());
+                ui.close();
+            }
+            if ui.button("Rename...").clicked() {
+                state.pending_dialog = Some(FsDialogState::Rename {
+                    old_path: entry.path.clone(),
+                    new_name: entry.name.clone(),
+                });
+                ui.close();
+            }
+            if ui
+                .button(RichText::new("Delete...").color(theme::ACCENT_RED))
+                .clicked()
+            {
+                state.pending_dialog = Some(FsDialogState::ConfirmDelete {
+                    entry: entry.clone(),
+                });
+                ui.close();
+            }
         });
 
         if is_dir && is_expanded {
-            render_dir_children(ui, state, &entry.path, depth + 1, action);
+            render_dir_children(ui, state, &entry.path, depth + 1, mode, action);
         }
     }
 }
 
-fn show_fs_dialog(ctx: &egui::Context, state: &mut FileTreeState) -> Option<FileTreeAction> {
+fn join_path_for_mode(mode: ExplorerMode, parent: &str, child: &str) -> String {
+    match mode {
+        ExplorerMode::Local => join_local_path(parent, child),
+        ExplorerMode::Remote => join_remote_path(parent, child),
+    }
+}
+
+fn parent_path_for_mode(mode: ExplorerMode, path: &str) -> String {
+    match mode {
+        ExplorerMode::Local => parent_local_path(path),
+        ExplorerMode::Remote => parent_remote_path(path),
+    }
+}
+
+fn show_fs_dialog(
+    ctx: &egui::Context,
+    state: &mut FileTreeState,
+    mode: ExplorerMode,
+) -> Option<FileTreeAction> {
     let mut dialog = state.pending_dialog.take()?;
     let mut action = None;
     let mut close = false;
+    let scope_word = if mode == ExplorerMode::Remote {
+        "Remote"
+    } else {
+        "Local"
+    };
 
     match &mut dialog {
         FsDialogState::NewFile { parent_dir, name } => {
-            Window::new("New Remote File")
+            Window::new(format!("New {scope_word} File"))
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .collapsible(false)
                 .resizable(false)
@@ -264,7 +500,7 @@ fn show_fs_dialog(ctx: &egui::Context, state: &mut FileTreeState) -> Option<File
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if (ui.button("Create").clicked() || enter) && !name.trim().is_empty() {
-                            let full = join_remote_path(parent_dir, name.trim());
+                            let full = join_path_for_mode(mode, parent_dir, name.trim());
                             action = Some(FileTreeAction::CreateFile {
                                 parent_dir: parent_dir.clone(),
                                 path: full,
@@ -278,7 +514,7 @@ fn show_fs_dialog(ctx: &egui::Context, state: &mut FileTreeState) -> Option<File
                 });
         }
         FsDialogState::NewDir { parent_dir, name } => {
-            Window::new("New Remote Directory")
+            Window::new(format!("New {scope_word} Folder"))
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .collapsible(false)
                 .resizable(false)
@@ -292,7 +528,7 @@ fn show_fs_dialog(ctx: &egui::Context, state: &mut FileTreeState) -> Option<File
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if (ui.button("Create").clicked() || enter) && !name.trim().is_empty() {
-                            let full = join_remote_path(parent_dir, name.trim());
+                            let full = join_path_for_mode(mode, parent_dir, name.trim());
                             action = Some(FileTreeAction::CreateDir {
                                 parent_dir: parent_dir.clone(),
                                 path: full,
@@ -306,7 +542,7 @@ fn show_fs_dialog(ctx: &egui::Context, state: &mut FileTreeState) -> Option<File
                 });
         }
         FsDialogState::Rename { old_path, new_name } => {
-            Window::new("Rename Remote Path")
+            Window::new(format!("Rename {scope_word} Entry"))
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .collapsible(false)
                 .resizable(false)
@@ -320,8 +556,8 @@ fn show_fs_dialog(ctx: &egui::Context, state: &mut FileTreeState) -> Option<File
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if (ui.button("Rename").clicked() || enter) && !new_name.trim().is_empty() {
-                            let parent = parent_remote_path(old_path);
-                            let new_path = join_remote_path(&parent, new_name.trim());
+                            let parent = parent_path_for_mode(mode, old_path);
+                            let new_path = join_path_for_mode(mode, &parent, new_name.trim());
                             action = Some(FileTreeAction::Rename {
                                 old_path: old_path.clone(),
                                 new_path,
@@ -335,12 +571,12 @@ fn show_fs_dialog(ctx: &egui::Context, state: &mut FileTreeState) -> Option<File
                 });
         }
         FsDialogState::ConfirmDelete { entry } => {
-            Window::new("Delete Remote Entry")
+            Window::new(format!("Delete {scope_word} Entry"))
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(format!("Delete `{}` on remote host?", entry.path));
+                    ui.label(format!("Delete `{}`?", entry.path));
                     ui.horizontal(|ui| {
                         if ui
                             .button(RichText::new("Delete").color(theme::ACCENT_RED))
@@ -362,4 +598,102 @@ fn show_fs_dialog(ctx: &egui::Context, state: &mut FileTreeState) -> Option<File
     }
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Rect;
+
+    #[test]
+    fn file_tree_scrolls_on_mouse_wheel() {
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 240.0));
+        let mut tree = FileTreeState {
+            root_dir: "/workspace".to_string(),
+            root_input: "/workspace".to_string(),
+            ..Default::default()
+        };
+        let entries: Vec<RemoteEntry> = (0..60)
+            .map(|i| RemoteEntry {
+                name: format!("file_{i:02}.rs"),
+                path: format!("/workspace/file_{i:02}.rs"),
+                kind: EntryKind::File,
+                size: 128,
+                modified_epoch_secs: None,
+                permissions: None,
+            })
+            .collect();
+        tree.children.insert("/workspace".to_string(), entries);
+
+        let run_frame = |tree: &mut FileTreeState, raw_input: egui::RawInput| -> f32 {
+            let mut content_top = 0.0f32;
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                egui::Panel::left("test_explorer_panel")
+                    .exact_size(240.0)
+                    .show(ui, |ui| {
+                        show_file_tree(ui, tree, ExplorerMode::Local, false, None, true);
+                    });
+                egui::CentralPanel::default().show(ui, |_| {});
+            });
+            // Measure Y coordinate of the painted "file_00.rs" text shape to verify real scrolling
+            for clipped in &out.shapes {
+                if let egui::epaint::Shape::Text(ts) = &clipped.shape
+                    && ts.galley.text() == "file_00.rs"
+                {
+                    content_top = ts.pos.y;
+                }
+            }
+            out.textures_delta.clear();
+            content_top
+        };
+
+        // Frame 1: initial layout with pointer hovering over file tree
+        let initial_y = run_frame(
+            &mut tree,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.0),
+                events: vec![egui::Event::PointerMoved(Pos2::new(100.0, 160.0))],
+                ..Default::default()
+            },
+        );
+        assert!(initial_y > 0.0, "expected file_00.rs to be rendered initially");
+
+        // Frame 2..5: scroll wheel down over file tree and advance time for smooth scroll
+        let mut min_y = initial_y;
+        for step in 1..=5 {
+            let events = if step == 1 {
+                vec![
+                    egui::Event::PointerMoved(Pos2::new(100.0, 160.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, -3.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            } else {
+                vec![egui::Event::PointerMoved(Pos2::new(100.0, 160.0))]
+            };
+            let y = run_frame(
+                &mut tree,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.05 * step as f64),
+                    events,
+                    ..Default::default()
+                },
+            );
+            if y < min_y {
+                min_y = y;
+            }
+        }
+
+        assert!(
+            min_y < initial_y - 20.0,
+            "file tree should scroll down on mouse wheel (initial_y={initial_y}, min_y={min_y})"
+        );
+    }
 }

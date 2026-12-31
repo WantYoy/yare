@@ -32,31 +32,31 @@ const fn argb(a: u8, r: u8, g: u8, b: u8) -> i32 {
 }
 
 /// Returns the SweetEditor batch text style table matching `HIGHLIGHT_NAMES`.
-/// Styled with a calm, high-legibility Tokyo Night / One Dark hybrid palette.
+/// Styled with authentic VS Code Dark+ syntax colors.
 pub fn dark_syntax_styles() -> Vec<(u32, TextStyle)> {
     let entries: &[(i32, i32)] = &[
-        (argb(0xFF, 0x67, 0x72, 0x89), FONT_STYLE_ITALIC), // 1: comment
-        (argb(0xFF, 0xBB, 0x9A, 0xF7), FONT_STYLE_BOLD),   // 2: keyword
-        (argb(0xFF, 0xE0, 0xAF, 0x68), FONT_STYLE_NORMAL), // 3: type
-        (argb(0xFF, 0x2A, 0xC3, 0xDE), FONT_STYLE_NORMAL), // 4: type.builtin
-        (argb(0xFF, 0x7A, 0xA2, 0xF7), FONT_STYLE_NORMAL), // 5: function
-        (argb(0xFF, 0x7D, 0xCF, 0xFF), FONT_STYLE_NORMAL), // 6: function.builtin
-        (argb(0xFF, 0x7A, 0xA2, 0xF7), FONT_STYLE_NORMAL), // 7: function.method
-        (argb(0xFF, 0x7D, 0xCF, 0xFF), FONT_STYLE_BOLD),   // 8: function.macro
-        (argb(0xFF, 0x9E, 0xCE, 0x6A), FONT_STYLE_NORMAL), // 9: string
-        (argb(0xFF, 0x89, 0xDD, 0xFF), FONT_STYLE_NORMAL), // 10: escape
-        (argb(0xFF, 0xFF, 0x9E, 0x64), FONT_STYLE_NORMAL), // 11: number
-        (argb(0xFF, 0xFF, 0x9E, 0x64), FONT_STYLE_NORMAL), // 12: constant
-        (argb(0xFF, 0xFF, 0x9E, 0x64), FONT_STYLE_BOLD),   // 13: constant.builtin
-        (argb(0xFF, 0x73, 0xDA, 0xCA), FONT_STYLE_NORMAL), // 14: property
-        (argb(0xFF, 0x89, 0xDD, 0xFF), FONT_STYLE_NORMAL), // 15: operator
-        (argb(0xFF, 0xE0, 0xAF, 0x68), FONT_STYLE_ITALIC), // 16: attribute
-        (argb(0xFF, 0xF7, 0x76, 0x8E), FONT_STYLE_NORMAL), // 17: variable.builtin
-        (argb(0xFF, 0xE0, 0xAF, 0x68), FONT_STYLE_NORMAL), // 18: variable.parameter
-        (argb(0xFF, 0xA9, 0xB1, 0xD6), FONT_STYLE_NORMAL), // 19: punctuation.bracket
-        (argb(0xFF, 0x89, 0xDD, 0xFF), FONT_STYLE_NORMAL), // 20: punctuation.delimiter
-        (argb(0xFF, 0xF7, 0x76, 0x8E), FONT_STYLE_ITALIC), // 21: label
-        (argb(0xFF, 0xE0, 0xAF, 0x68), FONT_STYLE_NORMAL), // 22: constructor
+        (argb(0xFF, 0x6A, 0x99, 0x55), FONT_STYLE_ITALIC), // 1: comment (#6A9955)
+        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_NORMAL), // 2: keyword (#569CD6)
+        (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 3: type (#4EC9B0)
+        (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 4: type.builtin (#4EC9B0)
+        (argb(0xFF, 0xDC, 0xDC, 0xAA), FONT_STYLE_NORMAL), // 5: function (#DCDCAA)
+        (argb(0xFF, 0xDC, 0xDC, 0xAA), FONT_STYLE_NORMAL), // 6: function.builtin (#DCDCAA)
+        (argb(0xFF, 0xDC, 0xDC, 0xAA), FONT_STYLE_NORMAL), // 7: function.method (#DCDCAA)
+        (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_BOLD),   // 8: function.macro (#C586C0)
+        (argb(0xFF, 0xCE, 0x91, 0x78), FONT_STYLE_NORMAL), // 9: string (#CE9178)
+        (argb(0xFF, 0xD7, 0xBA, 0x7D), FONT_STYLE_NORMAL), // 10: escape (#D7BA7D)
+        (argb(0xFF, 0xB5, 0xCE, 0xA8), FONT_STYLE_NORMAL), // 11: number (#B5CEA8)
+        (argb(0xFF, 0x4F, 0xC1, 0xFF), FONT_STYLE_NORMAL), // 12: constant (#4FC1FF)
+        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_NORMAL), // 13: constant.builtin (#569CD6)
+        (argb(0xFF, 0x9C, 0xDC, 0xFE), FONT_STYLE_NORMAL), // 14: property (#9CDCFE)
+        (argb(0xFF, 0xD4, 0xD4, 0xD4), FONT_STYLE_NORMAL), // 15: operator (#D4D4D4)
+        (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_NORMAL), // 16: attribute (#C586C0)
+        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_NORMAL), // 17: variable.builtin (#569CD6)
+        (argb(0xFF, 0x9C, 0xDC, 0xFE), FONT_STYLE_NORMAL), // 18: variable.parameter (#9CDCFE)
+        (argb(0xFF, 0xDA, 0x70, 0xD6), FONT_STYLE_NORMAL), // 19: punctuation.bracket (#DA70D6)
+        (argb(0xFF, 0xD4, 0xD4, 0xD4), FONT_STYLE_NORMAL), // 20: punctuation.delimiter (#D4D4D4)
+        (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_ITALIC), // 21: label (#C586C0)
+        (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 22: constructor (#4EC9B0)
     ];
 
     entries

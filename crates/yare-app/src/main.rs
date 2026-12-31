@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod dialogs;
 mod fonts;
+mod local_fs;
 mod state;
 mod ui;
+
+use std::path::PathBuf;
 
 use app::YareApp;
 
@@ -15,12 +19,14 @@ fn main() -> eframe::Result {
         )
         .init();
 
+    let startup_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         // Strictly disable eframe's local window-state persistence to honor zero-local-cache design.
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
-            .with_title("yare — Remote Code Editor")
+            .with_title("yare — Code Editor")
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([840.0, 520.0]),
         ..Default::default()
@@ -29,6 +35,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "yare",
         options,
-        Box::new(|cc| Ok(Box::new(YareApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(YareApp::new(cc, startup_paths)))),
     )
 }
