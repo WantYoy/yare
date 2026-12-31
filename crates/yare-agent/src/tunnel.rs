@@ -14,7 +14,7 @@ use yare_protocol::{
 };
 
 use crate::fs_ops;
-use crate::pty_ops::{self, LocalPty};
+use crate::pty_ops::{self, LocalPty, LocalStdio};
 
 pub fn build_ws_request(
     url: &str,
@@ -69,7 +69,9 @@ pub async fn handle_tunnel(
     let (mut e2e_tx, mut e2e_rx) = session.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentFrame>();
     let ptys: Arc<Mutex<HashMap<u64, Arc<LocalPty>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let stdios: Arc<Mutex<HashMap<u64, Arc<LocalStdio>>>> = Arc::new(Mutex::new(HashMap::new()));
     let next_pty_id = Arc::new(AtomicU64::new(1));
+    let next_proc_id = Arc::new(AtomicU64::new(1));
 
     // Writer task: serialize + encrypt every outbound AgentFrame
     let writer_task = tokio::spawn(async move {
@@ -125,17 +127,31 @@ pub async fn handle_tunnel(
                             pty.kill();
                         }
                     }
+                    ClientFrame::StdioInput { proc_id, data } => {
+                        if let Some(proc) = stdios.lock().await.get(&proc_id).cloned() {
+                            proc.write(data);
+                        }
+                    }
+                    ClientFrame::StdioClose { proc_id } => {
+                        if let Some(proc) = stdios.lock().await.remove(&proc_id) {
+                            proc.kill();
+                        }
+                    }
                     ClientFrame::Request { id, request } => {
                         let out_tx = out_tx.clone();
                         let ptys = Arc::clone(&ptys);
+                        let stdios = Arc::clone(&stdios);
                         let next_pty_id = Arc::clone(&next_pty_id);
+                        let next_proc_id = Arc::clone(&next_proc_id);
                         let default_root = default_root.clone();
                         tokio::spawn(async move {
                             let result = dispatch_rpc(
                                 request,
                                 &default_root,
                                 &ptys,
+                                &stdios,
                                 &next_pty_id,
+                                &next_proc_id,
                                 &out_tx,
                             )
                             .await
@@ -150,9 +166,12 @@ pub async fn handle_tunnel(
         }
     }
 
-    // Clean up all PTY children spawned during this tunnel session
+    // Clean up all PTY and stdio children spawned during this tunnel session
     for (_, pty) in ptys.lock().await.drain() {
         pty.kill();
+    }
+    for (_, proc) in stdios.lock().await.drain() {
+        proc.kill();
     }
     drop(out_tx);
     let _ = writer_task.await;
@@ -163,7 +182,9 @@ async fn dispatch_rpc(
     req: RpcRequest,
     default_root: &str,
     ptys: &Arc<Mutex<HashMap<u64, Arc<LocalPty>>>>,
+    stdios: &Arc<Mutex<HashMap<u64, Arc<LocalStdio>>>>,
     next_pty_id: &AtomicU64,
+    next_proc_id: &AtomicU64,
     out_tx: &mpsc::UnboundedSender<AgentFrame>,
 ) -> Result<RpcResponse> {
     match req {
@@ -219,6 +240,21 @@ async fn dispatch_rpc(
                 stderr,
                 exit_status,
             })
+        }
+        RpcRequest::SpawnStdio { command, cwd } => {
+            let proc_id = next_proc_id.fetch_add(1, Ordering::Relaxed);
+            let effective_cwd = cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(Some(default_root));
+            let proc = Arc::new(LocalStdio::spawn(
+                proc_id,
+                &command,
+                effective_cwd,
+                out_tx.clone(),
+            )?);
+            stdios.lock().await.insert(proc_id, proc);
+            Ok(RpcResponse::StdioSpawned { proc_id })
         }
     }
 }

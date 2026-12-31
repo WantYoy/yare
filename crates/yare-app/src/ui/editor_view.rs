@@ -11,7 +11,9 @@ use sweeteditor::{
     VisualRunType,
 };
 
-use crate::state::{EditorTab, FindBarState};
+use yare_lsp::{LspCompletionItem, LspSeverity};
+
+use crate::state::{CompletionPopupState, EditorTab, FindBarState, HoverPopupState};
 use crate::ui::theme;
 
 /// Implements SweetEditor's `TextMeasurer` against egui's font shaping engine.
@@ -72,6 +74,11 @@ pub struct EditorViewOutput {
     pub open_replace: bool,
     pub zoom_delta: f32,
     pub toggle_wrap: bool,
+    pub request_completion: Option<(usize, usize, Option<String>)>,
+    pub accept_completion: Option<LspCompletionItem>,
+    pub request_hover: Option<(usize, usize)>,
+    pub request_definition: Option<(usize, usize)>,
+    pub request_format: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -79,6 +86,9 @@ pub fn show_editor_view(
     ui: &mut egui::Ui,
     tab: &mut EditorTab,
     find_bar: &mut FindBarState,
+    completion: &mut CompletionPopupState,
+    hover: &mut HoverPopupState,
+    lsp_trigger_chars: &[String],
     font_size: f32,
     wrap_lines: bool,
     remote_label: Option<&str>,
@@ -91,6 +101,11 @@ pub fn show_editor_view(
         open_replace: false,
         zoom_delta: 0.0,
         toggle_wrap: false,
+        request_completion: None,
+        accept_completion: None,
+        request_hover: None,
+        request_definition: None,
+        request_format: false,
     };
 
     let ctx = ui.ctx().clone();
@@ -176,9 +191,19 @@ pub fn show_editor_view(
                         _ => None,
                     };
                     if let Some(gt) = ev_type {
+                        if gt == GestureEventType::MouseDown {
+                            completion.open = false;
+                            hover.open = false;
+                        }
                         let ge = GestureEvent::mouse(gt, local.x, local.y, map_modifiers(*mods));
                         if let Ok(res) = tab.editor.handle_gesture_event(&ge, &mut measurer) {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                        }
+                        // VS Code Ctrl+Click -> Go to Definition at clicked symbol
+                        if gt == GestureEventType::MouseUp && (mods.ctrl || mods.command) {
+                            let pos = tab.editor.cursor_position();
+                            output.request_definition =
+                                Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
                         }
                     }
                 }
@@ -234,6 +259,24 @@ pub fn show_editor_view(
         }
     }
 
+    // Compute live filtered completion list if open for this tab
+    let completion_active = completion.open && completion.tab_path == tab.path;
+    let current_prefix = if completion_active {
+        extract_identifier_prefix(tab)
+    } else {
+        String::new()
+    };
+    let filtered_indices: Vec<usize> = if completion_active {
+        filter_completion_indices(&completion.items, &current_prefix)
+    } else {
+        Vec::new()
+    };
+    if completion_active && !filtered_indices.is_empty() {
+        completion.selected = completion.selected.min(filtered_indices.len() - 1);
+    } else if completion_active && filtered_indices.is_empty() {
+        completion.selected = 0;
+    }
+
     // Keyboard, Clipboard & IME forwarding when the editor has focus
     if has_focus {
         let events = ui.input(|i| i.events.clone());
@@ -258,6 +301,8 @@ pub fn show_editor_view(
                     if !text.is_empty()
                         && let Ok(res) = tab.editor.insert_text(&text, &mut measurer)
                     {
+                        completion.open = false;
+                        hover.open = false;
                         apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
                     }
                 }
@@ -265,8 +310,22 @@ pub fn show_editor_view(
                     // Ignore control characters (handled via Event::Key)
                     if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
                         tab.ime_preedit.clear();
+                        hover.open = false;
                         if let Ok(res) = tab.editor.insert_text(&text, &mut measurer) {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            let pos = tab.editor.cursor_position();
+                            if lsp_trigger_chars.iter().any(|tc| tc == &text) {
+                                output.request_completion = Some((
+                                    pos.line.max(0) as usize,
+                                    pos.column.max(0) as usize,
+                                    Some(text.clone()),
+                                ));
+                            } else if !text
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            {
+                                completion.open = false;
+                            }
                         }
                     }
                 }
@@ -276,6 +335,8 @@ pub fn show_editor_view(
                     }
                     ImeEvent::Commit(s) => {
                         tab.ime_preedit.clear();
+                        completion.open = false;
+                        hover.open = false;
                         if !s.is_empty()
                             && let Ok(res) = tab.editor.insert_text(&s, &mut measurer)
                         {
@@ -293,6 +354,67 @@ pub fn show_editor_view(
                     ..
                 } => {
                     let ctrl = mods.ctrl || mods.command;
+
+                    // Intercept navigation/accept keys when LSP completion popup is open
+                    if completion.open && completion.tab_path == tab.path && !ctrl && !mods.alt {
+                        match key {
+                            Key::ArrowDown if !filtered_indices.is_empty() => {
+                                completion.selected =
+                                    (completion.selected + 1) % filtered_indices.len();
+                                continue;
+                            }
+                            Key::ArrowUp if !filtered_indices.is_empty() => {
+                                completion.selected = if completion.selected == 0 {
+                                    filtered_indices.len() - 1
+                                } else {
+                                    completion.selected - 1
+                                };
+                                continue;
+                            }
+                            Key::Enter | Key::Tab if !filtered_indices.is_empty() => {
+                                let idx = filtered_indices
+                                    [completion.selected.min(filtered_indices.len() - 1)];
+                                output.accept_completion = Some(completion.items[idx].clone());
+                                completion.open = false;
+                                continue;
+                            }
+                            Key::Escape => {
+                                completion.open = false;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if hover.open && key == Key::Escape {
+                        hover.open = false;
+                        continue;
+                    }
+
+                    // LSP keyboard shortcuts (VS Code bindings)
+                    if ctrl && key == Key::Space {
+                        let pos = tab.editor.cursor_position();
+                        output.request_completion =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize, None));
+                        continue;
+                    }
+                    if key == Key::F12 && !ctrl && !mods.alt {
+                        let pos = tab.editor.cursor_position();
+                        output.request_definition =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
+                    if ctrl && !mods.shift && key == Key::K {
+                        let pos = tab.editor.cursor_position();
+                        output.request_hover =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
+                    if mods.shift && mods.alt && !ctrl && key == Key::F {
+                        output.request_format = true;
+                        continue;
+                    }
+
                     if ctrl && key == Key::S {
                         output.save_requested = true;
                         continue;
@@ -325,6 +447,21 @@ pub fn show_editor_view(
                     }
 
                     if let Some(se_key) = map_special_key(key) {
+                        if matches!(
+                            se_key,
+                            KeyCode::Left
+                                | KeyCode::Right
+                                | KeyCode::Up
+                                | KeyCode::Down
+                                | KeyCode::Home
+                                | KeyCode::End
+                                | KeyCode::PageUp
+                                | KeyCode::PageDown
+                                | KeyCode::Enter
+                        ) {
+                            completion.open = false;
+                            hover.open = false;
+                        }
                         let se_mods = map_modifiers(mods);
                         if let Ok(res) =
                             tab.editor
@@ -404,6 +541,43 @@ pub fn show_editor_view(
             });
             // Gentle caret blink cadence (only while focused)
             ctx.request_repaint_after(Duration::from_millis(530));
+        }
+
+        // VS Code-style LSP Completion Popup anchored cleanly below the caret
+        if completion.open && completion.tab_path == tab.path {
+            let prefix = extract_identifier_prefix(tab);
+            let visible = filter_completion_indices(&completion.items, &prefix);
+            if visible.is_empty() {
+                completion.open = false;
+            } else {
+                completion.selected = completion.selected.min(visible.len() - 1);
+                let (cx, cy, ch) = tab.editor.cursor_rect();
+                let anchor = Pos2::new(
+                    (rect.min.x + cx).clamp(rect.min.x + 8.0, (rect.max.x - 320.0).max(rect.min.x)),
+                    (rect.min.y + cy + ch.max(line_height) + 2.0)
+                        .min((rect.max.y - 180.0).max(rect.min.y + 8.0)),
+                );
+                if let Some(chosen) = show_completion_popup(&ctx, anchor, completion, &visible) {
+                    output.accept_completion = Some(chosen);
+                    completion.open = false;
+                }
+            }
+        }
+
+        // VS Code-style LSP Hover & Diagnostic Tooltip anchored near the caret
+        if hover.open && hover.tab_path == tab.path {
+            let (px, py, ph) = tab.editor.position_rect(hover.line, hover.col);
+            let anchor_y = if rect.min.y + py > rect.min.y + 130.0 {
+                rect.min.y + py - 6.0
+            } else {
+                rect.min.y + py + ph.max(line_height) + 4.0
+            };
+            let anchor = Pos2::new(
+                (rect.min.x + px).clamp(rect.min.x + 8.0, (rect.max.x - 360.0).max(rect.min.x)),
+                anchor_y,
+            );
+            let above = rect.min.y + py > rect.min.y + 130.0;
+            show_hover_popup(&ctx, anchor, above, hover);
         }
     }
 
@@ -539,15 +713,47 @@ fn paint_render_model(
         }
     }
 
-    // 5. Range-effect underlines (diagnostics / IME / links)
+    // 5. Range-effect underlines (diagnostics wavy squiggles / IME / links)
     for item in &model.range_effects {
         let ustyle = RangeEffectUnderlineStyle::from_i32(item.style.underline_style);
         if item.style.underline_color != 0 && ustyle != RangeEffectUnderlineStyle::None {
             let color = theme::argb_to_color32(item.style.underline_color);
             let y = origin.y + item.rect.origin.y + item.rect.height - 1.5;
             let x0 = origin.x + item.rect.origin.x;
-            let x1 = x0 + item.rect.width;
-            text_painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.5, color));
+            let x1 = x0 + item.rect.width.max(6.0);
+            match ustyle {
+                RangeEffectUnderlineStyle::Wavy => {
+                    let step = 3.0f32;
+                    let amp = 1.6f32;
+                    let mut pts = Vec::new();
+                    let mut x = x0;
+                    let mut up = true;
+                    while x < x1 {
+                        pts.push(Pos2::new(x, if up { y - amp } else { y + amp * 0.5 }));
+                        up = !up;
+                        x += step;
+                    }
+                    pts.push(Pos2::new(x1, if up { y - amp } else { y + amp * 0.5 }));
+                    text_painter.add(egui::Shape::line(pts, Stroke::new(1.2, color)));
+                }
+                RangeEffectUnderlineStyle::Dashed => {
+                    let mut x = x0;
+                    while x < x1 {
+                        let seg_end = (x + 3.0).min(x1);
+                        text_painter.line_segment(
+                            [Pos2::new(x, y), Pos2::new(seg_end, y)],
+                            Stroke::new(1.2, color),
+                        );
+                        x += 6.0;
+                    }
+                }
+                _ => {
+                    text_painter.line_segment(
+                        [Pos2::new(x0, y), Pos2::new(x1, y)],
+                        Stroke::new(1.5, color),
+                    );
+                }
+            }
         }
     }
 
@@ -915,6 +1121,236 @@ fn show_find_bar(
         });
 }
 
+fn show_completion_popup(
+    ctx: &egui::Context,
+    anchor: Pos2,
+    completion: &mut CompletionPopupState,
+    visible: &[usize],
+) -> Option<LspCompletionItem> {
+    let mut accepted = None;
+    egui::Area::new(Id::unique("yare_lsp_completion_popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_width(340.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("yare_lsp_completion_list")
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (vis_idx, &item_idx) in visible.iter().take(40).enumerate() {
+                                let item = &completion.items[item_idx];
+                                let is_sel = vis_idx == completion.selected;
+                                let (row_rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(330.0, 22.0),
+                                    Sense::click(),
+                                );
+                                if is_sel {
+                                    ui.painter().rect_filled(row_rect, 2.0, theme::BG_LIST_ACTIVE);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(row_rect, 2.0, theme::BG_HOVER);
+                                }
+
+                                let badge_color = completion_kind_color(item.kind.unwrap_or(0));
+                                let painter = ui.painter_at(row_rect);
+                                let cy = row_rect.center().y;
+                                painter.text(
+                                    Pos2::new(row_rect.min.x + 18.0, cy),
+                                    Align2::CENTER_CENTER,
+                                    item.kind_badge(),
+                                    FontId::monospace(9.5),
+                                    badge_color,
+                                );
+                                painter.text(
+                                    Pos2::new(row_rect.min.x + 38.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    &item.label,
+                                    FontId::monospace(12.0),
+                                    if is_sel {
+                                        theme::TEXT_BRIGHT
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    },
+                                );
+                                if let Some(detail) = &item.detail {
+                                    let short: String = detail.chars().take(26).collect();
+                                    painter.text(
+                                        Pos2::new(row_rect.max.x - 6.0, cy),
+                                        Align2::RIGHT_CENTER,
+                                        &short,
+                                        FontId::proportional(10.5),
+                                        theme::TEXT_MUTED,
+                                    );
+                                }
+
+                                if resp.clicked() {
+                                    accepted = Some(item.clone());
+                                } else if resp.hovered() {
+                                    completion.selected = vis_idx;
+                                }
+                            }
+                        });
+
+                    // Documentation footer for the selected completion item
+                    if let Some(&sel_idx) = visible.get(completion.selected) {
+                        let sel_item = &completion.items[sel_idx];
+                        let doc_line = sel_item
+                            .detail
+                            .as_deref()
+                            .or(sel_item.documentation.as_deref());
+                        if let Some(doc) = doc_line {
+                            ui.separator();
+                            let preview: String = doc.chars().take(180).collect();
+                            ui.label(
+                                RichText::new(preview)
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                    }
+                });
+        });
+    accepted
+}
+
+fn show_hover_popup(
+    ctx: &egui::Context,
+    anchor: Pos2,
+    above: bool,
+    hover: &mut HoverPopupState,
+) {
+    let mut area = egui::Area::new(Id::unique("yare_lsp_hover_popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor);
+    if above {
+        area = area.pivot(Align2::LEFT_BOTTOM);
+    }
+    area.show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(theme::BG_ELEVATED)
+            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_max_width(480.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Symbol / Diagnostics")
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×").size(12.0).color(theme::TEXT_SECONDARY),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            hover.open = false;
+                        }
+                    });
+                });
+
+                for (sev, msg) in &hover.diagnostics {
+                    let color = match sev {
+                        LspSeverity::Error => theme::ACCENT_RED,
+                        LspSeverity::Warning => theme::ACCENT_AMBER,
+                        LspSeverity::Information => theme::ACCENT_BLUE,
+                        LspSeverity::Hint => theme::TEXT_SECONDARY,
+                    };
+                    ui.label(RichText::new(msg).size(12.0).color(color));
+                }
+                if !hover.diagnostics.is_empty() && !hover.contents.is_empty() {
+                    ui.separator();
+                }
+                if !hover.contents.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("yare_lsp_hover_scroll")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(&hover.contents)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+                }
+            });
+    });
+}
+
+fn completion_kind_color(kind: u32) -> Color32 {
+    match kind {
+        2..=4 => Color32::from_rgb(0xDC, 0xDC, 0xAA), // fn/method
+        5 | 6 | 10 => Color32::from_rgb(0x9C, 0xDC, 0xFE), // field/var/prop
+        7 | 8 | 22 | 25 => Color32::from_rgb(0x4E, 0xC9, 0xB0), // class/struct/type
+        14 => Color32::from_rgb(0x56, 0x9C, 0xD6),         // keyword
+        15 => Color32::from_rgb(0xC5, 0x86, 0xC0),         // snippet
+        _ => theme::TEXT_SECONDARY,
+    }
+}
+
+pub fn extract_identifier_prefix(tab: &EditorTab) -> String {
+    let Some(doc) = tab.editor.document() else {
+        return String::new();
+    };
+    let pos = tab.editor.cursor_position();
+    let line_idx = pos.line.max(0) as usize;
+    let col_utf16 = pos.column.max(0) as usize;
+    let text = doc.text_utf8();
+    let Some(line_str) = text.split('\n').nth(line_idx) else {
+        return String::new();
+    };
+    let line_clean = line_str.strip_suffix('\r').unwrap_or(line_str);
+    let byte_end = utf16_col_to_byte_idx(line_clean, col_utf16);
+    let before = &line_clean[..byte_end];
+    let start = before
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    before[start..].to_string()
+}
+
+fn utf16_col_to_byte_idx(line: &str, col_utf16: usize) -> usize {
+    let mut acc = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if acc >= col_utf16 {
+            return byte_idx;
+        }
+        acc += ch.len_utf16();
+    }
+    line.len()
+}
+
+fn filter_completion_indices(items: &[LspCompletionItem], prefix: &str) -> Vec<usize> {
+    if prefix.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let lower = prefix.to_ascii_lowercase();
+    let mut prefix_matches = Vec::new();
+    let mut contains_matches = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let candidate = item.filter_text.to_ascii_lowercase();
+        if candidate.starts_with(&lower) {
+            prefix_matches.push(idx);
+        } else if candidate.contains(&lower) {
+            contains_matches.push(idx);
+        }
+    }
+    prefix_matches.extend(contains_matches);
+    prefix_matches
+}
+
 fn apply_action_result(
     ctx: &egui::Context,
     tab: &mut EditorTab,
@@ -931,6 +1367,8 @@ fn apply_action_result(
         tab.dirty = true;
         tab.needs_highlight = true;
         tab.last_edit_at = Some(Instant::now());
+        tab.lsp_dirty_sync = true;
+        tab.last_lsp_edit_at = Some(Instant::now());
     }
     if res.animation_flags != 0 {
         let delay = res.next_animation_delay_ms.max(16) as u64;
@@ -998,6 +1436,12 @@ mod tests {
             last_viewport: (0, 0),
             ime_preedit: String::new(),
             cursor_blink_epoch: Instant::now(),
+            lsp_uri: None,
+            lsp_version: 1,
+            lsp_opened: false,
+            lsp_dirty_sync: false,
+            last_lsp_edit_at: None,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -1008,9 +1452,13 @@ mod tests {
         let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 420.0));
         let mut tab = make_test_tab(&ctx, "");
         let mut find_bar = FindBarState::default();
+        let mut completion = CompletionPopupState::default();
+        let mut hover = HoverPopupState::default();
 
         let run_frame = |tab: &mut EditorTab,
                          find_bar: &mut FindBarState,
+                         completion: &mut CompletionPopupState,
+                         hover: &mut HoverPopupState,
                          raw_input: egui::RawInput,
                          request_focus: bool|
          -> (bool, bool) {
@@ -1023,6 +1471,9 @@ mod tests {
                         ui,
                         tab,
                         find_bar,
+                        completion,
+                        hover,
+                        &[],
                         14.0,
                         false,
                         None,
@@ -1041,6 +1492,8 @@ mod tests {
         let (focused, _) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 ..Default::default()
@@ -1053,6 +1506,8 @@ mod tests {
         let (focused, ime_enabled) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![
@@ -1075,6 +1530,8 @@ mod tests {
         let (focused, ime_enabled) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![Event::PointerButton {
@@ -1094,6 +1551,8 @@ mod tests {
         let (focused, _) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 ..Default::default()
@@ -1106,6 +1565,8 @@ mod tests {
         let (focused, _) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![
@@ -1142,6 +1603,8 @@ mod tests {
         let (focused, _) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![
@@ -1170,6 +1633,8 @@ mod tests {
         let _ = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![
@@ -1188,6 +1653,8 @@ mod tests {
         let (focused, _) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![Event::PointerButton {
@@ -1206,6 +1673,8 @@ mod tests {
         let _ = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![Event::PointerButton {
@@ -1221,6 +1690,8 @@ mod tests {
         let (focused, _) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![Event::PointerButton {
@@ -1240,6 +1711,8 @@ mod tests {
         let (focused, _) = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 ..Default::default()
@@ -1259,14 +1732,30 @@ mod tests {
             .collect();
         let mut tab = make_test_tab(&ctx, &long_doc);
         let mut find_bar = FindBarState::default();
+        let mut completion = CompletionPopupState::default();
+        let mut hover = HoverPopupState::default();
 
         let run_frame = |tab: &mut EditorTab,
                          find_bar: &mut FindBarState,
+                         completion: &mut CompletionPopupState,
+                         hover: &mut HoverPopupState,
                          raw_input: egui::RawInput|
          -> i32 {
             let mut out = ctx.run_ui(raw_input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    show_editor_view(ui, tab, find_bar, 14.0, false, None, focus_id, false);
+                    show_editor_view(
+                        ui,
+                        tab,
+                        find_bar,
+                        completion,
+                        hover,
+                        &[],
+                        14.0,
+                        false,
+                        None,
+                        focus_id,
+                        false,
+                    );
                 });
             });
             out.textures_delta.clear();
@@ -1281,6 +1770,8 @@ mod tests {
         let first_line = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![Event::PointerMoved(Pos2::new(200.0, 150.0))],
@@ -1293,6 +1784,8 @@ mod tests {
         let scrolled_line = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![
@@ -1317,6 +1810,8 @@ mod tests {
         let back_top = run_frame(
             &mut tab,
             &mut find_bar,
+            &mut completion,
+            &mut hover,
             egui::RawInput {
                 screen_rect: Some(screen_rect),
                 events: vec![
@@ -1333,5 +1828,142 @@ mod tests {
             },
         );
         assert_eq!(back_top, 0, "scrolling back up should reach top of file");
+    }
+
+    #[test]
+    fn completion_popup_intercepts_arrows_and_enter_and_diagnostics_render() {
+        use sweeteditor::{DiagnosticSeverity, DiagnosticSpan};
+
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_lsp_completion_canvas");
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        let mut tab = make_test_tab(&ctx, "fn main() {\n    pr\n}\n");
+        let _ = tab
+            .editor
+            .set_range_effect_styles(&theme::editor_range_effect_styles());
+        let _ = tab.editor.set_batch_line_diagnostics(&[(
+            1,
+            vec![DiagnosticSpan {
+                column: 4,
+                length: 2,
+                severity: DiagnosticSeverity::Error,
+            }],
+        )]);
+        let mut find_bar = FindBarState::default();
+        let mut hover = HoverPopupState::default();
+        let mut completion = CompletionPopupState {
+            open: true,
+            tab_path: tab.path.clone(),
+            anchor_line: 1,
+            anchor_col: 6,
+            items: vec![
+                LspCompletionItem {
+                    label: "print!".to_string(),
+                    kind: Some(3),
+                    detail: Some("macro print!".to_string()),
+                    documentation: None,
+                    insert_text: "print!()".to_string(),
+                    filter_text: "print!".to_string(),
+                    sort_text: "0".to_string(),
+                    text_edit: None,
+                    is_snippet: false,
+                },
+                LspCompletionItem {
+                    label: "println!".to_string(),
+                    kind: Some(3),
+                    detail: Some("macro println!".to_string()),
+                    documentation: None,
+                    insert_text: "println!()".to_string(),
+                    filter_text: "println!".to_string(),
+                    sort_text: "1".to_string(),
+                    text_edit: None,
+                    is_snippet: false,
+                },
+            ],
+            selected: 0,
+            request_seq: 1,
+        };
+
+        // Frame 1: focus editor & place caret at line 1 col 6
+        let mut measurer = EguiTextMeasurer::new(&ctx, 14.0);
+        let _ = tab.editor.goto_position(1, 6, &mut measurer);
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show_editor_view(
+                        ui,
+                        &mut tab,
+                        &mut find_bar,
+                        &mut completion,
+                        &mut hover,
+                        &[".".to_string()],
+                        14.0,
+                        false,
+                        None,
+                        focus_id,
+                        true,
+                    );
+                });
+            },
+        );
+        out1.textures_delta.clear();
+        assert!(
+            !tab.render_model.as_ref().unwrap().range_effects.is_empty(),
+            "SweetEditor should emit diagnostic range_effect underline"
+        );
+
+        // Frame 2: ArrowDown moves selection to `println!`, Enter accepts it without newline
+        let mut accepted = None;
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    Event::Key {
+                        key: Key::ArrowDown,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let ev = show_editor_view(
+                        ui,
+                        &mut tab,
+                        &mut find_bar,
+                        &mut completion,
+                        &mut hover,
+                        &[".".to_string()],
+                        14.0,
+                        false,
+                        None,
+                        focus_id,
+                        false,
+                    );
+                    accepted = ev.accept_completion;
+                });
+            },
+        );
+        out2.textures_delta.clear();
+        assert_eq!(
+            accepted.as_ref().map(|i| i.label.as_str()),
+            Some("println!"),
+            "ArrowDown + Enter should accept the second completion item"
+        );
+        assert!(!completion.open, "popup should close after acceptance");
     }
 }

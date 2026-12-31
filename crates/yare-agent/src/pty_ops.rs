@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use yare_protocol::AgentFrame;
 
@@ -253,6 +254,146 @@ pub async fn exec_command(
         .with_context(|| format!("failed to execute `{command}`"))?;
     let code = out.status.code().and_then(|c| u32::try_from(c).ok());
     Ok((out.stdout, out.stderr, code))
+}
+
+/// Long-lived binary 8-bit stdio subprocess (used for remote LSP servers over Relay).
+pub struct LocalStdio {
+    stdin_tx: mpsc::UnboundedSender<Vec<u8>>,
+    kill_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl LocalStdio {
+    pub fn spawn(
+        proc_id: u64,
+        command: &str,
+        cwd: Option<&str>,
+        out_tx: mpsc::UnboundedSender<AgentFrame>,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("/bin/sh");
+            c.arg("-lc").arg(command);
+            c
+        };
+
+        #[cfg(windows)]
+        let mut cmd = {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.arg("/S")
+                .arg("/C")
+                .raw_arg(format!("\"{command}\""))
+                .creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+
+        if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn stdio process `{command}`"))?;
+        let mut stdin = child.stdin.take().context("missing child stdin")?;
+        let mut stdout = child.stdout.take().context("missing child stdout")?;
+        let mut stderr = child.stderr.take().context("missing child stderr")?;
+
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            while let Some(bytes) = stdin_rx.recv().await {
+                if stdin.write_all(&bytes).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.shutdown().await;
+        });
+
+        let out_stdout = out_tx.clone();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out_stdout
+                            .send(AgentFrame::StdioStdout {
+                                proc_id,
+                                data: buf[..n].to_vec(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let out_stderr = out_tx.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out_stderr
+                            .send(AgentFrame::StdioStderr {
+                                proc_id,
+                                data: buf[..n].to_vec(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            let exit_code = tokio::select! {
+                status = child.wait() => {
+                    status.ok().and_then(|s| s.code()).and_then(|c| u32::try_from(c).ok())
+                }
+                _ = &mut kill_rx => {
+                    let _ = child.kill().await;
+                    None
+                }
+            };
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            let _ = out_tx.send(AgentFrame::StdioExited { proc_id, exit_code });
+        });
+
+        Ok(Self {
+            stdin_tx,
+            kill_tx: Mutex::new(Some(kill_tx)),
+        })
+    }
+
+    pub fn write(&self, data: Vec<u8>) {
+        let _ = self.stdin_tx.send(data);
+    }
+
+    pub fn kill(&self) {
+        if let Ok(mut guard) = self.kill_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for LocalStdio {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 #[cfg(test)]

@@ -6307,6 +6307,20 @@ dependencies = [
  "tracing-subscriber",
  "vt100",
  "winresource",
+ "yare-lsp",
+ "yare-remote",
+ "yare-syntax",
+]
+
+[[package]]
+name = "yare-lsp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "yare-remote",
  "yare-syntax",
 ]

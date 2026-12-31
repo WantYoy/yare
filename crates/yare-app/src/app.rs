@@ -1,14 +1,20 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, CornerRadius, Id, Key, RichText, Stroke, Vec2, Window};
+use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, RichText, Stroke, Vec2, Window};
 use sweeteditor::{
-    AutoIndentMode, CurrentLineRenderMode, Document, Editor, EditorOptions, FoldArrowMode,
-    ScrollbarConfig, SpanLayer, WrapMode,
+    AutoIndentMode, CurrentLineRenderMode, DiagnosticSeverity, DiagnosticSpan, Document, Editor,
+    EditorOptions, FoldArrowMode, ScrollbarConfig, SpanLayer, WrapMode,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
+use yare_lsp::{
+    LspClient, LspCompletionItem, LspDiagnostic, LspEvent, LspLanguageGroup, LspSeverity,
+    LspTextEdit, LspTransport, lsp_language_id, path_to_uri, resolve_local_server,
+    resolve_remote_server, uri_to_path,
+};
 use yare_remote::{
     ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
     PtyEvent, RelayBackend, RemoteBackend, RemoteEntry, SshBackend, YareConfig,
@@ -20,14 +26,16 @@ use yare_syntax::{LanguageId, SyntaxEngine, dark_syntax_styles};
 use crate::dialogs::{self, DialogOutcome};
 use crate::local_fs;
 use crate::state::{
-    AppEvent, ConnectModalState, DialogKind, EditorTab, ExplorerMode, FileTreeState, FindBarState,
-    MAX_DIRECT_OPEN_BYTES, PathPromptState, QuickRunState, TabSource, TerminalTab, ToastMessage,
-    UnsavedClosePrompt,
+    AppEvent, BottomPanelTab, CompletionPopupState, ConnectModalState, DialogKind, EditorTab,
+    ExplorerMode, FileTreeState, FindBarState, HoverPopupState, LspKey, LspScope, LspServerSlot,
+    MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, QuickRunState, TabSource, TerminalTab,
+    ToastMessage, UnsavedClosePrompt,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
-use crate::ui::editor_view::{EguiTextMeasurer, show_editor_view};
+use crate::ui::editor_view::{EguiTextMeasurer, extract_identifier_prefix, show_editor_view};
 use crate::ui::file_tree::{FileTreeAction, show_file_tree};
+use crate::ui::problems_panel::{ProblemEntry, show_problems_panel};
 use crate::ui::quick_run::{QuickRunAction, show_quick_run_modal};
 use crate::ui::tab_bar::{TabBarAction, show_tab_bar};
 use crate::ui::terminal_panel::{TerminalPanelAction, show_terminal_panel};
@@ -58,6 +66,7 @@ pub struct YareApp {
 
     sidebar_visible: bool,
     terminal_visible: bool,
+    bottom_panel_tab: BottomPanelTab,
     settings_open: bool,
     connect_modal: ConnectModalState,
     find_bar: FindBarState,
@@ -65,6 +74,13 @@ pub struct YareApp {
     path_prompt: Option<PathPromptState>,
     unsaved_prompt: Option<UnsavedClosePrompt>,
     toast: Option<ToastMessage>,
+
+    // Universal Local & Remote LSP state
+    lsp_servers: HashMap<LspKey, LspServerSlot>,
+    workspace_diagnostics: HashMap<(LspScope, String), Vec<LspDiagnostic>>,
+    completion: CompletionPopupState,
+    hover: HoverPopupState,
+    pending_goto: Option<PendingGoto>,
 
     editor_focus_id: Id,
     terminal_focus_id: Id,
@@ -123,8 +139,9 @@ impl YareApp {
             active_terminal: None,
             next_terminal_id: 1,
             sidebar_visible: true,
-            // Collapse remote terminal panel by default until user opens it or connects remotely
+            // Collapse bottom panel by default until user opens it, gets diagnostics, or connects remotely
             terminal_visible: false,
+            bottom_panel_tab: BottomPanelTab::Terminal,
             settings_open: false,
             connect_modal,
             find_bar: FindBarState::default(),
@@ -132,6 +149,11 @@ impl YareApp {
             path_prompt: None,
             unsaved_prompt: None,
             toast: None,
+            lsp_servers: HashMap::new(),
+            workspace_diagnostics: HashMap::new(),
+            completion: CompletionPopupState::default(),
+            hover: HoverPopupState::default(),
+            pending_goto: None,
             editor_focus_id: Id::unique("yare_sweeteditor_canvas"),
             terminal_focus_id: Id::unique("yare_remote_terminal_canvas"),
             pending_editor_focus: false,
@@ -312,6 +334,8 @@ impl YareApp {
                 let path_str = dest.to_string_lossy().into_owned();
                 let title = local_fs::local_file_name(&dest);
                 let lang = LanguageId::from_path(&path_str);
+                let new_uri = path_to_uri(&path_str, false);
+                let uri_changed = tab.lsp_uri.as_deref() != Some(new_uri.as_str());
                 tab.source = TabSource::Local(dest.clone());
                 tab.path = path_str.clone();
                 tab.title = title;
@@ -319,11 +343,17 @@ impl YareApp {
                 tab.dirty = false;
                 tab.saving = false;
                 tab.needs_highlight = true;
+                tab.lsp_uri = Some(new_uri);
+                if uri_changed {
+                    tab.lsp_opened = false;
+                }
 
                 let parent_dir = local_fs::parent_local_path(&path_str);
                 if self.local_tree.children.contains_key(&parent_dir) {
                     self.refresh_local_dir(&parent_dir);
                 }
+                self.notify_lsp_saved(tab_idx);
+                self.ensure_lsp_for_tab(tab_idx);
                 self.show_toast(format!("Saved {path_str}"), false);
             }
             Err(err) => {
@@ -446,6 +476,9 @@ impl YareApp {
     }
 
     fn disconnect(&mut self) {
+        self.shutdown_lsp_scope(LspScope::Remote);
+        self.workspace_diagnostics
+            .retain(|(scope, _), _| *scope != LspScope::Remote);
         for term in &self.terminals {
             term.writer.close();
         }
@@ -709,9 +742,27 @@ impl YareApp {
             }
         }
 
-        self.tabs.push(EditorTab {
+        let lsp_uri = match &source {
+            TabSource::Untitled { .. } => None,
+            TabSource::Local(_) => Some(path_to_uri(&path, false)),
+            TabSource::Remote(_) => Some(path_to_uri(&path, true)),
+        };
+
+        let is_remote = source.is_remote();
+        let scope = if is_remote {
+            LspScope::Remote
+        } else {
+            LspScope::Local
+        };
+        let initial_diags = self
+            .workspace_diagnostics
+            .get(&(scope, path.clone()))
+            .cloned()
+            .unwrap_or_default();
+
+        let mut tab = EditorTab {
             source,
-            path,
+            path: path.clone(),
             title,
             language,
             editor,
@@ -723,9 +774,32 @@ impl YareApp {
             last_viewport: (0, 0),
             ime_preedit: String::new(),
             cursor_blink_epoch: Instant::now(),
-        });
-        self.active_tab = Some(self.tabs.len() - 1);
+            lsp_uri,
+            lsp_version: 1,
+            lsp_opened: false,
+            lsp_dirty_sync: false,
+            last_lsp_edit_at: None,
+            diagnostics: initial_diags,
+        };
+        apply_diagnostics_to_tab(&mut tab);
+
+        // If a cross-file Go-to-Definition or Problems jump was waiting for this file, land on target
+        if let Some(pending) = &self.pending_goto
+            && pending.is_remote == is_remote
+            && paths_equivalent(&pending.path, &path, is_remote)
+        {
+            let target_line = pending.line;
+            let target_col = pending.column;
+            let _ = tab.editor.goto_position(target_line, target_col, &mut measurer);
+            tab.render_model = None;
+            self.pending_goto = None;
+        }
+
+        self.tabs.push(tab);
+        let new_idx = self.tabs.len() - 1;
+        self.active_tab = Some(new_idx);
         self.pending_editor_focus = true;
+        self.ensure_lsp_for_tab(new_idx);
     }
 
     fn drain_events(&mut self) {
@@ -834,13 +908,14 @@ impl YareApp {
                     self.show_toast(format!("Failed to open `{path}`: {error}"), true);
                 }
                 AppEvent::FileSaved { path } => {
-                    if let Some(tab) = self
+                    if let Some(idx) = self
                         .tabs
-                        .iter_mut()
-                        .find(|t| matches!(&t.source, TabSource::Remote(p) if p == &path))
+                        .iter()
+                        .position(|t| matches!(&t.source, TabSource::Remote(p) if p == &path))
                     {
-                        tab.dirty = false;
-                        tab.saving = false;
+                        self.tabs[idx].dirty = false;
+                        self.tabs[idx].saving = false;
+                        self.notify_lsp_saved(idx);
                     }
                     self.show_toast(format!("Saved {path}"), false);
                 }
@@ -891,6 +966,142 @@ impl YareApp {
                 }
                 AppEvent::TerminalError(err) => {
                     self.show_toast(format!("Terminal error: {err}"), true);
+                }
+                AppEvent::LspServerReady {
+                    key,
+                    client,
+                    server_name,
+                } => {
+                    self.lsp_servers.insert(
+                        key,
+                        LspServerSlot::Ready {
+                            client,
+                            server_name: server_name.clone(),
+                        },
+                    );
+                    let scope_label = if key.0 == LspScope::Remote {
+                        "Remote"
+                    } else {
+                        "Local"
+                    };
+                    self.show_toast(format!("{scope_label} LSP ready: {server_name}"), false);
+                }
+                AppEvent::LspServerUnavailable { key, install_hint } => {
+                    self.lsp_servers
+                        .insert(key, LspServerSlot::Unavailable { install_hint });
+                }
+                AppEvent::LspServerFailed { key, error } => {
+                    self.lsp_servers
+                        .insert(key, LspServerSlot::Failed(error.clone()));
+                    self.show_toast(format!("LSP failed ({}): {error}", key.1.config_key()), true);
+                }
+                AppEvent::LspServerExited { key } => {
+                    self.lsp_servers.remove(&key);
+                    for tab in &mut self.tabs {
+                        if tab_lsp_key(tab).map(|(k, _, _)| k) == Some(key) {
+                            tab.lsp_opened = false;
+                        }
+                    }
+                }
+                AppEvent::LspDiagnostics {
+                    scope,
+                    uri,
+                    diagnostics,
+                } => {
+                    let is_remote = scope == LspScope::Remote;
+                    let path = uri_to_path(&uri, is_remote);
+                    if diagnostics.is_empty() {
+                        self.workspace_diagnostics.remove(&(scope, path.clone()));
+                    } else {
+                        self.workspace_diagnostics
+                            .insert((scope, path.clone()), diagnostics.clone());
+                    }
+                    for tab in &mut self.tabs {
+                        if tab.source.is_remote() == is_remote
+                            && (tab.lsp_uri.as_deref() == Some(uri.as_str())
+                                || paths_equivalent(&tab.path, &path, is_remote))
+                        {
+                            tab.diagnostics = diagnostics.clone();
+                            apply_diagnostics_to_tab(tab);
+                        }
+                    }
+                }
+                AppEvent::LspCompletions {
+                    request_seq,
+                    tab_path,
+                    line,
+                    col,
+                    items,
+                } => {
+                    if request_seq == self.completion.request_seq
+                        && self
+                            .active_tab
+                            .and_then(|i| self.tabs.get(i))
+                            .is_some_and(|t| t.path == tab_path)
+                    {
+                        if items.is_empty() {
+                            self.completion.open = false;
+                        } else {
+                            self.completion.open = true;
+                            self.completion.tab_path = tab_path;
+                            self.completion.anchor_line = line;
+                            self.completion.anchor_col = col;
+                            self.completion.items = items;
+                            self.completion.selected = 0;
+                        }
+                    }
+                }
+                AppEvent::LspHoverResult {
+                    tab_path,
+                    line,
+                    col,
+                    hover,
+                } => {
+                    let mut diag_msgs = Vec::new();
+                    if let Some(tab) = self.tabs.iter().find(|t| t.path == tab_path) {
+                        for d in &tab.diagnostics {
+                            if d.range.start.line as usize <= line
+                                && line <= d.range.end.line as usize
+                            {
+                                diag_msgs.push((d.severity, d.message.clone()));
+                            }
+                        }
+                    }
+                    let contents = hover.map(|h| h.contents).unwrap_or_default();
+                    if !contents.is_empty() || !diag_msgs.is_empty() {
+                        self.hover = HoverPopupState {
+                            open: true,
+                            tab_path,
+                            line,
+                            col,
+                            contents,
+                            diagnostics: diag_msgs,
+                        };
+                    }
+                }
+                AppEvent::LspDefinitionResult { scope, locations } => {
+                    if let Some(loc) = locations.first() {
+                        let is_remote = scope == LspScope::Remote;
+                        let target_path = uri_to_path(&loc.uri, is_remote);
+                        self.jump_to_location(
+                            target_path,
+                            is_remote,
+                            loc.range.start.line as usize,
+                            loc.range.start.character as usize,
+                        );
+                    } else {
+                        self.show_toast("No definition found at cursor", false);
+                    }
+                }
+                AppEvent::LspFormatResult { tab_path, edits } => {
+                    if let Some(idx) = self.tabs.iter().position(|t| t.path == tab_path) {
+                        if edits.is_empty() {
+                            self.show_toast("Document already formatted", false);
+                        } else {
+                            self.apply_text_edits(idx, &edits);
+                            self.show_toast("Formatted document via LSP", false);
+                        }
+                    }
                 }
             }
         }
@@ -983,6 +1194,7 @@ impl YareApp {
         if idx >= self.tabs.len() {
             return;
         }
+        self.notify_lsp_closed(idx);
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.active_tab = None;
@@ -993,6 +1205,538 @@ impl YareApp {
                 self.active_tab = Some(active - 1);
             }
         }
+    }
+
+    // --- Universal Local & Remote LSP Orchestration ---
+
+    fn workspace_root_for_tab(&self, tab: &EditorTab) -> String {
+        match &tab.source {
+            TabSource::Remote(p) => {
+                if !self.remote_tree.root_dir.is_empty() {
+                    self.remote_tree.root_dir.clone()
+                } else {
+                    parent_remote_path(p)
+                }
+            }
+            TabSource::Local(p) => {
+                if !self.local_tree.root_dir.is_empty() {
+                    self.local_tree.root_dir.clone()
+                } else {
+                    p.parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| ".".to_string())
+                }
+            }
+            TabSource::Untitled { .. } => ".".to_string(),
+        }
+    }
+
+    fn ensure_lsp_for_tab(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let Some((key, _, _)) = tab_lsp_key(tab) else {
+            return;
+        };
+        if self.lsp_servers.contains_key(&key) {
+            return;
+        }
+        let root_dir = self.workspace_root_for_tab(tab);
+        self.start_lsp_server(key, root_dir);
+    }
+
+    fn start_lsp_server(&mut self, key: LspKey, root_dir: String) {
+        let (scope, group) = key;
+        let backend_opt = if scope == LspScope::Remote {
+            match self.backend.clone() {
+                Some(b) => Some(b),
+                None => return,
+            }
+        } else {
+            None
+        };
+
+        self.lsp_servers.insert(
+            key,
+            LspServerSlot::Starting {
+                command_hint: group.config_key().to_string(),
+            },
+        );
+
+        let overrides = self.config.lsp_servers.clone();
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let root_uri = path_to_uri(&root_dir, scope == LspScope::Remote);
+
+        self.rt.spawn(async move {
+            let resolved_cmd = match (&backend_opt, scope) {
+                (Some(backend), LspScope::Remote) => {
+                    resolve_remote_server(backend, group, &overrides, Some(&root_dir)).await
+                }
+                (_, LspScope::Local) => resolve_local_server(group, &overrides).await,
+                _ => None,
+            };
+
+            let Some(command) = resolved_cmd else {
+                let _ = tx.send(AppEvent::LspServerUnavailable {
+                    key,
+                    install_hint: group.install_hint().to_string(),
+                });
+                ctx.request_repaint();
+                return;
+            };
+
+            let server_name = command
+                .split_whitespace()
+                .next()
+                .unwrap_or(&command)
+                .to_string();
+
+            let transport_res = match (&backend_opt, scope) {
+                (Some(backend), LspScope::Remote) => {
+                    LspTransport::spawn_remote(backend, &command, Some(&root_dir)).await
+                }
+                (_, LspScope::Local) => LspTransport::spawn_local(&command, Some(&root_dir)),
+                _ => Err(anyhow::anyhow!("remote backend unavailable")),
+            };
+
+            let transport = match transport_res {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = tx.send(AppEvent::LspServerFailed {
+                        key,
+                        error: format!("{err:#}"),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let (lsp_ev_tx, mut lsp_ev_rx) = mpsc::unbounded_channel::<LspEvent>();
+            let tx_bridge = tx.clone();
+            let ctx_bridge = ctx.clone();
+            let server_name_log = server_name.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = lsp_ev_rx.recv().await {
+                    match ev {
+                        LspEvent::Diagnostics { uri, diagnostics } => {
+                            let _ = tx_bridge.send(AppEvent::LspDiagnostics {
+                                scope,
+                                uri,
+                                diagnostics,
+                            });
+                            ctx_bridge.request_repaint();
+                        }
+                        LspEvent::Exited(_) => {
+                            let _ = tx_bridge.send(AppEvent::LspServerExited { key });
+                            ctx_bridge.request_repaint();
+                            break;
+                        }
+                        LspEvent::LogMessage(msg) => {
+                            tracing::debug!("LSP ({server_name_log}): {msg}");
+                        }
+                    }
+                }
+            });
+
+            match LspClient::start(transport, &root_uri, server_name.clone(), lsp_ev_tx).await {
+                Ok(client) => {
+                    let _ = tx.send(AppEvent::LspServerReady {
+                        key,
+                        client,
+                        server_name,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::LspServerFailed {
+                        key,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn ready_lsp_client(&self, tab: &EditorTab) -> Option<(LspKey, String, Arc<LspClient>)> {
+        let (key, uri, _) = tab_lsp_key(tab)?;
+        if let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.get(&key) {
+            Some((key, uri, Arc::clone(client)))
+        } else {
+            None
+        }
+    }
+
+    fn sync_tabs_to_lsp(&mut self) {
+        for tab in &mut self.tabs {
+            let Some((key, uri, lang)) = tab_lsp_key(tab) else {
+                continue;
+            };
+            let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.get(&key) else {
+                continue;
+            };
+            if !tab.lsp_opened {
+                if let Some(doc) = tab.editor.document() {
+                    let text = doc.text_utf8();
+                    if client
+                        .did_open(&uri, lsp_language_id(lang), tab.lsp_version, &text)
+                        .is_ok()
+                    {
+                        tab.lsp_opened = true;
+                        tab.lsp_dirty_sync = false;
+                    }
+                }
+            } else if tab.lsp_dirty_sync {
+                let ready = tab
+                    .last_lsp_edit_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(180))
+                    .unwrap_or(true);
+                if !ready {
+                    self.egui_ctx
+                        .request_repaint_after(Duration::from_millis(190));
+                    continue;
+                }
+                if let Some(doc) = tab.editor.document() {
+                    tab.lsp_version += 1;
+                    let text = doc.text_utf8();
+                    let _ = client.did_change(&uri, tab.lsp_version, &text);
+                    tab.lsp_dirty_sync = false;
+                }
+            }
+        }
+    }
+
+    fn flush_tab_lsp_sync(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let Some((key, uri, lang)) = tab_lsp_key(tab) else {
+            return;
+        };
+        let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.get(&key) else {
+            return;
+        };
+        if let Some(doc) = tab.editor.document() {
+            let text = doc.text_utf8();
+            if !tab.lsp_opened {
+                let _ = client.did_open(&uri, lsp_language_id(lang), tab.lsp_version, &text);
+                tab.lsp_opened = true;
+                tab.lsp_dirty_sync = false;
+            } else if tab.lsp_dirty_sync {
+                tab.lsp_version += 1;
+                let _ = client.did_change(&uri, tab.lsp_version, &text);
+                tab.lsp_dirty_sync = false;
+            }
+        }
+    }
+
+    fn notify_lsp_saved(&mut self, tab_idx: usize) {
+        self.flush_tab_lsp_sync(tab_idx);
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        if let Some((_, uri, client)) = self.ready_lsp_client(tab)
+            && let Some(doc) = tab.editor.document()
+        {
+            let text = doc.text_utf8();
+            let _ = client.did_save(&uri, Some(&text));
+        }
+    }
+
+    fn notify_lsp_closed(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        if tab.lsp_opened
+            && let Some((_, uri, client)) = self.ready_lsp_client(tab)
+        {
+            let _ = client.did_close(&uri);
+        }
+    }
+
+    fn shutdown_lsp_scope(&mut self, scope: LspScope) {
+        let keys: Vec<LspKey> = self
+            .lsp_servers
+            .keys()
+            .copied()
+            .filter(|(s, _)| *s == scope)
+            .collect();
+        for key in keys {
+            if let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.remove(&key) {
+                self.rt.spawn(async move {
+                    client.shutdown().await;
+                });
+            }
+        }
+    }
+
+    fn request_lsp_completion(
+        &mut self,
+        tab_idx: usize,
+        line: usize,
+        col: usize,
+        trigger: Option<String>,
+    ) {
+        self.flush_tab_lsp_sync(tab_idx);
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let tab_path = tab.path.clone();
+        let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
+            if trigger.is_none() {
+                self.show_toast("LSP not ready for this file (check Status Bar)", false);
+            }
+            return;
+        };
+
+        self.completion.request_seq += 1;
+        let seq = self.completion.request_seq;
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            if let Ok(items) = client
+                .completion(&uri, line as u32, col as u32, trigger.as_deref())
+                .await
+            {
+                let _ = tx.send(AppEvent::LspCompletions {
+                    request_seq: seq,
+                    tab_path,
+                    line,
+                    col,
+                    items,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn request_lsp_hover(&mut self, tab_idx: usize, line: usize, col: usize) {
+        self.flush_tab_lsp_sync(tab_idx);
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let tab_path = tab.path.clone();
+        let diag_msgs: Vec<(LspSeverity, String)> = tab
+            .diagnostics
+            .iter()
+            .filter(|d| d.range.start.line as usize <= line && line <= d.range.end.line as usize)
+            .map(|d| (d.severity, d.message.clone()))
+            .collect();
+
+        let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
+            if !diag_msgs.is_empty() {
+                self.hover = HoverPopupState {
+                    open: true,
+                    tab_path,
+                    line,
+                    col,
+                    contents: String::new(),
+                    diagnostics: diag_msgs,
+                };
+            }
+            return;
+        };
+
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let hover = client.hover(&uri, line as u32, col as u32).await.ok().flatten();
+            let _ = tx.send(AppEvent::LspHoverResult {
+                tab_path,
+                line,
+                col,
+                hover,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_lsp_definition(&mut self, tab_idx: usize, line: usize, col: usize) {
+        self.flush_tab_lsp_sync(tab_idx);
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let Some(((scope, _), uri, client)) = self.ready_lsp_client(tab) else {
+            self.show_toast("LSP not ready for Go to Definition", false);
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            match client.goto_definition(&uri, line as u32, col as u32).await {
+                Ok(locations) => {
+                    let _ = tx.send(AppEvent::LspDefinitionResult { scope, locations });
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    tracing::debug!("LSP goto_definition error: {err:#}");
+                }
+            }
+        });
+    }
+
+    fn request_lsp_format(&mut self, tab_idx: usize) {
+        self.flush_tab_lsp_sync(tab_idx);
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let tab_path = tab.path.clone();
+        let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
+            self.show_toast("LSP not ready for Format Document", false);
+            return;
+        };
+        if !client.supports_formatting() {
+            self.show_toast(
+                format!("{} does not advertise document formatting", client.server_name()),
+                false,
+            );
+            return;
+        }
+        let tab_size = self.config.editor.tab_size;
+        let insert_spaces = self.config.editor.insert_spaces;
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            if let Ok(edits) = client.format_document(&uri, tab_size, insert_spaces).await {
+                let _ = tx.send(AppEvent::LspFormatResult { tab_path, edits });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn apply_completion_item(&mut self, tab_idx: usize, item: LspCompletionItem) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+        let applied = if let Some(edit) = item.text_edit {
+            tab.editor.replace_text(
+                edit.range.start.line as usize,
+                edit.range.start.character as usize,
+                edit.range.end.line as usize,
+                edit.range.end.character as usize,
+                &edit.new_text,
+                &mut measurer,
+            )
+        } else {
+            let pos = tab.editor.cursor_position();
+            let line = pos.line.max(0) as usize;
+            let col = pos.column.max(0) as usize;
+            let prefix_len = extract_identifier_prefix(tab).encode_utf16().count();
+            let start_col = col.saturating_sub(prefix_len);
+            tab.editor.replace_text(
+                line,
+                start_col,
+                line,
+                col,
+                &item.insert_text,
+                &mut measurer,
+            )
+        };
+        if applied.is_ok() {
+            tab.dirty = true;
+            tab.needs_highlight = true;
+            tab.last_edit_at = Some(Instant::now());
+            tab.lsp_dirty_sync = true;
+            tab.last_lsp_edit_at = Some(Instant::now());
+            tab.render_model = None;
+            tab.cursor_blink_epoch = Instant::now();
+        }
+    }
+
+    fn apply_text_edits(&mut self, tab_idx: usize, edits: &[LspTextEdit]) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+        for edit in edits {
+            let _ = tab.editor.replace_text(
+                edit.range.start.line as usize,
+                edit.range.start.character as usize,
+                edit.range.end.line as usize,
+                edit.range.end.character as usize,
+                &edit.new_text,
+                &mut measurer,
+            );
+        }
+        tab.dirty = true;
+        tab.needs_highlight = true;
+        tab.last_edit_at = Some(Instant::now());
+        tab.lsp_dirty_sync = true;
+        tab.last_lsp_edit_at = Some(Instant::now());
+        tab.render_model = None;
+    }
+
+    fn jump_to_location(&mut self, path: String, is_remote: bool, line: usize, column: usize) {
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .position(|t| t.source.is_remote() == is_remote && paths_equivalent(&t.path, &path, is_remote))
+        {
+            self.active_tab = Some(existing);
+            let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+            let _ = self.tabs[existing]
+                .editor
+                .goto_position(line, column, &mut measurer);
+            self.tabs[existing].render_model = None;
+            self.pending_editor_focus = true;
+            return;
+        }
+
+        self.pending_goto = Some(PendingGoto {
+            path: path.clone(),
+            is_remote,
+            line,
+            column,
+        });
+        if is_remote {
+            self.request_open_remote_file(RemoteEntry {
+                name: remote_file_name(&path).to_string(),
+                path,
+                kind: EntryKind::File,
+                size: 0,
+                modified_epoch_secs: None,
+                permissions: None,
+            });
+        } else {
+            self.open_local_file(PathBuf::from(path));
+        }
+    }
+
+    fn diagnostic_counts(&self) -> (usize, usize) {
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        for list in self.workspace_diagnostics.values() {
+            for d in list {
+                match d.severity {
+                    LspSeverity::Error => errors += 1,
+                    LspSeverity::Warning => warnings += 1,
+                    _ => {}
+                }
+            }
+        }
+        (errors, warnings)
+    }
+
+    fn collect_problem_entries(&self) -> Vec<ProblemEntry> {
+        let mut out = Vec::new();
+        for ((scope, path), diags) in &self.workspace_diagnostics {
+            for d in diags {
+                out.push(ProblemEntry {
+                    path: path.clone(),
+                    is_remote: *scope == LspScope::Remote,
+                    diagnostic: d.clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.diagnostic
+                .severity
+                .cmp(&b.diagnostic.severity)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.diagnostic.range.start.cmp(&b.diagnostic.range.start))
+        });
+        out
     }
 
     fn handle_file_tree_action(&mut self, action: FileTreeAction) {
@@ -1509,6 +2253,32 @@ impl YareApp {
                 self.connect_modal.open = true;
             }
 
+            // VS Code live Problems counter (`✕ E  ▲ W`) — click to open Problems panel
+            let (err_cnt, warn_cnt) = self.diagnostic_counts();
+            let prob_text = format!("✕ {err_cnt}  ▲ {warn_cnt}");
+            let prob_color = if err_cnt > 0 {
+                theme::ACCENT_RED
+            } else if warn_cnt > 0 {
+                theme::ACCENT_AMBER
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(prob_text).size(11.5).color(prob_color))
+                        .frame(false),
+                )
+                .on_hover_text("Toggle Problems Panel (LSP Diagnostics)")
+                .clicked()
+            {
+                if self.terminal_visible && self.bottom_panel_tab == BottomPanelTab::Problems {
+                    self.terminal_visible = false;
+                } else {
+                    self.terminal_visible = true;
+                    self.bottom_panel_tab = BottomPanelTab::Problems;
+                }
+            }
+
             if let Some(toast) = &self.toast {
                 let color = if toast.is_error {
                     theme::ACCENT_RED
@@ -1567,6 +2337,60 @@ impl YareApp {
                             .size(11.5)
                             .color(theme::TEXT_PRIMARY),
                     );
+
+                    // Live LSP status indicator for the active tab's language
+                    if let Some((lsp_key, _, _)) = tab_lsp_key(tab) {
+                        let (lsp_label, lsp_color, lsp_tip) = match self.lsp_servers.get(&lsp_key) {
+                            Some(LspServerSlot::Ready { server_name, .. }) => (
+                                format!("LSP: {server_name}"),
+                                theme::ACCENT_GREEN,
+                                "Language Server active (click to restart)".to_string(),
+                            ),
+                            Some(LspServerSlot::Starting { command_hint }) => (
+                                format!("LSP: starting ({command_hint})..."),
+                                theme::ACCENT_AMBER,
+                                "Starting language server...".to_string(),
+                            ),
+                            Some(LspServerSlot::Unavailable { install_hint }) => (
+                                "LSP: not installed".to_string(),
+                                theme::TEXT_MUTED,
+                                format!("Install on host: {install_hint}\n(Click to re-probe)"),
+                            ),
+                            Some(LspServerSlot::Failed(err)) => (
+                                "LSP: error".to_string(),
+                                theme::ACCENT_RED,
+                                format!("{err}\n(Click to retry)"),
+                            ),
+                            None => (
+                                "LSP: idle".to_string(),
+                                theme::TEXT_MUTED,
+                                "Click to start language server".to_string(),
+                            ),
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lsp_label).size(11.5).color(lsp_color),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(lsp_tip)
+                            .clicked()
+                        {
+                            let root = self.workspace_root_for_tab(tab);
+                            if let Some(LspServerSlot::Ready { client, .. }) =
+                                self.lsp_servers.remove(&lsp_key)
+                            {
+                                self.rt.spawn(async move {
+                                    client.shutdown().await;
+                                });
+                            } else {
+                                self.lsp_servers.remove(&lsp_key);
+                            }
+                            self.start_lsp_server(lsp_key, root);
+                        }
+                    }
+
                     ui.label(
                         RichText::new("UTF-8")
                             .size(11.5)
@@ -1600,6 +2424,7 @@ impl eframe::App for YareApp {
         self.drain_events();
         self.handle_dropped_files(&ctx);
         self.refresh_debounced_syntax();
+        self.sync_tabs_to_lsp();
         self.handle_global_shortcuts(&ctx);
 
         // Expire transient toast after 4 seconds
@@ -1668,6 +2493,42 @@ impl eframe::App for YareApp {
                             self.find_bar.open = true;
                             self.find_bar.show_replace = true;
                             self.find_bar.request_focus = true;
+                        }
+                        TopBarAction::LspTriggerCompletion => {
+                            if let Some(idx) = self.active_tab {
+                                let pos = self.tabs[idx].editor.cursor_position();
+                                self.request_lsp_completion(
+                                    idx,
+                                    pos.line.max(0) as usize,
+                                    pos.column.max(0) as usize,
+                                    None,
+                                );
+                            }
+                        }
+                        TopBarAction::LspHover => {
+                            if let Some(idx) = self.active_tab {
+                                let pos = self.tabs[idx].editor.cursor_position();
+                                self.request_lsp_hover(
+                                    idx,
+                                    pos.line.max(0) as usize,
+                                    pos.column.max(0) as usize,
+                                );
+                            }
+                        }
+                        TopBarAction::LspGotoDefinition => {
+                            if let Some(idx) = self.active_tab {
+                                let pos = self.tabs[idx].editor.cursor_position();
+                                self.request_lsp_definition(
+                                    idx,
+                                    pos.line.max(0) as usize,
+                                    pos.column.max(0) as usize,
+                                );
+                            }
+                        }
+                        TopBarAction::LspFormatDocument => {
+                            if let Some(idx) = self.active_tab {
+                                self.request_lsp_format(idx);
+                            }
                         }
                         TopBarAction::ToggleSidebar => {
                             self.sidebar_visible = !self.sidebar_visible;
@@ -1804,7 +2665,7 @@ impl eframe::App for YareApp {
                 });
         }
 
-        // 5. Bottom Collapsible Panel: Integrated Remote PTY Terminal
+        // 5. Bottom Collapsible Panel: VS Code Problems + Remote PTY Terminal
         if self.terminal_visible {
             egui::Panel::bottom("yare_terminal_panel")
                 .resizable(true)
@@ -1817,44 +2678,106 @@ impl eframe::App for YareApp {
                         .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
                 )
                 .show(ui, |ui| {
-                    let request_terminal_focus = self.active_terminal.is_some()
-                        && std::mem::take(&mut self.pending_terminal_focus);
-                    if let Some(act) = show_terminal_panel(
-                        ui,
-                        &mut self.terminals,
-                        self.active_terminal,
-                        self.connection_info.is_some(),
-                        self.terminal_focus_id,
-                        request_terminal_focus,
-                    ) {
-                        match act {
-                            TerminalPanelAction::NewTerminal => {
-                                let cwd = if self.remote_tree.root_dir.is_empty() {
-                                    None
-                                } else {
-                                    Some(self.remote_tree.root_dir.clone())
-                                };
-                                self.spawn_terminal(cwd, None);
+                    let (errs, warns) = self.diagnostic_counts();
+                    let total_probs = errs + warns;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        let prob_label = if total_probs > 0 {
+                            format!("PROBLEMS ({total_probs})")
+                        } else {
+                            "PROBLEMS".to_string()
+                        };
+                        if panel_tab_button(
+                            ui,
+                            &prob_label,
+                            self.bottom_panel_tab == BottomPanelTab::Problems,
+                        ) {
+                            self.bottom_panel_tab = BottomPanelTab::Problems;
+                        }
+                        if panel_tab_button(
+                            ui,
+                            "TERMINAL",
+                            self.bottom_panel_tab == BottomPanelTab::Terminal,
+                        ) {
+                            self.bottom_panel_tab = BottomPanelTab::Terminal;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×")
+                                            .size(14.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Hide Panel (Ctrl+`)")
+                                .clicked()
+                            {
+                                self.terminal_visible = false;
                             }
-                            TerminalPanelAction::SelectTerminal(idx) => {
-                                self.active_terminal = Some(idx);
-                                self.pending_terminal_focus = true;
-                                ctx.request_repaint();
+                        });
+                    });
+                    let sep = ui.available_rect_before_wrap();
+                    ui.painter().line_segment(
+                        [Pos2::new(sep.min.x, sep.min.y), Pos2::new(sep.max.x, sep.min.y)],
+                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    );
+                    ui.add_space(3.0);
+
+                    match self.bottom_panel_tab {
+                        BottomPanelTab::Problems => {
+                            let problems = self.collect_problem_entries();
+                            if let Some(jump) = show_problems_panel(ui, &problems) {
+                                self.jump_to_location(
+                                    jump.path,
+                                    jump.is_remote,
+                                    jump.line,
+                                    jump.column,
+                                );
                             }
-                            TerminalPanelAction::CloseTerminal(idx) => {
-                                if idx < self.terminals.len() {
-                                    self.terminals[idx].writer.close();
-                                    self.terminals.remove(idx);
-                                    if self.terminals.is_empty() {
-                                        self.active_terminal = None;
-                                    } else {
-                                        self.active_terminal =
-                                            Some(idx.min(self.terminals.len() - 1));
+                        }
+                        BottomPanelTab::Terminal => {
+                            let request_terminal_focus = self.active_terminal.is_some()
+                                && std::mem::take(&mut self.pending_terminal_focus);
+                            if let Some(act) = show_terminal_panel(
+                                ui,
+                                &mut self.terminals,
+                                self.active_terminal,
+                                self.connection_info.is_some(),
+                                self.terminal_focus_id,
+                                request_terminal_focus,
+                            ) {
+                                match act {
+                                    TerminalPanelAction::NewTerminal => {
+                                        let cwd = if self.remote_tree.root_dir.is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.remote_tree.root_dir.clone())
+                                        };
+                                        self.spawn_terminal(cwd, None);
+                                    }
+                                    TerminalPanelAction::SelectTerminal(idx) => {
+                                        self.active_terminal = Some(idx);
+                                        self.pending_terminal_focus = true;
+                                        ctx.request_repaint();
+                                    }
+                                    TerminalPanelAction::CloseTerminal(idx) => {
+                                        if idx < self.terminals.len() {
+                                            self.terminals[idx].writer.close();
+                                            self.terminals.remove(idx);
+                                            if self.terminals.is_empty() {
+                                                self.active_terminal = None;
+                                            } else {
+                                                self.active_terminal =
+                                                    Some(idx.min(self.terminals.len() - 1));
+                                            }
+                                        }
+                                    }
+                                    TerminalPanelAction::HidePanel => {
+                                        self.terminal_visible = false;
                                     }
                                 }
-                            }
-                            TerminalPanelAction::HidePanel => {
-                                self.terminal_visible = false;
                             }
                         }
                     }
@@ -1889,11 +2812,18 @@ impl eframe::App for YareApp {
                         .connection_info
                         .as_ref()
                         .map(|i| i.label.clone());
+                    let trigger_chars = self
+                        .ready_lsp_client(&self.tabs[active_idx])
+                        .map(|(_, _, c)| c.trigger_characters().to_vec())
+                        .unwrap_or_default();
                     let request_editor_focus = std::mem::take(&mut self.pending_editor_focus);
                     let ev_out = show_editor_view(
                         ui,
                         &mut self.tabs[active_idx],
                         &mut self.find_bar,
+                        &mut self.completion,
+                        &mut self.hover,
+                        &trigger_chars,
                         font_size,
                         wrap_lines,
                         remote_label.as_deref(),
@@ -1918,6 +2848,21 @@ impl eframe::App for YareApp {
                     }
                     if ev_out.toggle_wrap {
                         self.toggle_word_wrap();
+                    }
+                    if let Some((line, col, trig)) = ev_out.request_completion {
+                        self.request_lsp_completion(active_idx, line, col, trig);
+                    }
+                    if let Some(item) = ev_out.accept_completion {
+                        self.apply_completion_item(active_idx, item);
+                    }
+                    if let Some((line, col)) = ev_out.request_hover {
+                        self.request_lsp_hover(active_idx, line, col);
+                    }
+                    if let Some((line, col)) = ev_out.request_definition {
+                        self.request_lsp_definition(active_idx, line, col);
+                    }
+                    if ev_out.request_format {
+                        self.request_lsp_format(active_idx);
                     }
                 } else {
                     self.show_welcome_screen(ui);
@@ -2017,6 +2962,7 @@ impl eframe::App for YareApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_lsp_scope(LspScope::Local);
         self.disconnect();
     }
 }
@@ -2091,11 +3037,12 @@ impl YareApp {
 
                         for (desc, keys) in [
                             ("Save File", "Ctrl+S"),
+                            ("LSP Completion", "Ctrl+Space"),
+                            ("Go to Definition", "F12 / Ctrl+Click"),
+                            ("Hover / Diagnostics", "Ctrl+K"),
+                            ("Format Document", "Shift+Alt+F"),
                             ("Find / Replace", "Ctrl+F / Ctrl+H"),
-                            ("Toggle Side Bar", "Ctrl+B"),
-                            ("Toggle Terminal", "Ctrl+`"),
-                            ("Toggle Word Wrap", "Alt+Z"),
-                            ("Quick Run (Remote)", "F5"),
+                            ("Toggle Side Bar / Panel", "Ctrl+B / Ctrl+`"),
                         ] {
                             cols[1].horizontal(|ui| {
                                 ui.label(
@@ -2177,4 +3124,83 @@ fn welcome_link(ui: &mut egui::Ui, label: &str, shortcut: &str, color: Color32) 
     });
     ui.add_space(3.0);
     clicked
+}
+
+fn panel_tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let resp = ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(11.0)
+                .color(if active {
+                    theme::TEXT_BRIGHT
+                } else {
+                    theme::TEXT_SECONDARY
+                }),
+        )
+        .frame(false),
+    );
+    if active {
+        ui.painter().line_segment(
+            [
+                Pos2::new(resp.rect.min.x, resp.rect.max.y + 2.0),
+                Pos2::new(resp.rect.max.x, resp.rect.max.y + 2.0),
+            ],
+            Stroke::new(1.5, theme::ACCENT_BLUE),
+        );
+    }
+    resp.clicked()
+}
+
+fn tab_lsp_key(tab: &EditorTab) -> Option<(LspKey, String, LanguageId)> {
+    let lang = tab.language?;
+    let uri = tab.lsp_uri.clone()?;
+    let scope = if tab.source.is_remote() {
+        LspScope::Remote
+    } else {
+        LspScope::Local
+    };
+    Some(((scope, LspLanguageGroup::from_language(lang)), uri, lang))
+}
+
+fn paths_equivalent(a: &str, b: &str, is_remote: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if !is_remote && cfg!(windows) {
+        return a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"));
+    }
+    false
+}
+
+fn apply_diagnostics_to_tab(tab: &mut EditorTab) {
+    let _ = tab.editor.clear_diagnostics();
+    if tab.diagnostics.is_empty() {
+        tab.render_model = None;
+        return;
+    }
+    let mut by_line: std::collections::BTreeMap<u32, Vec<DiagnosticSpan>> =
+        std::collections::BTreeMap::new();
+    for d in &tab.diagnostics {
+        let line = d.range.start.line;
+        let col = d.range.start.character;
+        let len = if d.range.end.line == line && d.range.end.character > col {
+            d.range.end.character - col
+        } else {
+            1
+        };
+        let severity = match d.severity {
+            LspSeverity::Error => DiagnosticSeverity::Error,
+            LspSeverity::Warning => DiagnosticSeverity::Warning,
+            LspSeverity::Information => DiagnosticSeverity::Info,
+            LspSeverity::Hint => DiagnosticSeverity::Hint,
+        };
+        by_line.entry(line).or_default().push(DiagnosticSpan {
+            column: col,
+            length: len.max(1),
+            severity,
+        });
+    }
+    let batch: Vec<(u32, Vec<DiagnosticSpan>)> = by_line.into_iter().collect();
+    let _ = tab.editor.set_batch_line_diagnostics(&batch);
+    tab.render_model = None;
 }

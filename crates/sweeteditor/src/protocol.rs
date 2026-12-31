@@ -308,6 +308,21 @@ pub fn encode_register_batch_text_styles(styles: &[(u32, TextStyle)]) -> Vec<u8>
     w.into_bytes()
 }
 
+pub fn encode_set_batch_line_diagnostics(entries: &[(u32, Vec<DiagnosticSpan>)]) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4 + entries.len() * 24);
+    w.write_u32(entries.len() as u32);
+    for (line, diags) in entries {
+        w.write_u32(*line);
+        w.write_u32(diags.len() as u32);
+        for d in diags {
+            w.write_u32(d.column);
+            w.write_u32(d.length);
+            w.write_i32(d.severity as i32);
+        }
+    }
+    w.into_bytes()
+}
+
 pub fn encode_set_batch_line_spans(layer: SpanLayer, entries: &[(u32, Vec<StyleSpan>)]) -> Vec<u8> {
     let mut w = Writer::with_capacity(8 + entries.len() * 32);
     w.write_i32(layer as i32);

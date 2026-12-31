@@ -26,6 +26,8 @@ pub enum ClientFrame {
     PtyResize { pty_id: u64, cols: u32, rows: u32 },
     PtyClose { pty_id: u64 },
     Ping,
+    StdioInput { proc_id: u64, data: Vec<u8> },
+    StdioClose { proc_id: u64 },
 }
 
 /// Frames sent from Cloud PC `yare-agent` -> Windows `yare` Client.
@@ -44,6 +46,12 @@ pub enum AgentFrame {
         exit_code: Option<u32>,
     },
     Pong,
+    StdioStdout { proc_id: u64, data: Vec<u8> },
+    StdioStderr { proc_id: u64, data: Vec<u8> },
+    StdioExited {
+        proc_id: u64,
+        exit_code: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +75,10 @@ pub enum RpcRequest {
         command: String,
         cwd: Option<String>,
     },
+    SpawnStdio {
+        command: String,
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +94,7 @@ pub enum RpcResponse {
         stderr: Vec<u8>,
         exit_status: Option<u32>,
     },
+    StdioSpawned { proc_id: u64 },
 }
 
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, rmp_serde::encode::Error> {

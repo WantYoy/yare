@@ -1,0 +1,17 @@
+[package]
+name = "yare-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Universal Local & Remote LSP (Language Server Protocol) JSON-RPC 2.0 client for yare"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "process"] }
+tracing.workspace = true
+yare-remote = { path = "../yare-remote" }
+yare-syntax = { path = "../yare-syntax" }

@@ -309,6 +309,27 @@ impl Editor {
         })
     }
 
+    pub fn set_batch_line_diagnostics(
+        &mut self,
+        entries: &[(u32, Vec<DiagnosticSpan>)],
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let bytes = protocol::encode_set_batch_line_diagnostics(entries);
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_set_batch_line_diagnostics(
+                self.handle,
+                bytes.as_ptr(),
+                bytes.len(),
+                out_size,
+            )
+        })
+    }
+
+    pub fn clear_diagnostics(&mut self) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_clear_diagnostics(self.handle, out_size)
+        })
+    }
+
     pub fn handle_gesture_event(
         &mut self,
         event: &GestureEvent,
@@ -351,6 +372,29 @@ impl Editor {
         let ctext = cstring_sanitized(text);
         self.call_action(measurer, |out_size| unsafe {
             sys::editor_insert_text(self.handle, ctext.as_ptr(), out_size)
+        })
+    }
+
+    pub fn replace_text(
+        &mut self,
+        start_line: usize,
+        start_column: usize,
+        end_line: usize,
+        end_column: usize,
+        text: &str,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let ctext = cstring_sanitized(text);
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_replace_text(
+                self.handle,
+                start_line,
+                start_column,
+                end_line,
+                end_column,
+                ctext.as_ptr(),
+                out_size,
+            )
         })
     }
 
@@ -432,6 +476,14 @@ impl Editor {
     pub fn cursor_rect(&self) -> (f32, f32, f32) {
         let (mut x, mut y, mut h) = (0.0, 0.0, 0.0);
         unsafe { sys::editor_get_cursor_rect(self.handle, &mut x, &mut y, &mut h) };
+        (x, y, h)
+    }
+
+    pub fn position_rect(&self, line: usize, column: usize) -> (f32, f32, f32) {
+        let (mut x, mut y, mut h) = (0.0, 0.0, 0.0);
+        unsafe {
+            sys::editor_get_position_rect(self.handle, line, column, &mut x, &mut y, &mut h)
+        };
         (x, y, h)
     }
 

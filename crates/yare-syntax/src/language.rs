@@ -15,7 +15,7 @@ pub enum LanguageId {
 
 impl LanguageId {
     pub fn from_path(path: &str) -> Option<Self> {
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let lower_name = name.to_ascii_lowercase();
         if matches!(
             lower_name.as_str(),

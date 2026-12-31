@@ -8,6 +8,7 @@ members = [
     "crates/yare-agent",
     "crates/yare-remote",
     "crates/yare-syntax",
+    "crates/yare-lsp",
     "crates/yare-app",
 ]
 

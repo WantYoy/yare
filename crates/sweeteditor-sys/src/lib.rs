@@ -278,8 +278,16 @@ unsafe extern "C" {
         out_y: *mut f32,
         out_height: *mut f32,
     );
+    pub fn editor_get_position_rect(
+        editor_handle: isize,
+        line: usize,
+        column: usize,
+        out_x: *mut f32,
+        out_y: *mut f32,
+        out_height: *mut f32,
+    );
 
-    // Styles & decorations
+    // Styles, diagnostics & decorations
     pub fn editor_register_text_style(
         editor_handle: isize,
         style_id: u32,
@@ -303,6 +311,16 @@ unsafe extern "C" {
     pub fn editor_clear_highlights_layer(
         editor_handle: isize,
         layer: u8,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_set_batch_line_diagnostics(
+        editor_handle: isize,
+        data: *const u8,
+        size: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_clear_diagnostics(
+        editor_handle: isize,
         out_size: *mut usize,
     ) -> *const u8;
 

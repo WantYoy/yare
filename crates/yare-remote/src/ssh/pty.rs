@@ -4,7 +4,10 @@ use russh::client::Handle;
 use tokio::sync::mpsc;
 
 use crate::ssh::client::SshClientHandler;
-use crate::types::{ExecOutput, PtyCommand, PtyEvent, PtySession, PtyWriter};
+use crate::types::{
+    ExecOutput, PtyCommand, PtyEvent, PtySession, PtyWriter, StdioCommand, StdioEvent,
+    StdioSession, StdioWriter,
+};
 
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
@@ -124,4 +127,78 @@ pub(crate) async fn exec_command(
     }
 
     Ok(out)
+}
+
+/// Spawns a binary 8-bit stdio subprocess over an SSH exec channel (no PTY) for remote LSP servers.
+pub(crate) async fn spawn_stdio(
+    handle: &Handle<SshClientHandler>,
+    command: &str,
+    cwd: Option<&str>,
+) -> Result<StdioSession> {
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .context("failed to open SSH channel for stdio subprocess")?;
+
+    let full_cmd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => format!("cd {} && {}", shell_single_quote(dir), command),
+        None => command.to_string(),
+    };
+
+    channel
+        .exec(true, full_cmd.as_bytes())
+        .await
+        .context("failed to launch remote stdio subprocess")?;
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<StdioCommand>();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<StdioEvent>();
+
+    tokio::spawn(async move {
+        let mut exit_code: Option<u32> = None;
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(StdioCommand::Input(bytes)) => {
+                            if channel.data(bytes.as_slice()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(StdioCommand::Close) | None => {
+                            let _ = channel.eof().await;
+                            let _ = channel.close().await;
+                            break;
+                        }
+                    }
+                }
+                msg = channel.wait() => {
+                    match msg {
+                        Some(ChannelMsg::Data { data }) => {
+                            if ev_tx.send(StdioEvent::Stdout(data.to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            if ev_tx.send(StdioEvent::Stderr(data.to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            exit_code = Some(exit_status);
+                        }
+                        Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = ev_tx.send(StdioEvent::Exited(exit_code));
+    });
+
+    Ok(StdioSession {
+        writer: StdioWriter { tx: cmd_tx },
+        events: ev_rx,
+    })
 }

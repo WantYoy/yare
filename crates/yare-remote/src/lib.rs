@@ -16,7 +16,8 @@ pub use relay::{
 pub use ssh::{HostKeyVerifier, SshBackend};
 pub use types::{
     ConnectionInfo, EntryKind, ExecOutput, HostKeyDecision, HostKeyPrompt, PtyCommand, PtyEvent,
-    PtySession, PtyWriter, RemoteEntry, join_remote_path, parent_remote_path, remote_file_name,
+    PtySession, PtyWriter, RemoteEntry, StdioCommand, StdioEvent, StdioSession, StdioWriter,
+    join_remote_path, parent_remote_path, remote_file_name,
 };
 pub use yare_protocol::MachineInfo;
 
@@ -609,6 +610,38 @@ Host prod-api !prod-bad
             String::from_utf8_lossy(&received)
         );
         pty.writer.close();
+
+        // Binary 8-bit stdio subprocess over E2EE tunnel (used for remote LSP servers)
+        #[cfg(unix)]
+        let stdio_cmd = "cat";
+        #[cfg(windows)]
+        let stdio_cmd =
+            "powershell -NoLogo -NoProfile -NonInteractive -Command [Console]::In.ReadLine()";
+        let mut stdio = backend.spawn_stdio(stdio_cmd, Some(&root)).await.unwrap();
+        stdio
+            .writer
+            .write_bytes(b"{\"ok\":true}\r\n".to_vec())
+            .unwrap();
+        let mut stdio_out = Vec::new();
+        let stdio_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < stdio_deadline {
+            match tokio::time::timeout(Duration::from_millis(300), stdio.events.recv()).await {
+                Ok(Some(StdioEvent::Stdout(chunk))) => {
+                    stdio_out.extend_from_slice(&chunk);
+                    if String::from_utf8_lossy(&stdio_out).contains("{\"ok\":true}") {
+                        break;
+                    }
+                }
+                Ok(Some(StdioEvent::Exited(_))) | Ok(None) => break,
+                _ => {}
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&stdio_out).contains("{\"ok\":true}"),
+            "did not observe remote stdio stdout; got: {:?}",
+            String::from_utf8_lossy(&stdio_out)
+        );
+        stdio.writer.close();
 
         backend.disconnect().await.unwrap();
         let _ = shutdown_tx.send(true);

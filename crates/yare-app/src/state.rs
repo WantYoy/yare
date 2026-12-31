@@ -5,6 +5,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState};
+use yare_lsp::{
+    LspClient, LspCompletionItem, LspDiagnostic, LspHover, LspLanguageGroup, LspLocation,
+    LspSeverity, LspTextEdit,
+};
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
 };
@@ -41,6 +45,63 @@ pub enum ExplorerMode {
     #[default]
     Local,
     Remote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BottomPanelTab {
+    Problems,
+    #[default]
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LspScope {
+    Local,
+    Remote,
+}
+
+pub type LspKey = (LspScope, LspLanguageGroup);
+
+pub enum LspServerSlot {
+    Starting {
+        command_hint: String,
+    },
+    Ready {
+        client: Arc<LspClient>,
+        server_name: String,
+    },
+    Unavailable {
+        install_hint: String,
+    },
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct CompletionPopupState {
+    pub open: bool,
+    pub tab_path: String,
+    pub anchor_line: usize,
+    pub anchor_col: usize,
+    pub items: Vec<LspCompletionItem>,
+    pub selected: usize,
+    pub request_seq: u64,
+}
+
+#[derive(Default)]
+pub struct HoverPopupState {
+    pub open: bool,
+    pub tab_path: String,
+    pub line: usize,
+    pub col: usize,
+    pub contents: String,
+    pub diagnostics: Vec<(LspSeverity, String)>,
+}
+
+pub struct PendingGoto {
+    pub path: String,
+    pub is_remote: bool,
+    pub line: usize,
+    pub column: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +175,49 @@ pub enum AppEvent {
         exit_code: Option<u32>,
     },
     TerminalError(String),
+    // Universal Local & Remote LSP events
+    LspServerReady {
+        key: LspKey,
+        client: Arc<LspClient>,
+        server_name: String,
+    },
+    LspServerUnavailable {
+        key: LspKey,
+        install_hint: String,
+    },
+    LspServerFailed {
+        key: LspKey,
+        error: String,
+    },
+    LspServerExited {
+        key: LspKey,
+    },
+    LspDiagnostics {
+        scope: LspScope,
+        uri: String,
+        diagnostics: Vec<LspDiagnostic>,
+    },
+    LspCompletions {
+        request_seq: u64,
+        tab_path: String,
+        line: usize,
+        col: usize,
+        items: Vec<LspCompletionItem>,
+    },
+    LspHoverResult {
+        tab_path: String,
+        line: usize,
+        col: usize,
+        hover: Option<LspHover>,
+    },
+    LspDefinitionResult {
+        scope: LspScope,
+        locations: Vec<LspLocation>,
+    },
+    LspFormatResult {
+        tab_path: String,
+        edits: Vec<LspTextEdit>,
+    },
 }
 
 pub struct EditorTab {
@@ -130,6 +234,13 @@ pub struct EditorTab {
     pub last_viewport: (i32, i32),
     pub ime_preedit: String,
     pub cursor_blink_epoch: Instant,
+    // LSP synchronization & live diagnostics
+    pub lsp_uri: Option<String>,
+    pub lsp_version: i32,
+    pub lsp_opened: bool,
+    pub lsp_dirty_sync: bool,
+    pub last_lsp_edit_at: Option<Instant>,
+    pub diagnostics: Vec<LspDiagnostic>,
 }
 
 pub struct TerminalTab {

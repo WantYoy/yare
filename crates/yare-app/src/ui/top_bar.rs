@@ -12,6 +12,10 @@ pub enum TopBarAction {
     CloseActiveTab,
     ToggleFind,
     ToggleReplace,
+    LspTriggerCompletion,
+    LspHover,
+    LspGotoDefinition,
+    LspFormatDocument,
     ToggleSidebar,
     ToggleTerminal,
     ToggleWordWrap,
@@ -98,6 +102,23 @@ pub fn show_top_bar(
                 }
                 if menu_item(ui, "Replace", "Ctrl+H", has_active_tab) {
                     action = Some(TopBarAction::ToggleReplace);
+                    ui.close();
+                }
+                ui.separator();
+                if menu_item(ui, "Trigger Suggest", "Ctrl+Space", has_active_tab) {
+                    action = Some(TopBarAction::LspTriggerCompletion);
+                    ui.close();
+                }
+                if menu_item(ui, "Show Hover Info", "Ctrl+K", has_active_tab) {
+                    action = Some(TopBarAction::LspHover);
+                    ui.close();
+                }
+                if menu_item(ui, "Go to Definition", "F12", has_active_tab) {
+                    action = Some(TopBarAction::LspGotoDefinition);
+                    ui.close();
+                }
+                if menu_item(ui, "Format Document", "Shift+Alt+F", has_active_tab) {
+                    action = Some(TopBarAction::LspFormatDocument);
                     ui.close();
                 }
             },

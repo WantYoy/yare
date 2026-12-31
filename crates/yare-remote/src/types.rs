@@ -85,6 +85,47 @@ pub struct PtySession {
     pub events: mpsc::UnboundedReceiver<PtyEvent>,
 }
 
+/// Events emitted by a binary 8-bit remote stdio subprocess (used for remote LSP servers).
+#[derive(Debug)]
+pub enum StdioEvent {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    Exited(Option<u32>),
+}
+
+#[derive(Debug)]
+pub enum StdioCommand {
+    Input(Vec<u8>),
+    Close,
+}
+
+#[derive(Clone)]
+pub struct StdioWriter {
+    pub(crate) tx: mpsc::UnboundedSender<StdioCommand>,
+}
+
+impl StdioWriter {
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<StdioCommand>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, rx)
+    }
+
+    pub fn write_bytes(&self, data: Vec<u8>) -> Result<(), String> {
+        self.tx
+            .send(StdioCommand::Input(data))
+            .map_err(|_| "stdio process closed".to_string())
+    }
+
+    pub fn close(&self) {
+        let _ = self.tx.send(StdioCommand::Close);
+    }
+}
+
+pub struct StdioSession {
+    pub writer: StdioWriter,
+    pub events: mpsc::UnboundedReceiver<StdioEvent>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKeyDecision {
     AcceptOnce,

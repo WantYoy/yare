@@ -16,6 +16,7 @@ use crate::config::{AuthConfig, ConnectCredentials, HostProfile, expand_local_ti
 use crate::ssh::{pty, sftp};
 use crate::types::{
     ConnectionInfo, ExecOutput, HostKeyDecision, HostKeyPrompt, PtySession, RemoteEntry,
+    StdioSession,
 };
 
 /// Callback used to confirm unknown or changed SSH host keys.
@@ -277,6 +278,10 @@ impl RemoteBackend for SshBackend {
 
     async fn exec_command(&self, command: &str, cwd: Option<&str>) -> Result<ExecOutput> {
         pty::exec_command(&self.handle, command, cwd).await
+    }
+
+    async fn spawn_stdio(&self, command: &str, cwd: Option<&str>) -> Result<StdioSession> {
+        pty::spawn_stdio(&self.handle, command, cwd).await
     }
 
     fn connection_info(&self) -> ConnectionInfo {

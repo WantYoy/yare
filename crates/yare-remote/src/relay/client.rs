@@ -21,7 +21,8 @@ use yare_protocol::{
 
 use crate::backend::RemoteBackend;
 use crate::types::{
-    ConnectionInfo, EntryKind, ExecOutput, PtyCommand, PtyEvent, PtySession, PtyWriter, RemoteEntry,
+    ConnectionInfo, EntryKind, ExecOutput, PtyCommand, PtyEvent, PtySession, PtyWriter,
+    RemoteEntry, StdioCommand, StdioEvent, StdioSession, StdioWriter,
 };
 
 fn ensure_rustls_ring() {
@@ -260,8 +261,14 @@ enum PtySlot {
     Active(mpsc::UnboundedSender<PtyEvent>),
 }
 
+enum StdioSlot {
+    Buffered(Vec<StdioEvent>),
+    Active(mpsc::UnboundedSender<StdioEvent>),
+}
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<RpcResponse, String>>>>>;
 type PtyMap = Arc<Mutex<HashMap<u64, PtySlot>>>;
+type StdioMap = Arc<Mutex<HashMap<u64, StdioSlot>>>;
 
 /// End-to-End Encrypted Relay implementation of `RemoteBackend`.
 /// Connects to a NAT / no-public-IP cloud computer running `yare-agent` through `yare-relay`.
@@ -269,6 +276,7 @@ pub struct RelayBackend {
     out_tx: mpsc::UnboundedSender<ClientFrame>,
     pending: PendingMap,
     ptys: PtyMap,
+    stdios: StdioMap,
     next_req_id: AtomicU64,
     info: ConnectionInfo,
 }
@@ -339,6 +347,7 @@ impl RelayBackend {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientFrame>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let ptys: PtyMap = Arc::new(Mutex::new(HashMap::new()));
+        let stdios: StdioMap = Arc::new(Mutex::new(HashMap::new()));
 
         let writer_tx = out_tx.clone();
         tokio::spawn(async move {
@@ -364,6 +373,7 @@ impl RelayBackend {
 
         let pending_reader = Arc::clone(&pending);
         let ptys_reader = Arc::clone(&ptys);
+        let stdios_reader = Arc::clone(&stdios);
         tokio::spawn(async move {
             while let Some(msg) = ws_rx.next().await {
                 match msg {
@@ -420,6 +430,64 @@ impl RelayBackend {
                                 }
                             }
                             AgentFrame::Pong => {}
+                            AgentFrame::StdioStdout { proc_id, data } => {
+                                let mut map = stdios_reader.lock().await;
+                                match map.get_mut(&proc_id) {
+                                    Some(StdioSlot::Active(tx)) => {
+                                        let _ = tx.send(StdioEvent::Stdout(data));
+                                    }
+                                    Some(StdioSlot::Buffered(buf)) => {
+                                        if buf.len() < 256 {
+                                            buf.push(StdioEvent::Stdout(data));
+                                        }
+                                    }
+                                    None => {
+                                        map.insert(
+                                            proc_id,
+                                            StdioSlot::Buffered(vec![StdioEvent::Stdout(data)]),
+                                        );
+                                    }
+                                }
+                            }
+                            AgentFrame::StdioStderr { proc_id, data } => {
+                                let mut map = stdios_reader.lock().await;
+                                match map.get_mut(&proc_id) {
+                                    Some(StdioSlot::Active(tx)) => {
+                                        let _ = tx.send(StdioEvent::Stderr(data));
+                                    }
+                                    Some(StdioSlot::Buffered(buf)) => {
+                                        if buf.len() < 256 {
+                                            buf.push(StdioEvent::Stderr(data));
+                                        }
+                                    }
+                                    None => {
+                                        map.insert(
+                                            proc_id,
+                                            StdioSlot::Buffered(vec![StdioEvent::Stderr(data)]),
+                                        );
+                                    }
+                                }
+                            }
+                            AgentFrame::StdioExited { proc_id, exit_code } => {
+                                let mut map = stdios_reader.lock().await;
+                                match map.remove(&proc_id) {
+                                    Some(StdioSlot::Active(tx)) => {
+                                        let _ = tx.send(StdioEvent::Exited(exit_code));
+                                    }
+                                    Some(StdioSlot::Buffered(mut buf)) => {
+                                        buf.push(StdioEvent::Exited(exit_code));
+                                        map.insert(proc_id, StdioSlot::Buffered(buf));
+                                    }
+                                    None => {
+                                        map.insert(
+                                            proc_id,
+                                            StdioSlot::Buffered(vec![StdioEvent::Exited(
+                                                exit_code,
+                                            )]),
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok(Message::Close(_)) | Err(_) => break,
@@ -427,13 +495,18 @@ impl RelayBackend {
                 }
             }
 
-            // Fail all in-flight RPCs and notify open PTYs on tunnel disconnect
+            // Fail all in-flight RPCs and notify open PTYs / stdio procs on tunnel disconnect
             for (_, tx) in pending_reader.lock().await.drain() {
                 let _ = tx.send(Err("relay tunnel disconnected".to_string()));
             }
             for (_, slot) in ptys_reader.lock().await.drain() {
                 if let PtySlot::Active(tx) = slot {
                     let _ = tx.send(PtyEvent::Exited(None));
+                }
+            }
+            for (_, slot) in stdios_reader.lock().await.drain() {
+                if let StdioSlot::Active(tx) = slot {
+                    let _ = tx.send(StdioEvent::Exited(None));
                 }
             }
         });
@@ -460,6 +533,7 @@ impl RelayBackend {
             out_tx,
             pending,
             ptys,
+            stdios,
             next_req_id: AtomicU64::new(1),
             info,
         })
@@ -685,6 +759,60 @@ impl RemoteBackend for RelayBackend {
         }
     }
 
+    async fn spawn_stdio(&self, command: &str, cwd: Option<&str>) -> Result<StdioSession> {
+        let proc_id = match self
+            .rpc(RpcRequest::SpawnStdio {
+                command: command.to_string(),
+                cwd: cwd.map(String::from),
+            })
+            .await?
+        {
+            RpcResponse::StdioSpawned { proc_id } => proc_id,
+            other => bail!("unexpected RPC response for SpawnStdio: {other:?}"),
+        };
+
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        {
+            let mut map = self.stdios.lock().await;
+            let mut already_exited = false;
+            if let Some(StdioSlot::Buffered(early)) = map.remove(&proc_id) {
+                for ev in early {
+                    if matches!(ev, StdioEvent::Exited(_)) {
+                        already_exited = true;
+                    }
+                    let _ = ev_tx.send(ev);
+                }
+            }
+            if !already_exited {
+                map.insert(proc_id, StdioSlot::Active(ev_tx));
+            }
+        }
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<StdioCommand>();
+        let out_tx = self.out_tx.clone();
+        let stdios_map = Arc::clone(&self.stdios);
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let frame = match cmd {
+                    StdioCommand::Input(data) => ClientFrame::StdioInput { proc_id, data },
+                    StdioCommand::Close => {
+                        let _ = out_tx.send(ClientFrame::StdioClose { proc_id });
+                        stdios_map.lock().await.remove(&proc_id);
+                        break;
+                    }
+                };
+                if out_tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(StdioSession {
+            writer: StdioWriter { tx: cmd_tx },
+            events: ev_rx,
+        })
+    }
+
     fn connection_info(&self) -> ConnectionInfo {
         self.info.clone()
     }
@@ -692,6 +820,9 @@ impl RemoteBackend for RelayBackend {
     async fn disconnect(&self) -> Result<()> {
         for &pty_id in self.ptys.lock().await.keys() {
             let _ = self.out_tx.send(ClientFrame::PtyClose { pty_id });
+        }
+        for &proc_id in self.stdios.lock().await.keys() {
+            let _ = self.out_tx.send(ClientFrame::StdioClose { proc_id });
         }
         Ok(())
     }

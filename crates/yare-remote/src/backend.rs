@@ -1,13 +1,11 @@
 use anyhow::Result;
 use async_trait::async_trait;
 
-use crate::types::{ConnectionInfo, ExecOutput, PtySession, RemoteEntry};
+use crate::types::{ConnectionInfo, ExecOutput, PtySession, RemoteEntry, StdioSession};
 
 /// Transport-agnostic remote host abstraction.
 ///
-/// Phase 1 implements this via pure SSH2/SFTP/PTY (`SshBackend`) with zero remote deployment.
-/// Phase 2 can plug in a single-binary Rust `yare-agent` backend behind this same trait
-/// for remote inotify file watching, LSP proxying, and resumable sessions.
+/// Supports both Direct SSH (`SshBackend`) and E2EE NAT Relay (`RelayBackend`).
 #[async_trait]
 pub trait RemoteBackend: Send + Sync {
     async fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>>;
@@ -22,6 +20,9 @@ pub trait RemoteBackend: Send + Sync {
     async fn resolve_home_dir(&self) -> Result<String>;
     async fn open_pty(&self, cols: u32, rows: u32, cwd: Option<&str>) -> Result<PtySession>;
     async fn exec_command(&self, command: &str, cwd: Option<&str>) -> Result<ExecOutput>;
+    /// Spawns a long-lived binary 8-bit stdio subprocess on the remote host (no PTY echo/mangling),
+    /// ideal for remote LSP servers (rust-analyzer, pyright, clangd, gopls, etc.).
+    async fn spawn_stdio(&self, command: &str, cwd: Option<&str>) -> Result<StdioSession>;
     fn connection_info(&self) -> ConnectionInfo;
     async fn disconnect(&self) -> Result<()>;
 }
