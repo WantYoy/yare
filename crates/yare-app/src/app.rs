@@ -9,9 +9,10 @@ use sweeteditor::{
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use yare_remote::{
-    ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, PtyEvent,
-    RemoteBackend, RemoteEntry, SshBackend, YareConfig, load_config, load_ssh_config_hosts,
-    parent_remote_path, remote_file_name, save_config,
+    ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
+    PtyEvent, RelayBackend, RemoteBackend, RemoteEntry, SshBackend, YareConfig,
+    list_online_machines, load_config, load_ssh_config_hosts, parent_remote_path,
+    remote_file_name, save_config,
 };
 use yare_syntax::{LanguageId, SyntaxEngine, dark_syntax_styles};
 
@@ -80,6 +81,14 @@ impl YareApp {
             connect_modal.form = first.clone();
             connect_modal.auth_is_password =
                 matches!(first.auth, yare_remote::AuthConfig::AskPassword);
+        }
+        connect_modal.relay_url = config.relay.relay_url.clone();
+        connect_modal.remember_relay_token = config.relay.remember_token;
+        if let Some(saved_tok) = &config.relay.saved_token {
+            connect_modal.relay_token = saved_tok.clone();
+        }
+        if !connect_modal.relay_url.is_empty() && config.hosts.is_empty() {
+            connect_modal.mode = crate::state::ConnectMode::RelayTunnel;
         }
 
         Self {
@@ -150,6 +159,85 @@ impl YareApp {
             }
             ctx.request_repaint();
         });
+    }
+
+    fn fetch_relay_machines(&mut self, relay_url: String, token: String, remember_token: bool) {
+        self.connect_modal.fetching_machines = true;
+        self.connect_modal.relay_error = None;
+        self.persist_relay_prefs(&relay_url, &token, remember_token, None);
+
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            match list_online_machines(&relay_url, &token).await {
+                Ok(list) => {
+                    let _ = tx.send(AppEvent::RelayMachinesLoaded(list));
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::RelayMachinesFailed(format!("{err:#}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_connect_relay(
+        &mut self,
+        relay_url: String,
+        token: String,
+        remember_token: bool,
+        machine: MachineInfo,
+        override_root: String,
+    ) {
+        self.connect_modal.connecting = true;
+        self.connect_modal.relay_error = None;
+        self.persist_relay_prefs(&relay_url, &token, remember_token, Some(&machine.id));
+
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let root_opt = if override_root.is_empty() {
+                None
+            } else {
+                Some(override_root.as_str())
+            };
+            match RelayBackend::connect(&relay_url, &token, &machine, root_opt).await {
+                Ok(relay_backend) => {
+                    let info = relay_backend.connection_info();
+                    let backend: Arc<dyn RemoteBackend> = Arc::new(relay_backend);
+                    let root_entries = backend.list_dir(&info.root_dir).await.unwrap_or_default();
+                    let _ = tx.send(AppEvent::Connected {
+                        backend,
+                        info,
+                        root_entries,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::ConnectFailed(format!("{err:#}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn persist_relay_prefs(
+        &mut self,
+        relay_url: &str,
+        token: &str,
+        remember_token: bool,
+        machine_id: Option<&str>,
+    ) {
+        self.config.relay.relay_url = relay_url.to_string();
+        self.config.relay.remember_token = remember_token;
+        self.config.relay.saved_token = if remember_token {
+            Some(token.to_string())
+        } else {
+            None
+        };
+        if let Some(id) = machine_id {
+            self.config.relay.last_machine_id = id.to_string();
+        }
+        let _ = save_config(&self.config);
     }
 
     fn disconnect(&mut self) {
@@ -409,6 +497,15 @@ impl YareApp {
                 AppEvent::HostKeyPrompt(prompt) => {
                     self.connect_modal.pending_host_key = Some(prompt);
                 }
+                AppEvent::RelayMachinesLoaded(list) => {
+                    self.connect_modal.fetching_machines = false;
+                    self.connect_modal.relay_error = None;
+                    self.connect_modal.relay_machines = list;
+                }
+                AppEvent::RelayMachinesFailed(err) => {
+                    self.connect_modal.fetching_machines = false;
+                    self.connect_modal.relay_error = Some(err);
+                }
                 AppEvent::Connected {
                     backend,
                     info,
@@ -420,6 +517,7 @@ impl YareApp {
                     self.connect_modal.connecting = false;
                     self.connect_modal.open = false;
                     self.connect_modal.error = None;
+                    self.connect_modal.relay_error = None;
                     self.connect_modal.password_buf.clear();
                     self.connect_modal.passphrase_buf.clear();
 
@@ -437,7 +535,14 @@ impl YareApp {
                 }
                 AppEvent::ConnectFailed(err) => {
                     self.connect_modal.connecting = false;
-                    self.connect_modal.error = Some(err);
+                    match self.connect_modal.mode {
+                        crate::state::ConnectMode::DirectSsh => {
+                            self.connect_modal.error = Some(err);
+                        }
+                        crate::state::ConnectMode::RelayTunnel => {
+                            self.connect_modal.relay_error = Some(err);
+                        }
+                    }
                 }
                 AppEvent::Disconnected => {
                     self.show_toast("Disconnected from remote host", false);
@@ -1017,11 +1122,33 @@ impl eframe::App for YareApp {
             &self.ssh_config_hosts,
         ) {
             match act {
-                ConnectModalAction::Connect {
+                ConnectModalAction::ConnectSsh {
                     profile,
                     credentials,
                 } => {
                     self.start_connect(profile, credentials);
+                }
+                ConnectModalAction::FetchRelayMachines {
+                    relay_url,
+                    token,
+                    remember_token,
+                } => {
+                    self.fetch_relay_machines(relay_url, token, remember_token);
+                }
+                ConnectModalAction::ConnectRelay {
+                    relay_url,
+                    token,
+                    remember_token,
+                    machine,
+                    override_root,
+                } => {
+                    self.start_connect_relay(
+                        relay_url,
+                        token,
+                        remember_token,
+                        machine,
+                        override_root,
+                    );
                 }
                 ConnectModalAction::SaveProfile(profile) => {
                     if let Some(existing) = self

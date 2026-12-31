@@ -1,4 +1,4 @@
-name: Build & Package yare (Windows + Linux CI)
+name: Build & Package yare (Windows + Linux + Multi-Arch Agent CI)
 
 on:
   push:
@@ -16,7 +16,7 @@ env:
 
 jobs:
   linux-check-and-test:
-    name: Linux Check, Clippy & Tests
+    name: Linux Check, Clippy, Tests & Linux Binaries
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository with SweetEditor submodule
@@ -24,12 +24,13 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Linux GUI/build system headers
+      - name: Install Linux build headers and ARM64 cross-linker
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             cmake \
             g++ \
+            gcc-aarch64-linux-gnu \
             pkg-config \
             libx11-dev \
             libxkbcommon-dev \
@@ -39,22 +40,49 @@ jobs:
             libfontconfig1-dev \
             libfreetype6-dev
 
-      - name: Install Rust stable toolchain
+      - name: Install Rust stable toolchain with aarch64 target
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-unknown-linux-gnu
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace unit & SSH/SFTP/PTY integration tests
+      - name: Run workspace unit & SSH/SFTP/Relay/PTY integration tests
         run: cargo test --workspace
 
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Build Linux x86_64 yare-relay and yare-agent
+        run: |
+          cargo build --release -p yare-relay -p yare-agent
+          mkdir -p dist-linux
+          cp target/release/yare-relay dist-linux/yare-relay-linux-x86_64
+          cp target/release/yare-agent dist-linux/yare-agent-linux-x86_64
+
+      - name: Cross-compile Linux ARM64 yare-agent
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release -p yare-agent --target aarch64-unknown-linux-gnu
+          cp target/aarch64-unknown-linux-gnu/release/yare-agent dist-linux/yare-agent-linux-aarch64
+
+      - name: Generate Linux SHA256SUMS
+        run: |
+          cd dist-linux
+          sha256sum * > SHA256SUMS-linux.txt
+          ls -lh
+
+      - name: Upload Linux Relay & Agent Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: yare-linux-relay-and-agents
+          path: dist-linux/*
+
   windows-build-and-package:
-    name: Windows MSVC Build & NSIS Installer
+    name: Windows MSVC Build, NSIS Installer & Windows Agent
     runs-on: windows-latest
     steps:
       - name: Checkout repository with SweetEditor submodule
@@ -73,14 +101,15 @@ jobs:
       - name: Run workspace tests on Windows MSVC
         run: cargo test --workspace
 
-      - name: Build release binary (yare.exe)
-        run: cargo build --release -p yare-app
+      - name: Build release binaries (yare.exe and yare-agent.exe)
+        run: cargo build --release -p yare-app -p yare-agent
 
       - name: Package Windows NSIS Installer
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\yare.exe dist\yare-portable-x86_64.exe
+          Copy-Item target\release\yare-agent.exe dist\yare-agent-windows-x86_64.exe
 
           $makensis = Get-Command makensis -ErrorAction SilentlyContinue
           if (-not $makensis) {
@@ -103,26 +132,35 @@ jobs:
 
           & $makensis "/DVERSION=$version" packaging\windows\yare.nsi
 
-          Get-FileHash dist\yare-setup-x86_64.exe, dist\yare-portable-x86_64.exe -Algorithm SHA256 |
+          Get-FileHash dist\yare-setup-x86_64.exe, dist\yare-portable-x86_64.exe, dist\yare-agent-windows-x86_64.exe -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
-            Set-Content -Encoding Ascii dist\SHA256SUMS.txt
+            Set-Content -Encoding Ascii dist\SHA256SUMS-windows.txt
 
           Get-ChildItem dist
 
-      - name: Upload Windows Installer & Binary Artifacts
+      - name: Upload Windows Installer & Agent Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: yare-windows-x86_64
           path: |
             dist/yare-setup-x86_64.exe
             dist/yare-portable-x86_64.exe
-            dist/SHA256SUMS.txt
+            dist/yare-agent-windows-x86_64.exe
+            dist/SHA256SUMS-windows.txt
 
-      - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-check-and-test, windows-build-and-package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/yare-setup-x86_64.exe
-            dist/yare-portable-x86_64.exe
-            dist/SHA256SUMS.txt
+          files: release-assets/*

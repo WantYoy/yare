@@ -101,13 +101,27 @@ pub struct QuickRunPreset {
     pub command: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPreferences {
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default)]
+    pub remember_token: bool,
+    #[serde(default)]
+    pub saved_token: Option<String>,
+    #[serde(default)]
+    pub last_machine_id: String,
+}
+
 /// Minimal local configuration stored at `%APPDATA%\yare\config.toml` (Windows)
 /// or `~/.config/yare/config.toml` (Linux).
-/// Never stores source files, build caches, or plaintext passwords.
+/// Never stores source files, build caches, or SSH passwords.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct YareConfig {
     #[serde(default)]
     pub hosts: Vec<HostProfile>,
+    #[serde(default)]
+    pub relay: RelayPreferences,
     #[serde(default)]
     pub editor: EditorPreferences,
     #[serde(default = "default_quick_run_presets")]
@@ -118,6 +132,7 @@ impl Default for YareConfig {
     fn default() -> Self {
         Self {
             hosts: Vec::new(),
+            relay: RelayPreferences::default(),
             editor: EditorPreferences::default(),
             quick_run: default_quick_run_presets(),
         }
@@ -228,6 +243,9 @@ pub fn save_config_to(path: &Path, cfg: &YareConfig) -> Result<()> {
     }
     let mut sanitized = cfg.clone();
     sanitized.hosts.retain(|h| !h.from_ssh_config);
+    if !sanitized.relay.remember_token {
+        sanitized.relay.saved_token = None;
+    }
     let rendered = toml::to_string_pretty(&sanitized).context("failed to serialize config TOML")?;
     fs::write(path, rendered)
         .with_context(|| format!("failed to write config at {}", path.display()))?;

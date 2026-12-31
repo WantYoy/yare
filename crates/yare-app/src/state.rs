@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState};
 use yare_remote::{
-    ConnectionInfo, HostKeyPrompt, HostProfile, PtyWriter, RemoteBackend, RemoteEntry,
+    ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
 };
 use yare_syntax::LanguageId;
 
@@ -14,6 +14,8 @@ pub const MAX_DIRECT_OPEN_BYTES: u64 = 10 * 1024 * 1024;
 
 pub enum AppEvent {
     HostKeyPrompt(HostKeyPrompt),
+    RelayMachinesLoaded(Vec<MachineInfo>),
+    RelayMachinesFailed(String),
     Connected {
         backend: Arc<dyn RemoteBackend>,
         info: ConnectionInfo,
@@ -129,8 +131,16 @@ pub enum FsDialogState {
     ConfirmDelete { entry: RemoteEntry },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectMode {
+    #[default]
+    DirectSsh,
+    RelayTunnel,
+}
+
 pub struct ConnectModalState {
     pub open: bool,
+    pub mode: ConnectMode,
     pub form: HostProfile,
     pub auth_is_password: bool,
     pub password_buf: String,
@@ -138,6 +148,14 @@ pub struct ConnectModalState {
     pub connecting: bool,
     pub error: Option<String>,
     pub pending_host_key: Option<HostKeyPrompt>,
+    // Relay Tunnel fields
+    pub relay_url: String,
+    pub relay_token: String,
+    pub remember_relay_token: bool,
+    pub relay_override_root: String,
+    pub relay_machines: Vec<MachineInfo>,
+    pub fetching_machines: bool,
+    pub relay_error: Option<String>,
 }
 
 impl Default for ConnectModalState {
@@ -146,6 +164,7 @@ impl Default for ConnectModalState {
         let auth_is_password = matches!(form.auth, yare_remote::AuthConfig::AskPassword);
         Self {
             open: true,
+            mode: ConnectMode::DirectSsh,
             form,
             auth_is_password,
             password_buf: String::new(),
@@ -153,6 +172,13 @@ impl Default for ConnectModalState {
             connecting: false,
             error: None,
             pending_host_key: None,
+            relay_url: String::new(),
+            relay_token: String::new(),
+            remember_relay_token: false,
+            relay_override_root: String::new(),
+            relay_machines: Vec::new(),
+            fetching_machines: false,
+            relay_error: None,
         }
     }
 }

@@ -1,18 +1,24 @@
 pub mod backend;
 pub mod config;
+pub mod relay;
 pub mod ssh;
 pub mod types;
 
 pub use backend::RemoteBackend;
 pub use config::{
-    AuthConfig, ConnectCredentials, EditorPreferences, HostProfile, QuickRunPreset, YareConfig,
-    config_path, expand_local_tilde, load_config, load_ssh_config_hosts, save_config,
+    AuthConfig, ConnectCredentials, EditorPreferences, HostProfile, QuickRunPreset,
+    RelayPreferences, YareConfig, config_path, expand_local_tilde, load_config,
+    load_ssh_config_hosts, save_config,
+};
+pub use relay::{
+    RelayBackend, list_online_machines, normalize_relay_http_url, normalize_relay_ws_url,
 };
 pub use ssh::{HostKeyVerifier, SshBackend};
 pub use types::{
     ConnectionInfo, EntryKind, ExecOutput, HostKeyDecision, HostKeyPrompt, PtyEvent, PtySession,
     PtyWriter, RemoteEntry, join_remote_path, parent_remote_path, remote_file_name,
 };
+pub use yare_protocol::MachineInfo;
 
 #[cfg(test)]
 mod tests {
@@ -486,5 +492,171 @@ Host prod-api !prod-bad
 
         backend.disconnect().await.unwrap();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_relay_tunnel_fs_exec_and_pty() {
+        let token = "test-relay-secret-token-9876543210";
+        let work_dir =
+            std::env::temp_dir().join(format!("yare_relay_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("notes.txt"), "hello through relay\n").unwrap();
+
+        // 1. Start in-process yare-relay
+        let relay_state = yare_relay::RelayState::new(token.to_string(), None, None);
+        let app = yare_relay::build_router(relay_state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let relay_url = format!("ws://127.0.0.1:{}", addr.port());
+
+        // 2. Start in-process yare-agent connecting outbound to relay
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let agent_cfg = yare_agent::AgentConfig {
+            relay_url: relay_url.clone(),
+            token: token.to_string(),
+            name: "nat-cloud-box".to_string(),
+            default_root: work_dir.to_string_lossy().into_owned(),
+        };
+        let agent_task = tokio::spawn(async move {
+            let _ = yare_agent::run_agent_until_shutdown(agent_cfg, shutdown_rx).await;
+        });
+
+        // 3. Poll /machines over real HTTP until agent registers online
+        let mut machines = Vec::new();
+        for _ in 0..30 {
+            if let Ok(list) = list_online_machines(&relay_url, token).await
+                && !list.is_empty()
+            {
+                machines = list;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].id, "nat-cloud-box");
+
+        // 4. Connect RelayBackend through relay with E2EE X25519 + ChaCha20-Poly1305
+        let backend = RelayBackend::connect(&relay_url, token, &machines[0], None)
+            .await
+            .expect("RelayBackend connect failed");
+
+        let root = backend.connection_info().root_dir;
+        let entries = backend.list_dir(&root).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "notes.txt");
+
+        let content = backend.read_file(&entries[0].path).await.unwrap();
+        assert_eq!(content, b"hello through relay\n");
+
+        let created = join_remote_path(&root, "created.rs");
+        backend.write_file(&created, b"fn ok() {}\n").await.unwrap();
+        assert_eq!(backend.read_file(&created).await.unwrap(), b"fn ok() {}\n");
+
+        let renamed = join_remote_path(&root, "renamed.rs");
+        backend.rename(&created, &renamed).await.unwrap();
+        backend.remove_file(&renamed).await.unwrap();
+
+        // Exec command over E2EE tunnel
+        let exec = backend
+            .exec_command("echo yare_relay_exec_ok", Some(&root))
+            .await
+            .unwrap();
+        assert_eq!(exec.exit_status, Some(0));
+        assert!(String::from_utf8_lossy(&exec.stdout).contains("yare_relay_exec_ok"));
+
+        // Interactive PTY over E2EE tunnel
+        let mut pty = backend.open_pty(80, 24, Some(&root)).await.unwrap();
+        pty.writer
+            .write_bytes(b"echo YARE_PTY_THROUGH_RELAY\n".to_vec())
+            .unwrap();
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(PtyEvent::Output(chunk))) =
+                tokio::time::timeout(Duration::from_millis(400), pty.events.recv()).await
+            {
+                received.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&received).contains("YARE_PTY_THROUGH_RELAY") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&received).contains("YARE_PTY_THROUGH_RELAY"),
+            "did not observe PTY echo output; got: {}",
+            String::from_utf8_lossy(&received)
+        );
+        pty.writer.close();
+
+        backend.disconnect().await.unwrap();
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
+        relay_task.abort();
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    /// Optional live smoke test against a deployed relay server (pass YARE_LIVE_RELAY_URL &
+    /// YARE_LIVE_RELAY_TOKEN & YARE_LIVE_MACHINE_ID via env and run with `-- --ignored`).
+    #[tokio::test]
+    #[ignore]
+    async fn live_relay_smoke_test() {
+        let relay_url = std::env::var("YARE_LIVE_RELAY_URL").expect("YARE_LIVE_RELAY_URL");
+        let token = std::env::var("YARE_LIVE_RELAY_TOKEN").expect("YARE_LIVE_RELAY_TOKEN");
+        let target_name = std::env::var("YARE_LIVE_MACHINE_ID").expect("YARE_LIVE_MACHINE_ID");
+
+        let machines = list_online_machines(&relay_url, &token)
+            .await
+            .expect("list_online_machines failed");
+        let machine = machines
+            .into_iter()
+            .find(|m| m.id == target_name)
+            .unwrap_or_else(|| panic!("machine `{target_name}` not online"));
+
+        let backend = RelayBackend::connect(&relay_url, &token, &machine, None)
+            .await
+            .expect("RelayBackend::connect failed");
+        let root = backend.connection_info().root_dir;
+        let entries = backend.list_dir(&root).await.expect("list_dir failed");
+        assert!(entries.iter().any(|e| e.name == "probe.txt"));
+
+        let target = join_remote_path(&root, "written_over_live_relay.txt");
+        backend
+            .write_file(&target, b"e2ee live relay ok\n")
+            .await
+            .expect("write_file failed");
+        assert_eq!(
+            backend.read_file(&target).await.unwrap(),
+            b"e2ee live relay ok\n"
+        );
+        backend.remove_file(&target).await.unwrap();
+
+        let exec = backend.exec_command("uname -s", Some(&root)).await.unwrap();
+        assert_eq!(exec.exit_status, Some(0));
+        assert!(String::from_utf8_lossy(&exec.stdout).contains("Linux"));
+
+        let mut pty = backend.open_pty(80, 24, Some(&root)).await.unwrap();
+        pty.writer
+            .write_bytes(b"echo LIVE_NAT_TUNNEL_OK\n".to_vec())
+            .unwrap();
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(PtyEvent::Output(chunk))) =
+                tokio::time::timeout(Duration::from_millis(400), pty.events.recv()).await
+            {
+                received.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&received).contains("LIVE_NAT_TUNNEL_OK") {
+                    break;
+                }
+            }
+        }
+        assert!(String::from_utf8_lossy(&received).contains("LIVE_NAT_TUNNEL_OK"));
+        pty.writer.close();
+        backend.disconnect().await.unwrap();
     }
 }

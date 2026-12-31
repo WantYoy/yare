@@ -1,0 +1,17 @@
+[package]
+name = "yare-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+rmp-serde.workspace = true
+serde.workspace = true
+sha2 = "0.11"
+subtle = "2.6"
+thiserror.workspace = true
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
