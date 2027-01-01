@@ -415,3 +415,64 @@ fn external_yare_theme_package_provides_pure_black_dark_and_light_for_sweetline(
     let _ = fs::remove_dir_all(&app_plugins);
     let _ = fs::remove_dir_all(&user_plugins);
 }
+
+#[test]
+fn yare_rust_analyzer_package_pairs_cleanly_with_sweetline_rust() {
+    let plugins_dir = fresh_temp_dir("rust-analyzer-pair");
+
+    install_extension_file(&plugins_dir, &dist_dir().join("yare-rust-analyzer.yare"))
+        .expect("install yare-rust-analyzer.yare");
+    install_extension_file(&plugins_dir, &dist_dir().join("yare-sweetline-rust.yare"))
+        .expect("install yare-sweetline-rust.yare");
+
+    let reg = PluginRegistry::discover(Some(&plugins_dir), &[], &HashSet::new());
+    assert!(reg.load_errors().is_empty(), "{:?}", reg.load_errors());
+    assert_eq!(reg.plugins().len(), 2);
+
+    // 1. Metadata & README loaded cleanly
+    let ra = reg
+        .get_plugin("yare.rust-analyzer")
+        .expect("yare.rust-analyzer plugin");
+    assert!(ra.manifest.readme_path.as_deref().is_some_and(Path::is_file));
+    assert_eq!(ra.manifest.license.as_deref(), Some("MIT"));
+
+    // 2. Zero highlighter conflict: only `yare.sweetline-rust` provides the `.rs` syntax grammar
+    let grammars = reg.matching_grammars_for_path("/cloud/proj/src/lib.rs");
+    assert_eq!(grammars.len(), 1);
+    assert_eq!(grammars[0].id, "yare.sweetline-rust::sweetline::rust");
+
+    // 3. LSP resolves directly to `rust-analyzer` with cargo/procMacro initializationOptions
+    let lsp = reg
+        .resolve_lsp_for_path("/cloud/proj/src/lib.rs")
+        .expect("rust-analyzer LSP resolved");
+    assert_eq!(lsp.plugin_id, "yare.rust-analyzer");
+    assert_eq!(lsp.language_id, "rust");
+    assert_eq!(lsp.command, "rust-analyzer");
+    assert!(lsp.unix_launch_command.contains("rust-analyzer"));
+    assert!(lsp.unix_launch_command.contains("rustup run stable rust-analyzer"));
+    assert_eq!(
+        lsp.install_command.as_deref(),
+        Some("rustup component add rust-analyzer")
+    );
+    let init = lsp
+        .initialization_options
+        .expect("initialization_options present");
+    assert_eq!(init["checkOnSave"], serde_json::json!(true));
+    assert_eq!(init["procMacro"]["enable"], serde_json::json!(true));
+    assert_eq!(
+        init["cargo"]["buildScripts"]["enable"],
+        serde_json::json!(true)
+    );
+
+    // 4. Rust snippets loaded cleanly
+    let snippets = reg.snippets_for_language("rust");
+    assert!(
+        snippets.len() >= 10,
+        "expected curated Rust snippets, got {}",
+        snippets.len()
+    );
+    assert!(snippets.iter().any(|s| s.prefixes.iter().any(|p| p == "fn")));
+    assert!(snippets.iter().any(|s| s.prefixes.iter().any(|p| p == "tmod")));
+
+    let _ = fs::remove_dir_all(&plugins_dir);
+}
