@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, RichText, Stroke, Vec2, Window};
 use sweeteditor::{
     AutoIndentMode, CurrentLineRenderMode, DiagnosticSeverity, DiagnosticSpan, Document, Editor,
-    EditorOptions, FoldArrowMode, FoldRegion, ScrollbarConfig, SpanLayer, StyleSpan, WrapMode,
+    EditorOptions, FoldArrowMode, FoldRegion, IndentGuide, ScrollbarConfig, SpanLayer, StyleSpan,
+    TextPosition, WrapMode,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -15,9 +16,9 @@ use yare_lsp::{
     path_to_uri, uri_to_path,
 };
 use yare_plugin::{
-    LoadedSnippet, OpenVsxExtension, PluginRegistry, ResolvedLspPlugin, download_vsix,
-    install_vsix_bytes, install_vsix_file, remove_plugin_at, save_extension_lsp_config,
-    save_plugin_manifest, search_openvsx,
+    GrammarEngine, LoadedSnippet, OpenVsxExtension, PluginRegistry, ResolvedLspPlugin,
+    download_vsix, install_extension_file, install_vsix_bytes, remove_plugin_at,
+    save_extension_lsp_config, save_plugin_manifest, search_openvsx,
 };
 use yare_remote::{
     ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
@@ -26,16 +27,17 @@ use yare_remote::{
     remote_file_name, save_config,
 };
 use yare_syntax::{
-    ExternalGrammarSpec, SyntaxEngine, TokenColorRuleInput, TokenPalette, analyze_structure,
+    ExternalGrammarSpec, GrammarBackend, SyntaxEngine, TokenColorRuleInput, TokenPalette,
+    analyze_structure,
 };
 
 use crate::dialogs::{self, DialogOutcome};
 use crate::local_fs;
 use crate::state::{
     AppEvent, BottomPanelTab, CompletionPopupState, ConnectModalState, DialogKind, EditorTab,
-    ExplorerMode, FileTreeState, FindBarState, HoverPopupState, LspKey, LspScope, LspServerSlot,
-    MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState, QuickRunState,
-    SidebarView, TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt,
+    ExplorerMode, FileTreeState, FindBarState, GrammarChoice, HoverPopupState, LspKey, LspScope,
+    LspServerSlot, MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState,
+    QuickRunState, SidebarView, TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
@@ -233,7 +235,7 @@ impl YareApp {
                 DialogKind::SaveAs { .. } => {
                     dialogs::pick_save_file(start_dir.as_deref(), &suggested_name)
                 }
-                DialogKind::ImportVsix => dialogs::pick_vsix_file(start_dir.as_deref()),
+                DialogKind::ImportExtension => dialogs::pick_extension_file(start_dir.as_deref()),
             };
             let _ = tx.send(AppEvent::DialogFinished { kind, outcome });
             ctx.request_repaint();
@@ -244,12 +246,10 @@ impl YareApp {
         if path.is_dir() {
             self.open_local_folder(path.to_path_buf());
         } else if path.is_file() {
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("vsix"))
-            {
-                self.import_local_vsix(path.to_path_buf());
+            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("vsix") || e.eq_ignore_ascii_case("yare")
+            }) {
+                self.import_local_extension(path.to_path_buf());
             } else {
                 self.open_local_file(path.to_path_buf());
             }
@@ -263,12 +263,17 @@ impl YareApp {
         }
     }
 
-    fn import_local_vsix(&mut self, path: PathBuf) {
+    fn import_local_extension(&mut self, path: PathBuf) {
         let Some(dir) = self.plugins_dir.clone() else {
             self.show_toast("Unable to resolve platform plugins directory", true);
             return;
         };
-        match install_vsix_file(&dir, &path) {
+        let pkg_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("pkg")
+            .to_ascii_lowercase();
+        match install_extension_file(&dir, &path) {
             Ok((manifest, _)) => {
                 self.config.disabled_plugins.retain(|d| d != &manifest.id);
                 let first_theme = manifest.themes.first().map(|t| t.id.clone());
@@ -284,8 +289,21 @@ impl YareApp {
                 if !manifest.themes.is_empty() {
                     parts.push(format!("{} theme(s)", manifest.themes.len()));
                 }
-                if !manifest.grammars.is_empty() {
-                    parts.push(format!("{} grammar(s)", manifest.grammars.len()));
+                let sl_n = manifest
+                    .grammars
+                    .iter()
+                    .filter(|g| g.engine == GrammarEngine::SweetLine)
+                    .count();
+                let tm_n = manifest
+                    .grammars
+                    .iter()
+                    .filter(|g| g.engine == GrammarEngine::TextMate)
+                    .count();
+                if sl_n > 0 {
+                    parts.push(format!("{sl_n} SweetLine"));
+                }
+                if tm_n > 0 {
+                    parts.push(format!("{tm_n} TextMate"));
                 }
                 if !manifest.snippets.is_empty() {
                     parts.push(format!("{} snippet(s)", manifest.snippets.len()));
@@ -300,12 +318,15 @@ impl YareApp {
                 };
                 let applied_note = if auto_applied { " — theme applied" } else { "" };
                 self.show_toast(
-                    format!("Imported .vsix `{}`{detail}{applied_note}", manifest.name),
+                    format!(
+                        "Imported .{pkg_ext} `{}`{detail}{applied_note}",
+                        manifest.name
+                    ),
                     false,
                 );
             }
             Err(err) => {
-                self.show_toast(format!("Failed to import .vsix: {err:#}"), true);
+                self.show_toast(format!("Failed to import .{pkg_ext}: {err:#}"), true);
             }
         }
     }
@@ -443,6 +464,7 @@ impl YareApp {
                 if self.local_tree.children.contains_key(&parent_dir) {
                     self.refresh_local_dir(&parent_dir);
                 }
+                self.resolve_tab_highlighter(tab_idx);
                 self.notify_lsp_saved(tab_idx);
                 self.ensure_lsp_for_tab(tab_idx);
                 let is_plugin_manifest = dest
@@ -850,7 +872,9 @@ impl YareApp {
             ('"', '"'),
             ('\'', '\''),
         ]);
-        let _ = editor.register_batch_text_styles(self.token_palette.sweeteditor_styles());
+        let mut combined_styles = self.token_palette.sweeteditor_styles().to_vec();
+        combined_styles.extend_from_slice(self.syntax.extra_text_styles());
+        let _ = editor.register_batch_text_styles(&combined_styles);
 
         let doc = Document::from_utf8(&content);
         let _ = editor.set_document(doc, &mut measurer);
@@ -880,10 +904,6 @@ impl YareApp {
             .as_ref()
             .map(|l| l.display_name.clone())
             .unwrap_or_else(|| "Plain Text".to_string());
-        let spans = self.compute_base_syntax_spans(language_id.as_deref(), &path, &content);
-        if !spans.is_empty() {
-            let _ = editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
-        }
 
         let lsp_uri = match &source {
             TabSource::Untitled { .. } => None,
@@ -909,6 +929,15 @@ impl YareApp {
             title,
             language_id,
             language_name,
+            active_grammar_id: None,
+            active_grammar_engine: None,
+            active_grammar_label: String::new(),
+            grammar_candidates: Vec::new(),
+            grammar_conflict_unresolved: false,
+            sweetline_session: None,
+            sweetline_viewport_dirty: false,
+            sweetline_last_viewport: None,
+            pending_text_changes: Vec::new(),
             editor,
             render_model: None,
             dirty: initial_dirty,
@@ -946,6 +975,7 @@ impl YareApp {
         let new_idx = self.tabs.len() - 1;
         self.active_tab = Some(new_idx);
         self.pending_editor_focus = true;
+        self.resolve_tab_highlighter(new_idx);
         self.ensure_lsp_for_tab(new_idx);
     }
 
@@ -959,7 +989,7 @@ impl YareApp {
                         DialogKind::SaveAs { tab_index } => {
                             self.save_tab_to_local_path(tab_index, path);
                         }
-                        DialogKind::ImportVsix => self.import_local_vsix(path),
+                        DialogKind::ImportExtension => self.import_local_extension(path),
                     },
                     DialogOutcome::Cancelled => {}
                     DialogOutcome::Unavailable => {
@@ -976,7 +1006,7 @@ impl YareApp {
                             }
                             DialogKind::OpenFile
                             | DialogKind::OpenFolder
-                            | DialogKind::ImportVsix => self
+                            | DialogKind::ImportExtension => self
                                 .active_local_dir_hint()
                                 .map(|d| d.to_string_lossy().into_owned())
                                 .unwrap_or_default(),
@@ -1396,37 +1426,280 @@ impl YareApp {
         }
     }
 
-    /// Computes base lexical syntax spans (`SpanLayer::Syntax`) strictly from dynamically loaded
-    /// external `.vsix` TextMate grammars and the active theme palette (zero built-in languages).
-    fn compute_base_syntax_spans(
-        &self,
-        language_id: Option<&str>,
-        path: &str,
-        text: &str,
-    ) -> Vec<(u32, Vec<StyleSpan>)> {
-        self.syntax
-            .highlight(language_id, path, text, &self.token_palette)
+    /// Resolves which highlight plugin is active for `tab_idx`, detecting multi-plugin conflicts
+    /// across ALL enabled `.yare` (SweetLine) and `.vsix` (TextMate) extensions.
+    fn resolve_tab_highlighter(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        if matches!(tab.source, TabSource::Untitled { .. }) {
+            return;
+        }
+        let path = tab.path.clone();
+        let pref_key = self.plugins.file_grammar_preference_key(&path);
+        let matches = self.plugins.matching_grammars_for_path(&path);
+        let candidates: Vec<GrammarChoice> = matches
+            .into_iter()
+            .filter_map(|g| {
+                let backend = match g.engine {
+                    GrammarEngine::SweetLine => GrammarBackend::SweetLine,
+                    GrammarEngine::TextMate => GrammarBackend::TextMate,
+                };
+                // Only offer grammars that compiled cleanly into the syntax engine
+                self.syntax.backend_for_grammar(&g.id)?;
+                Some(GrammarChoice {
+                    id: g.id,
+                    plugin_name: g.plugin_name,
+                    engine: backend,
+                    syntax_key: g.syntax_key,
+                })
+            })
+            .collect();
+
+        let pref = self.config.preferred_grammars.get(&pref_key).map(String::as_str);
+        let (chosen_choice, unresolved_conflict) = resolve_grammar_selection(&candidates, pref);
+
+        let chosen_id = chosen_choice.as_ref().map(|c| c.id.clone());
+        let chosen_engine = chosen_choice.as_ref().map(|c| c.engine);
+        let chosen_label = chosen_choice
+            .as_ref()
+            .map(GrammarChoice::display_label)
+            .unwrap_or_default();
+
+        let doc_text = self.tabs[tab_idx]
+            .editor
+            .document()
+            .map(|d| d.text_utf8())
+            .unwrap_or_default();
+        let tab_size = i32::from(self.config.editor.tab_size);
+
+        let new_sl_session = if chosen_engine == Some(GrammarBackend::SweetLine)
+            && let Some(gid) = chosen_id.as_deref()
+        {
+            self.syntax
+                .create_sweetline_session(gid, &path, &doc_text, tab_size)
+        } else {
+            None
+        };
+
+        let tab = &mut self.tabs[tab_idx];
+        tab.grammar_candidates = candidates;
+        tab.grammar_conflict_unresolved = unresolved_conflict;
+        tab.active_grammar_id = chosen_id.clone();
+        tab.active_grammar_engine = chosen_engine;
+        tab.active_grammar_label = chosen_label;
+        tab.sweetline_session = new_sl_session;
+        tab.sweetline_last_viewport = None;
+        tab.sweetline_viewport_dirty = tab.sweetline_session.is_some();
+        tab.pending_text_changes.clear();
+
+        let _ = tab.editor.clear_highlights_layer(SpanLayer::Syntax);
+        if tab.sweetline_session.is_some() {
+            tab.needs_highlight = false;
+            self.refresh_sweetline_for_tab(tab_idx);
+        } else if let Some(gid) = chosen_id.as_deref() {
+            let spans = self
+                .syntax
+                .highlight_with_grammar(gid, &doc_text, &self.token_palette);
+            if !spans.is_empty() {
+                let _ = self.tabs[tab_idx]
+                    .editor
+                    .set_batch_line_spans(SpanLayer::Syntax, &spans);
+            }
+            self.tabs[tab_idx].needs_highlight = false;
+            self.tabs[tab_idx].render_model = None;
+        } else {
+            self.tabs[tab_idx].needs_highlight = false;
+            self.tabs[tab_idx].render_model = None;
+        }
+    }
+
+    /// Persists the user's explicit highlight plugin choice for this file type and updates all
+    /// open tabs sharing the same extension/filename immediately.
+    fn select_grammar_for_tab(&mut self, tab_idx: usize, choice: Option<String>) {
+        let Some(path) = self.tabs.get(tab_idx).map(|t| t.path.clone()) else {
+            return;
+        };
+        let pref_key = self.plugins.file_grammar_preference_key(&path);
+        let chosen_label = choice
+            .as_deref()
+            .and_then(|gid| {
+                self.tabs
+                    .get(tab_idx)
+                    .and_then(|t| t.grammar_candidates.iter().find(|c| c.id == gid))
+                    .map(GrammarChoice::display_label)
+            })
+            .unwrap_or_else(|| "Plain Text (Off)".to_string());
+
+        let stored = choice.unwrap_or_else(|| "__none__".to_string());
+        self.config
+            .preferred_grammars
+            .insert(pref_key.clone(), stored);
+        let _ = save_config(&self.config);
+
+        for i in 0..self.tabs.len() {
+            if !matches!(self.tabs[i].source, TabSource::Untitled { .. })
+                && self.plugins.file_grammar_preference_key(&self.tabs[i].path) == pref_key
+            {
+                self.resolve_tab_highlighter(i);
+            }
+        }
+        self.show_toast(format!("Syntax highlighter: {chosen_label}"), false);
+    }
+
+    /// Applies incremental UTF-16 edits, queries viewport-budgeted SweetLine tokens & Dyck scope
+    /// indent guides, and schedules cooperative background frontier advancement when needed.
+    fn refresh_sweetline_for_tab(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        if tab.sweetline_session.is_none() {
+            return;
+        }
+
+        // 1. Drain incremental UTF-16 edits produced by SweetEditor into SweetLineSession
+        let pending = std::mem::take(&mut tab.pending_text_changes);
+        if !pending.is_empty() {
+            let mut patch_ok = true;
+            if let Some(session) = tab.sweetline_session.as_mut() {
+                for ch in &pending {
+                    let sl = ch.range.start.line.max(0) as u32;
+                    let sc = ch.range.start.column.max(0) as u32;
+                    let el = ch.range.end.line.max(0) as u32;
+                    let ec = ch.range.end.column.max(0) as u32;
+                    if session.patch_utf16(sl, sc, el, ec, &ch.new_text).is_err() {
+                        patch_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !patch_ok
+                && let Some(full) = tab.editor.document().map(|d| d.text_utf8())
+                && let Some(session) = tab.sweetline_session.as_mut()
+            {
+                let _ = session.reset_full_text(&full);
+            }
+            tab.sweetline_viewport_dirty = true;
+        }
+
+        // 2. Compute visible viewport line window (with small overscan for smooth scrolling)
+        let total_lines = tab
+            .sweetline_session
+            .as_ref()
+            .map_or(0, yare_syntax::SweetLineSession::line_count);
+        if total_lines == 0 {
+            return;
+        }
+        let (vis_start, vis_end) = if let Some(model) = &tab.render_model
+            && !model.lines.is_empty()
+        {
+            let first = model
+                .lines
+                .iter()
+                .map(|l| l.logical_line.max(0) as u32)
+                .min()
+                .unwrap_or(0);
+            let last = model
+                .lines
+                .iter()
+                .map(|l| l.logical_line.max(0) as u32)
+                .max()
+                .unwrap_or(first);
+            let start = first.saturating_sub(16);
+            let end = (last + 32).min(total_lines);
+            (start, end.max(start + 1).min(total_lines))
+        } else {
+            (0, total_lines.min(140))
+        };
+
+        // 3. Advance exact frontier cooperatively if behind viewport
+        let mut need_followup = false;
+        let mut frontier_changed = false;
+        if let Some(session) = tab.sweetline_session.as_mut()
+            && session.exact_frontier() < vis_end
+            && let Ok((changed, frontier)) =
+                session.advance_highlight(vis_end.saturating_sub(1), 2500)
+        {
+            if changed {
+                frontier_changed = true;
+            }
+            if frontier < vis_end {
+                need_followup = true;
+            }
+        }
+
+        let viewport_moved = tab.sweetline_last_viewport != Some((vis_start, vis_end));
+        if !tab.sweetline_viewport_dirty && !viewport_moved && !frontier_changed {
+            if need_followup {
+                self.egui_ctx.request_repaint();
+            }
+            return;
+        }
+
+        // 4. Query viewport highlight (approximate fallback guarantees instant frame on huge jumps)
+        let line_count = vis_end.saturating_sub(vis_start).max(1);
+        let query_res = tab
+            .sweetline_session
+            .as_mut()
+            .and_then(|s| s.query_viewport_highlight(vis_start, line_count, false, 3000).ok());
+
+        if let Some(vp) = query_res {
+            let batch: Vec<(u32, Vec<StyleSpan>)> = vp
+                .lines
+                .into_iter()
+                .map(|(line_no, toks)| {
+                    let spans = toks
+                        .into_iter()
+                        .map(|t| StyleSpan {
+                            column: t.start,
+                            length: t.length,
+                            style_id: t.style_id,
+                        })
+                        .collect();
+                    (line_no, spans)
+                })
+                .collect();
+            let _ = tab.editor.set_batch_line_spans(SpanLayer::Syntax, &batch);
+            if vp.is_approximate || vp.budget_exceeded || vp.exact_frontier_line < vis_end {
+                need_followup = true;
+            }
+
+            // 5. Upgrade indent guides using SweetLine's Dyck scope analyzer when available
+            if let Some(guides) = tab
+                .sweetline_session
+                .as_mut()
+                .and_then(|s| s.query_indent_guides(vis_start, line_count, 1500).ok())
+                && !guides.is_empty()
+            {
+                let se_guides: Vec<IndentGuide> = guides
+                    .into_iter()
+                    .map(|g| IndentGuide {
+                        start: TextPosition {
+                            line: g.start_line,
+                            column: g.column,
+                        },
+                        end: TextPosition {
+                            line: g.end_line,
+                            column: g.column,
+                        },
+                    })
+                    .collect();
+                let _ = tab.editor.set_indent_guides(&se_guides);
+            }
+
+            tab.sweetline_viewport_dirty = false;
+            tab.sweetline_last_viewport = Some((vis_start, vis_end));
+            tab.render_model = None;
+        }
+
+        if need_followup {
+            self.egui_ctx.request_repaint();
+        }
     }
 
     fn sync_syntax_and_theme(&mut self) {
-        // 1. Rebuild dynamic TextMate grammar set from enabled `.vsix` extensions
-        let specs: Vec<ExternalGrammarSpec> = self
-            .plugins
-            .all_grammars()
-            .into_iter()
-            .map(|g| ExternalGrammarSpec {
-                language_id: g.language_id,
-                scope_name: g.scope_name,
-                path: g.path,
-                extensions: g.extensions,
-            })
-            .collect();
-        let warnings = self.syntax.rebuild_from_grammars(&specs);
-        if !warnings.is_empty() {
-            tracing::warn!("{} external grammar(s) failed to load", warnings.len());
-        }
-
-        // 2. Apply active external `.vsix` color theme (or minimal neutral default)
+        // 1. Apply active external color theme (or minimal neutral default) FIRST so SweetLine
+        //    style name registration binds directly to the active theme's `TokenPalette`.
         let loaded_theme = self
             .config
             .active_theme
@@ -1461,25 +1734,54 @@ impl YareApp {
         theme::set_active_theme(&self.egui_ctx, ui_theme);
         self.token_palette = palette;
 
+        // 2. Rebuild BOTH SweetLine & TextMate dynamic grammar pools from enabled external plugins
+        let specs: Vec<ExternalGrammarSpec> = self
+            .plugins
+            .all_grammars()
+            .into_iter()
+            .map(|g| ExternalGrammarSpec {
+                id: g.id,
+                backend: match g.engine {
+                    GrammarEngine::SweetLine => GrammarBackend::SweetLine,
+                    GrammarEngine::TextMate => GrammarBackend::TextMate,
+                },
+                language_id: g.language_id,
+                syntax_key: g.syntax_key,
+                path: g.path,
+                inline_style: g.inline_style,
+                macros: g.macros,
+                extensions: g.extensions,
+                filenames: g.filenames,
+            })
+            .collect();
+        let warnings = self.syntax.rebuild(&specs, &self.token_palette);
+        if !warnings.is_empty() {
+            tracing::warn!("{} external grammar(s) failed to load", warnings.len());
+        }
+
+        // 3. Register merged theme styles + any SweetLine inline palette styles on every open tab
         let render_colors = ui_theme.editor_render_colors();
         let range_styles = ui_theme.editor_range_effect_styles();
-        let styles = self.token_palette.sweeteditor_styles().to_vec();
+        let mut combined_styles = self.token_palette.sweeteditor_styles().to_vec();
+        combined_styles.extend_from_slice(self.syntax.extra_text_styles());
 
-        for tab in &mut self.tabs {
-            let _ = tab.editor.set_render_colors(&render_colors);
-            let _ = tab.editor.set_range_effect_styles(&range_styles);
-            let _ = tab.editor.register_batch_text_styles(&styles);
-            if !matches!(tab.source, TabSource::Untitled { .. }) {
-                let resolved = self.plugins.resolve_language_for_path(&tab.path);
-                tab.language_id = resolved.as_ref().map(|l| l.id.clone());
-                tab.language_name = resolved
-                    .as_ref()
-                    .map(|l| l.display_name.clone())
-                    .unwrap_or_else(|| "Plain Text".to_string());
-                apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
+        for i in 0..self.tabs.len() {
+            {
+                let tab = &mut self.tabs[i];
+                let _ = tab.editor.set_render_colors(&render_colors);
+                let _ = tab.editor.set_range_effect_styles(&range_styles);
+                let _ = tab.editor.register_batch_text_styles(&combined_styles);
+                if !matches!(tab.source, TabSource::Untitled { .. }) {
+                    let resolved = self.plugins.resolve_language_for_path(&tab.path);
+                    tab.language_id = resolved.as_ref().map(|l| l.id.clone());
+                    tab.language_name = resolved
+                        .as_ref()
+                        .map(|l| l.display_name.clone())
+                        .unwrap_or_else(|| "Plain Text".to_string());
+                    apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
+                }
             }
-            tab.needs_highlight = true;
-            tab.render_model = None;
+            self.resolve_tab_highlighter(i);
         }
         for term in &mut self.terminals {
             term.render_revision = term.render_revision.wrapping_add(1);
@@ -1505,21 +1807,32 @@ impl YareApp {
             let Some(text) = self.tabs[i].editor.document().map(|d| d.text_utf8()) else {
                 continue;
             };
-            let path = self.tabs[i].path.clone();
-            let lang_id = self.tabs[i].language_id.clone();
-            let spans = self.compute_base_syntax_spans(lang_id.as_deref(), &path, &text);
             let structure = analyze_structure(&text, tab_size);
 
-            let tab = &mut self.tabs[i];
-            let _ = tab.editor.clear_highlights_layer(SpanLayer::Syntax);
-            if !spans.is_empty() {
-                let _ = tab.editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
+            // SweetLine tabs update their syntax spans incrementally in `refresh_sweetline_for_tab`;
+            // here we only refresh TextMate spans and fallback indentation fold regions.
+            let is_sweetline = self.tabs[i].sweetline_session.is_some();
+            if !is_sweetline {
+                let grammar_id = self.tabs[i].active_grammar_id.clone();
+                let spans = grammar_id
+                    .as_deref()
+                    .map(|gid| {
+                        self.syntax
+                            .highlight_with_grammar(gid, &text, &self.token_palette)
+                    })
+                    .unwrap_or_default();
+                let tab = &mut self.tabs[i];
+                let _ = tab.editor.clear_highlights_layer(SpanLayer::Syntax);
+                if !spans.is_empty() {
+                    let _ = tab.editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
+                }
+                let _ = tab.editor.set_indent_guides(&structure.indent_guides);
             }
-            // Only apply language-agnostic indentation folding when no LSP plugin owns folding
+
+            let tab = &mut self.tabs[i];
             if !tab.lsp_folding_active {
                 let _ = tab.editor.set_fold_regions(&structure.fold_regions);
             }
-            let _ = tab.editor.set_indent_guides(&structure.indent_guides);
             tab.render_model = None;
         }
     }
@@ -1763,8 +2076,8 @@ impl YareApp {
                     false,
                 );
             }
-            PluginsPanelAction::ImportVsixDialog => {
-                self.spawn_file_dialog(DialogKind::ImportVsix);
+            PluginsPanelAction::ImportExtensionDialog => {
+                self.spawn_file_dialog(DialogKind::ImportExtension);
             }
             PluginsPanelAction::ToggleEnabled { id, enabled } => {
                 if enabled {
@@ -2415,6 +2728,13 @@ impl YareApp {
             tab.render_model = None;
             tab.cursor_blink_epoch = Instant::now();
             tab.ensure_cursor_comfort = true;
+            if tab.sweetline_session.is_some()
+                && let Some(full) = tab.editor.document().map(|d| d.text_utf8())
+                && let Some(session) = tab.sweetline_session.as_mut()
+            {
+                let _ = session.reset_full_text(&full);
+                tab.sweetline_viewport_dirty = true;
+            }
         }
     }
 
@@ -2440,6 +2760,13 @@ impl YareApp {
         tab.last_lsp_edit_at = Some(Instant::now());
         tab.ensure_cursor_comfort = true;
         tab.render_model = None;
+        if tab.sweetline_session.is_some()
+            && let Some(full) = tab.editor.document().map(|d| d.text_utf8())
+            && let Some(session) = tab.sweetline_session.as_mut()
+        {
+            let _ = session.reset_full_text(&full);
+            tab.sweetline_viewport_dirty = true;
+        }
     }
 
     fn jump_to_location(&mut self, path: String, is_remote: bool, line: usize, column: usize) {
@@ -2665,7 +2992,9 @@ impl YareApp {
                         Ok(()) => {
                             let new_pb = PathBuf::from(&new_path);
                             let resolved = self.plugins.resolve_language_for_path(&new_path);
-                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == old_path) {
+                            let renamed_idx = self.tabs.iter().position(|t| t.path == old_path);
+                            if let Some(idx) = renamed_idx {
+                                let tab = &mut self.tabs[idx];
                                 tab.source = TabSource::Local(new_pb.clone());
                                 tab.path = new_path.clone();
                                 tab.title = local_fs::local_file_name(&new_pb);
@@ -2675,7 +3004,7 @@ impl YareApp {
                                     .map(|l| l.display_name.clone())
                                     .unwrap_or_else(|| "Plain Text".to_string());
                                 apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
-                                tab.needs_highlight = true;
+                                self.resolve_tab_highlighter(idx);
                             }
                             self.refresh_local_dir(&parent_dir);
                             self.show_toast(format!("Renamed to {new_path}"), false);
@@ -2689,7 +3018,9 @@ impl YareApp {
                     };
                     let parent_dir = parent_remote_path(&old_path);
                     let resolved = self.plugins.resolve_language_for_path(&new_path);
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == old_path) {
+                    let renamed_idx = self.tabs.iter().position(|t| t.path == old_path);
+                    if let Some(idx) = renamed_idx {
+                        let tab = &mut self.tabs[idx];
                         tab.source = TabSource::Remote(new_path.clone());
                         tab.path = new_path.clone();
                         tab.title = remote_file_name(&new_path).to_string();
@@ -2699,7 +3030,7 @@ impl YareApp {
                             .map(|l| l.display_name.clone())
                             .unwrap_or_else(|| "Plain Text".to_string());
                         apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
-                        tab.needs_highlight = true;
+                        self.resolve_tab_highlighter(idx);
                     }
                     let tx = self.event_tx.clone();
                     let ctx = self.egui_ctx.clone();
@@ -2922,11 +3253,11 @@ impl YareApp {
             DialogKind::OpenFile => "Open Local File",
             DialogKind::OpenFolder => "Open Local Folder",
             DialogKind::SaveAs { .. } => "Save File As",
-            DialogKind::ImportVsix => "Import VS Code Extension (.vsix)",
+            DialogKind::ImportExtension => "Import Extension Package (.yare / .vsix)",
         };
         let action_label = match prompt.kind {
             DialogKind::SaveAs { .. } => "Save",
-            DialogKind::ImportVsix => "Import",
+            DialogKind::ImportExtension => "Import",
             _ => "Open",
         };
 
@@ -2971,7 +3302,7 @@ impl YareApp {
                             DialogKind::SaveAs { tab_index } => {
                                 self.save_tab_to_local_path(tab_index, p);
                             }
-                            DialogKind::ImportVsix => self.import_local_vsix(p),
+                            DialogKind::ImportExtension => self.import_local_extension(p),
                         }
                         keep = false;
                     }
@@ -3219,7 +3550,9 @@ impl YareApp {
                     self.settings_open = !self.settings_open;
                 }
 
-                if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
+                let mut status_select_grammar: Option<(usize, Option<String>)> = None;
+                if let Some(active_idx) = self.active_tab.filter(|&i| i < self.tabs.len()) {
+                    let tab = &self.tabs[active_idx];
                     let pos = tab.editor.cursor_position();
                     let lang_name = tab.language_name.as_str();
                     let indent_str = if self.config.editor.insert_spaces {
@@ -3228,11 +3561,88 @@ impl YareApp {
                         format!("Tab Size: {}", self.config.editor.tab_size)
                     };
 
-                    ui.label(
-                        RichText::new(lang_name)
-                            .size(11.5)
-                            .color(theme::text_primary()),
-                    );
+                    // Clickable per-file Syntax Highlighter selector (lets user pick among any
+                    // competing SweetLine / TextMate plugins or disable highlighting for this file type)
+                    if !tab.grammar_candidates.is_empty() {
+                        let (hl_label, hl_color) = if tab.grammar_conflict_unresolved {
+                            (
+                                format!("⚠ Choose Highlighter ({})", tab.grammar_candidates.len()),
+                                theme::accent_amber(),
+                            )
+                        } else if !tab.active_grammar_label.is_empty() {
+                            let suffix = if tab.grammar_candidates.len() > 1 {
+                                format!(" ({})", tab.grammar_candidates.len())
+                            } else {
+                                String::new()
+                            };
+                            let col = match tab.active_grammar_engine {
+                                Some(GrammarBackend::SweetLine) => theme::accent_cyan(),
+                                Some(GrammarBackend::TextMate) => theme::text_primary(),
+                                None => theme::text_muted(),
+                            };
+                            (format!("{}{suffix}", tab.active_grammar_label), col)
+                        } else {
+                            (
+                                format!("Syntax: Off ({})", tab.grammar_candidates.len()),
+                                theme::text_muted(),
+                            )
+                        };
+                        let candidates = tab.grammar_candidates.clone();
+                        let current_gid = tab.active_grammar_id.clone();
+                        ui.menu_button(
+                            RichText::new(hl_label).size(11.5).color(hl_color),
+                            |ui| {
+                                ui.set_min_width(220.0);
+                                ui.label(
+                                    RichText::new("Select Syntax Highlight Plugin")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(theme::text_secondary()),
+                                );
+                                ui.separator();
+                                for cand in &candidates {
+                                    let selected = current_gid.as_deref() == Some(cand.id.as_str());
+                                    let text = if selected {
+                                        format!("✓ {}", cand.display_label())
+                                    } else {
+                                        format!("   {}", cand.display_label())
+                                    };
+                                    if ui
+                                        .button(RichText::new(text).size(12.0).color(if selected {
+                                            theme::text_bright()
+                                        } else {
+                                            theme::text_primary()
+                                        }))
+                                        .clicked()
+                                    {
+                                        status_select_grammar =
+                                            Some((active_idx, Some(cand.id.clone())));
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                let is_off = current_gid.is_none() && !tab.grammar_conflict_unresolved;
+                                let off_text = if is_off {
+                                    "✓ Plain Text (Disable)"
+                                } else {
+                                    "   Plain Text (Disable)"
+                                };
+                                if ui
+                                    .button(RichText::new(off_text).size(12.0).color(theme::text_secondary()))
+                                    .clicked()
+                                {
+                                    status_select_grammar = Some((active_idx, None));
+                                    ui.close();
+                                }
+                            },
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(lang_name)
+                                .size(11.5)
+                                .color(theme::text_primary()),
+                        );
+                    }
 
                     // Live plugin-backed LSP status indicator (only displayed if an enabled plugin owns this file)
                     if let Some((lsp_key, _, plugin)) = self.tab_lsp_binding(tab) {
@@ -3303,6 +3713,10 @@ impl YareApp {
                             .size(11.5)
                             .color(theme::text_muted()),
                     );
+                }
+
+                if let Some((tab_idx, choice)) = status_select_grammar {
+                    self.select_grammar_for_tab(tab_idx, choice);
                 }
             });
         });
@@ -3815,6 +4229,11 @@ impl eframe::App for YareApp {
                     if ev_out.request_format {
                         self.request_lsp_format(active_idx);
                     }
+                    if let Some(choice) = ev_out.select_grammar {
+                        self.select_grammar_for_tab(active_idx, choice);
+                    }
+                    // Phase 3: Real-time incremental SweetLine highlighting & viewport budget advance
+                    self.refresh_sweetline_for_tab(active_idx);
                 } else {
                     self.show_welcome_screen(ui);
                 }
@@ -4032,7 +4451,7 @@ impl YareApp {
                         .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("Tip: Drag & drop any file, folder, or VS Code .vsix package into this window — or press Ctrl+Shift+X to install themes, language grammars, and snippets directly from OpenVSX.")
+                                RichText::new("Tip: Drag & drop any file, folder, or .yare / .vsix package into this window — or press Ctrl+Shift+X to install SweetLine / TextMate grammars, themes, and snippets.")
                                     .size(12.0)
                                     .color(theme::text_secondary()),
                             );
@@ -4158,6 +4577,33 @@ fn apply_diagnostics_to_tab(tab: &mut EditorTab) {
     let batch: Vec<(u32, Vec<DiagnosticSpan>)> = by_line.into_iter().collect();
     let _ = tab.editor.set_batch_line_diagnostics(&batch);
     tab.render_model = None;
+}
+
+/// Resolves the active syntax grammar from all matching enabled plugins for a file.
+///
+/// - If the user explicitly saved a choice (`__none__` or a still-valid grammar ID), honor it.
+/// - If exactly 1 plugin matches, use it automatically.
+/// - If 2+ plugins match (whether SweetLine vs TextMate OR two VS Code TextMate plugins!)
+///   and no valid user preference exists, return `(None, true)` so the user chooses explicitly.
+fn resolve_grammar_selection(
+    candidates: &[GrammarChoice],
+    preferred: Option<&str>,
+) -> (Option<GrammarChoice>, bool) {
+    if candidates.is_empty() {
+        return (None, false);
+    }
+    if let Some(pref) = preferred {
+        if pref == "__none__" {
+            return (None, false);
+        }
+        if let Some(found) = candidates.iter().find(|c| c.id == pref) {
+            return (Some(found.clone()), false);
+        }
+    }
+    if candidates.len() == 1 {
+        return (Some(candidates[0].clone()), false);
+    }
+    (None, true)
 }
 
 fn apply_language_config_to_editor(
@@ -4296,6 +4742,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn grammar_conflict_requires_explicit_user_choice_for_any_two_matching_plugins() {
+        let vs_a = GrammarChoice {
+            id: "rust-lang.rust-analyzer::textmate::source.rust".into(),
+            plugin_name: "rust-analyzer".into(),
+            engine: GrammarBackend::TextMate,
+            syntax_key: "source.rust".into(),
+        };
+        let vs_b = GrammarChoice {
+            id: "other.rust-syntax::textmate::source.rust".into(),
+            plugin_name: "Rust Syntax".into(),
+            engine: GrammarBackend::TextMate,
+            syntax_key: "source.rust".into(),
+        };
+        let sl = GrammarChoice {
+            id: "yare.rust::sweetline::rust".into(),
+            plugin_name: "Yare Rust".into(),
+            engine: GrammarBackend::SweetLine,
+            syntax_key: "rust".into(),
+        };
+
+        // Single plugin activates automatically
+        let (picked, conflict) = resolve_grammar_selection(std::slice::from_ref(&vs_a), None);
+        assert!(!conflict);
+        assert_eq!(picked, Some(vs_a.clone()));
+
+        // Two competing VS Code TextMate plugins -> unresolved conflict until user chooses!
+        let two_vs = vec![vs_a.clone(), vs_b.clone()];
+        let (picked, conflict) = resolve_grammar_selection(&two_vs, None);
+        assert!(conflict);
+        assert!(picked.is_none());
+
+        // User chooses plugin B -> conflict resolved cleanly
+        let (picked, conflict) = resolve_grammar_selection(&two_vs, Some(&vs_b.id));
+        assert!(!conflict);
+        assert_eq!(picked, Some(vs_b.clone()));
+
+        // Mixed SweetLine + TextMate -> also prompts user when no preference saved
+        let mixed = vec![sl.clone(), vs_a.clone()];
+        let (picked, conflict) = resolve_grammar_selection(&mixed, None);
+        assert!(conflict);
+        assert!(picked.is_none());
+
+        // User explicitly disables highlighting (`__none__`) -> resolved with None
+        let (picked, conflict) = resolve_grammar_selection(&mixed, Some("__none__"));
+        assert!(!conflict);
+        assert!(picked.is_none());
+
+        // User picks SweetLine -> SweetLine selected cleanly
+        let (picked, conflict) = resolve_grammar_selection(&mixed, Some(&sl.id));
+        assert!(!conflict);
+        assert_eq!(picked, Some(sl));
+    }
+
     /// Live OpenVSX smoke test: fetches a real third-party VS Code theme `.vsix` and a real
     /// language grammar `.vsix` from `https://open-vsx.org/api`, unpacks them, applies the theme
     /// dynamically, compiles the TextMate grammar, and verifies syntax span generation.
@@ -4384,28 +4884,31 @@ mod tests {
             .all_grammars()
             .into_iter()
             .map(|g| ExternalGrammarSpec {
+                id: g.id,
+                backend: match g.engine {
+                    GrammarEngine::SweetLine => GrammarBackend::SweetLine,
+                    GrammarEngine::TextMate => GrammarBackend::TextMate,
+                },
                 language_id: g.language_id,
-                scope_name: g.scope_name,
+                syntax_key: g.syntax_key,
                 path: g.path,
+                inline_style: g.inline_style,
+                macros: g.macros,
                 extensions: g.extensions,
+                filenames: g.filenames,
             })
             .collect();
         let mut engine = SyntaxEngine::new();
-        let warnings = engine.rebuild_from_grammars(&specs);
+        let warnings = engine.rebuild(&specs, &palette);
         assert!(
             engine.loaded_grammar_count() >= 1,
             "failed to compile real OpenVSX grammar; warnings={warnings:?}"
         );
 
-        let zig_lang = reg.resolve_language_for_path("/repo/main.zig");
-        assert!(zig_lang.is_some(), "expected .zig language resolved from OpenVSX .vsix");
+        let matches = reg.matching_grammars_for_path("/repo/main.zig");
+        assert_eq!(matches.len(), 1, "expected .zig grammar resolved from OpenVSX .vsix");
         let sample = "const std = @import(\"std\");\npub fn main() void {\n    // hello\n    const x: u32 = 42;\n}\n";
-        let spans = engine.highlight(
-            zig_lang.as_ref().map(|l| l.id.as_str()),
-            "/repo/main.zig",
-            sample,
-            &palette,
-        );
+        let spans = engine.highlight_with_grammar(&matches[0].id, sample, &palette);
         assert!(
             spans.len() >= 3,
             "expected rich syntax spans from real OpenVSX Zig grammar + One Dark Pro theme, got {spans:?}"

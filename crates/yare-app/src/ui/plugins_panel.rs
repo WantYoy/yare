@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{CornerRadius, Pos2, RichText, ScrollArea, Stroke, Vec2};
 use yare_plugin::{
-    OpenVsxExtension, PluginFormat, PluginLanguage, PluginLspConfig, PluginManifest,
+    GrammarEngine, OpenVsxExtension, PluginFormat, PluginLanguage, PluginLspConfig, PluginManifest,
     PluginRegistry, PluginSource,
 };
 
@@ -29,7 +29,7 @@ pub enum PluginRuntimeStatus {
 
 pub enum PluginsPanelAction {
     Reload,
-    ImportVsixDialog,
+    ImportExtensionDialog,
     ToggleEnabled {
         id: String,
         enabled: bool,
@@ -107,14 +107,16 @@ pub fn show_plugins_panel(
             }
             if ui
                 .add(
-                    egui::Button::new(RichText::new(".vsix").size(10.5).color(t.accent_blue))
+                    egui::Button::new(RichText::new("Import").size(10.5).color(t.accent_blue))
                         .fill(t.bg_elevated)
                         .stroke(Stroke::new(1.0, t.border_strong)),
                 )
-                .on_hover_text("Import local VS Code .vsix file (or drag & drop .vsix into window)")
+                .on_hover_text(
+                    "Import local .yare or .vsix package (or drag & drop into window)",
+                )
                 .clicked()
             {
-                action = Some(PluginsPanelAction::ImportVsixDialog);
+                action = Some(PluginsPanelAction::ImportExtensionDialog);
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(
@@ -354,7 +356,7 @@ fn show_installed_tab(
                         ui.add(
                             egui::Label::new(
                                 RichText::new(if registry.plugins().is_empty() {
-                                    "No extensions installed.\n\n• Switch to OpenVSX tab to search & install VS Code themes, languages, and snippets.\n• Or click `.vsix` / drag & drop any `.vsix` package into this window."
+                                    "No extensions installed.\n\n• Switch to OpenVSX tab to search & install VS Code themes, languages, and snippets.\n• Or click `Import` / drag & drop any `.yare` or `.vsix` package into this window."
                                 } else {
                                     "No installed extensions match your filter."
                                 })
@@ -392,14 +394,14 @@ fn show_installed_tab(
                                 .add_sized(
                                     Vec2::new(btn_w, 24.0),
                                     egui::Button::new(
-                                        RichText::new("Import Local .vsix...")
+                                        RichText::new("Import .yare / .vsix...")
                                             .size(11.5)
                                             .color(t.text_primary),
                                     ),
                                 )
                                 .clicked()
                             {
-                                *action = Some(PluginsPanelAction::ImportVsixDialog);
+                                *action = Some(PluginsPanelAction::ImportExtensionDialog);
                             }
                         }
                     });
@@ -905,7 +907,7 @@ fn show_installed_plugin_card(
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
                 let fmt_badge = match plugin.format {
                     PluginFormat::Vsix => "VSIX",
-                    PluginFormat::Toml => "TOML",
+                    PluginFormat::Yare => "YARE",
                 };
                 ui.label(RichText::new(fmt_badge).size(9.5).color(t.text_muted));
 
@@ -920,9 +922,28 @@ fn show_installed_plugin_card(
                             .color(t.accent_cyan),
                     );
                 }
-                if !plugin.manifest.grammars.is_empty() {
+                let sl_count = plugin
+                    .manifest
+                    .grammars
+                    .iter()
+                    .filter(|g| g.engine == GrammarEngine::SweetLine)
+                    .count();
+                let tm_count = plugin
+                    .manifest
+                    .grammars
+                    .iter()
+                    .filter(|g| g.engine == GrammarEngine::TextMate)
+                    .count();
+                if sl_count > 0 {
                     ui.label(
-                        RichText::new(format!("Grammar({})", plugin.manifest.grammars.len()))
+                        RichText::new(format!("SweetLine({sl_count})"))
+                            .size(9.5)
+                            .color(t.accent_green),
+                    );
+                }
+                if tm_count > 0 {
+                    ui.label(
+                        RichText::new(format!("TextMate({tm_count})"))
                             .size(9.5)
                             .color(t.accent_amber),
                     );

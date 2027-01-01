@@ -10,5 +10,6 @@ fancy-regex = "0.16"
 plist = "1"
 serde_json.workspace = true
 sweeteditor = { path = "../sweeteditor" }
+sweetline = { path = "../sweetline" }
 syntect.workspace = true
 tracing.workspace = true

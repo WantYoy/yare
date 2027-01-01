@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/sweeteditor-sys",
     "crates/sweeteditor",
+    "crates/sweetline-sys",
+    "crates/sweetline",
     "crates/yare-protocol",
     "crates/yare-relay",
     "crates/yare-agent",

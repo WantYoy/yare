@@ -197,6 +197,80 @@ impl TokenPalette {
         &self.styles
     }
 
+    /// Returns the first unused positive SweetEditor `style_id` above this palette's entries.
+    pub fn next_free_style_id(&self) -> u32 {
+        self.deprecated_style_id + 1
+    }
+
+    /// Maps a SweetLine grammar semantic style name (e.g. `"keyword"`, `"class"`, `"method"`,
+    /// `"string"`, `"comment"`, `"preprocessor"`, `"annotation"`, or any TextMate-like scope)
+    /// dynamically through the active theme's TextMate `tokenColors`.
+    pub fn style_id_for_sweetline_style(&self, style_name: &str) -> Option<u32> {
+        let lower = style_name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        // 1. Direct match if the style name itself is a TextMate scope (e.g. `keyword.control`)
+        if let Some(id) = self.match_scope_str(&lower) {
+            return Some(id);
+        }
+
+        // 2. Standard SweetLine semantic style name -> TextMate scope fallback chain
+        let candidates: &[&str] = match lower.as_str() {
+            "keyword" | "control" => &["keyword.control", "keyword", "storage.type"],
+            "storage" | "modifier" => &["storage.type", "storage.modifier", "keyword"],
+            "string" | "char" => &["string.quoted", "string"],
+            "number" | "numeric" => &["constant.numeric"],
+            "boolean" | "bool" | "null" | "nil" | "builtin" => {
+                &["constant.language", "support.constant", "keyword"]
+            }
+            "constant" => &["constant.other", "constant.language", "variable.other.constant"],
+            "comment" | "doc" | "doccomment" => &["comment.block.documentation", "comment"],
+            "class" | "type" | "struct" | "enum" | "interface" | "trait" | "typedef" => {
+                &["entity.name.type", "entity.name.class", "support.type", "storage.type"]
+            }
+            "method" | "function" | "func" => {
+                &["entity.name.function", "support.function"]
+            }
+            "macro" => &["entity.name.function.macro", "support.function", "keyword"],
+            "variable" | "identifier" => &["variable.other", "variable"],
+            "parameter" | "param" => &["variable.parameter", "variable"],
+            "property" | "field" | "member" | "key" => {
+                &["variable.other.property", "support.type.property-name", "variable"]
+            }
+            "namespace" | "module" | "package" => {
+                &["entity.name.namespace", "entity.name.type", "support.type"]
+            }
+            "annotation" | "attribute" | "decorator" => {
+                &["meta.decorator", "entity.other.attribute-name", "storage.type", "keyword"]
+            }
+            "preprocessor" | "directive" | "meta" => {
+                &["meta.preprocessor", "keyword.control", "keyword"]
+            }
+            "operator" => &["keyword.operator", "operator"],
+            "punctuation" | "delimiter" | "bracket" => &["punctuation"],
+            "tag" => &["entity.name.tag", "keyword"],
+            "lifetime" | "label" => &["storage.modifier.lifetime", "entity.name.label", "storage", "keyword"],
+            "escape" => &["constant.character.escape", "constant.numeric", "string"],
+            "regexp" | "regex" => &["string.regexp", "string"],
+            "heading" | "title" | "header" | "section" => &["markup.heading", "keyword"],
+            "bold" | "strong" => &["markup.bold", "keyword"],
+            "italic" | "emphasis" => &["markup.italic", "comment"],
+            "link" | "url" => &["markup.underline.link", "string", "keyword"],
+            "code" | "raw" | "inlinecode" => &["markup.inline.raw", "markup.fenced_code", "string"],
+            "quote" => &["markup.quote", "comment"],
+            "list" => &["markup.list", "punctuation", "keyword"],
+            "error" | "invalid" => &["invalid.illegal", "invalid"],
+            _ => &[],
+        };
+        for scope in candidates {
+            if let Some(id) = self.match_scope_str(scope) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// Matches a `syntect` TextMate `ScopeStack` against the compiled theme rules using
     /// deepest-scope + longest-prefix specificity (matching VS Code's TextMate matcher).
     pub fn match_scope_stack(&self, stack: &ScopeStack) -> Option<u32> {

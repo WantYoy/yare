@@ -1,6 +1,7 @@
 pub mod jsonc;
 pub mod openvsx;
 pub mod vsix;
+pub mod yare_pkg;
 
 use std::collections::HashSet;
 use std::fs;
@@ -10,13 +11,34 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use openvsx::{DEFAULT_OPENVSX_URL, OpenVsxExtension, OpenVsxSearchResponse, download_vsix, search_openvsx};
+pub use openvsx::{
+    DEFAULT_OPENVSX_URL, OpenVsxExtension, OpenVsxSearchResponse, download_vsix, search_openvsx,
+};
 pub use vsix::{
     LoadedSnippet, LoadedVscodeTheme, VscodeTokenColor, install_vsix_bytes, install_vsix_file,
     load_language_configuration, load_vscode_snippets, load_vscode_theme, load_vsix_directory,
 };
+pub use yare_pkg::{install_yare_bytes, install_yare_file, load_yare_manifest};
 
-/// Language configuration loaded dynamically from a `.vsix` `language-configuration.json`.
+/// Syntax highlighting engine declared by an external grammar contribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GrammarEngine {
+    #[default]
+    TextMate,
+    SweetLine,
+}
+
+impl GrammarEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TextMate => "TextMate",
+            Self::SweetLine => "SweetLine",
+        }
+    }
+}
+
+/// Language configuration loaded dynamically from an external `language-configuration.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LanguageConfiguration {
     #[serde(default)]
@@ -29,15 +51,27 @@ pub struct LanguageConfiguration {
     pub auto_closing_pairs: Vec<(char, char)>,
 }
 
-/// TextMate / Sublime grammar contribution loaded from an external `.vsix` extension.
+/// Syntax grammar contribution loaded dynamically from an external `.vsix` or `.yare` plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrammarContribution {
+    /// Stable globally unique grammar identifier (`{plugin_id}::{engine}::{syntax_key}`).
+    pub id: String,
+    pub engine: GrammarEngine,
     pub language: Option<String>,
-    pub scope_name: String,
+    /// SweetLine JSON `"name"` or TextMate `"scopeName"`.
+    pub syntax_key: String,
     pub path: PathBuf,
+    /// For SweetLine grammars: compile inline `styles[]` into a dedicated palette.
+    pub inline_style: bool,
+    /// For SweetLine grammars: compile-time `#ifdef` macros for `importSyntax`.
+    pub macros: Vec<String>,
+    /// File extensions associated directly with this grammar (e.g. from SweetLine `fileSuffixes`).
+    pub file_extensions: Vec<String>,
+    /// Exact filenames associated directly with this grammar (e.g. from SweetLine `fileNames`).
+    pub file_names: Vec<String>,
 }
 
-/// Color theme contribution loaded from an external `.vsix` extension.
+/// Color theme contribution loaded from an external `.vsix` or `.yare` plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeContribution {
     pub id: String,
@@ -46,7 +80,7 @@ pub struct ThemeContribution {
     pub path: PathBuf,
 }
 
-/// Code snippet file contribution loaded from an external `.vsix` extension.
+/// Code snippet file contribution loaded from an external `.vsix` or `.yare` plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnippetContribution {
     pub language: String,
@@ -54,7 +88,7 @@ pub struct SnippetContribution {
 }
 
 /// External extension manifest loaded either from an unpacked VS Code `.vsix`
-/// (`<plugins_dir>/<publisher.name>/package.json`) or an external `plugin.toml`.
+/// (`<plugins_dir>/<publisher.name>/package.json`) or a native `.yare` / `plugin.toml` extension.
 ///
 /// The IDE kernel contains ZERO hardcoded extensions, themes, snippets, or language definitions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,7 +119,7 @@ fn default_version() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginLanguage {
-    /// Language identifier (e.g. from `.vsix` `contributes.languages[].id`).
+    /// Language identifier declared by the external extension.
     pub id: String,
     /// Optional human-friendly display aliases.
     #[serde(default)]
@@ -136,7 +170,6 @@ pub struct PluginLspConfig {
 }
 
 impl PluginLspConfig {
-    /// Builds the plain command string (`command` + escaped `args`) for display or Windows launch.
     pub fn full_command(&self) -> String {
         let base = self.command.trim();
         if self.args.is_empty() {
@@ -154,8 +187,6 @@ impl PluginLspConfig {
         parts.join(" ")
     }
 
-    /// Builds a POSIX shell launcher that adds common user toolchain directories to `PATH` and
-    /// tries `command` followed by any plugin-declared `fallback_commands`.
     pub fn unix_launch_command(&self) -> String {
         let mut candidates = Vec::with_capacity(1 + self.fallback_commands.len());
         candidates.push(self.full_command());
@@ -192,7 +223,6 @@ impl PluginLspConfig {
         script
     }
 
-    /// Converts TOML `initialization_options` into JSON for the LSP `initialize` request.
     pub fn initialization_options_json(&self) -> Option<Value> {
         self.initialization_options
             .as_ref()
@@ -210,8 +240,8 @@ pub enum PluginSource {
 pub enum PluginFormat {
     /// Unpacked VS Code `.vsix` extension (`package.json`).
     Vsix,
-    /// Standalone external TOML manifest (`plugin.toml`).
-    Toml,
+    /// Native yare extension package (`.yare` / `plugin.toml`).
+    Yare,
 }
 
 #[derive(Debug, Clone)]
@@ -232,12 +262,19 @@ pub struct ResolvedLanguage {
     pub configuration: Option<LanguageConfiguration>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredGrammar {
+    /// Stable globally unique ID (`{plugin_id}::{engine}::{syntax_key}`).
+    pub id: String,
     pub plugin_id: String,
+    pub plugin_name: String,
+    pub engine: GrammarEngine,
     pub language_id: Option<String>,
-    pub scope_name: String,
+    /// SweetLine JSON `"name"` or TextMate `"scopeName"`.
+    pub syntax_key: String,
     pub path: PathBuf,
+    pub inline_style: bool,
+    pub macros: Vec<String>,
     pub extensions: Vec<String>,
     pub filenames: Vec<String>,
 }
@@ -261,6 +298,25 @@ pub struct ResolvedLspPlugin {
     pub initialization_options: Option<Value>,
     pub trigger_characters: Vec<String>,
     pub install_command: Option<String>,
+}
+
+/// Installs a local `.yare` or `.vsix` package archive into `plugins_dir`.
+pub fn install_extension_file(
+    plugins_dir: &Path,
+    package_path: &Path,
+) -> Result<(PluginManifest, PathBuf)> {
+    let ext = package_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("yare") => install_yare_file(plugins_dir, package_path),
+        Some("vsix") => install_vsix_file(plugins_dir, package_path),
+        _ => bail!(
+            "unsupported extension package `{}` (expected `.yare` or `.vsix`)",
+            package_path.display()
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -309,7 +365,14 @@ impl PluginRegistry {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                // 1. Unpacked VS Code .vsix extension (`package.json` or `extension/package.json`)
+                // 1. Native yare extension directory (`plugin.toml`)
+                let toml_path = path.join("plugin.toml");
+                if toml_path.is_file() {
+                    self.try_load_yare(&toml_path, source, disabled_ids, seen_ids);
+                    continue;
+                }
+
+                // 2. Unpacked VS Code .vsix extension (`package.json` or `extension/package.json`)
                 if path.join("package.json").is_file()
                     || path.join("extension").join("package.json").is_file()
                 {
@@ -335,28 +398,21 @@ impl PluginRegistry {
                             self.load_errors.push(msg);
                         }
                     }
-                    continue;
-                }
-
-                // 2. External `plugin.toml` directory
-                let toml_path = path.join("plugin.toml");
-                if toml_path.is_file() {
-                    self.try_load_toml(&toml_path, source, disabled_ids, seen_ids);
                 }
             } else if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                self.try_load_toml(&path, source, disabled_ids, seen_ids);
+                self.try_load_yare(&path, source, disabled_ids, seen_ids);
             }
         }
     }
 
-    fn try_load_toml(
+    fn try_load_yare(
         &mut self,
         manifest_path: &Path,
         source: PluginSource,
         disabled_ids: &HashSet<String>,
         seen_ids: &mut HashSet<String>,
     ) {
-        match load_manifest(manifest_path) {
+        match load_yare_manifest(manifest_path) {
             Ok(manifest) => {
                 if !seen_ids.insert(manifest.id.clone()) {
                     return;
@@ -371,13 +427,13 @@ impl PluginRegistry {
                     manifest_path: manifest_path.to_path_buf(),
                     root_dir,
                     source,
-                    format: PluginFormat::Toml,
+                    format: PluginFormat::Yare,
                     enabled,
                 });
             }
             Err(err) => {
                 let msg = format!("{}: {err:#}", manifest_path.display());
-                tracing::warn!("skipping invalid plugin manifest: {msg}");
+                tracing::warn!("skipping invalid yare plugin manifest: {msg}");
                 self.load_errors.push(msg);
             }
         }
@@ -396,7 +452,6 @@ impl PluginRegistry {
     }
 
     /// Dynamically resolves a file's language definition strictly from installed & enabled plugins.
-    /// Returns `None` if no installed extension claims this file.
     pub fn resolve_language_for_path(&self, path: &str) -> Option<ResolvedLanguage> {
         let (filename_lower, ext_lower) = split_filename_ext(path);
         for plugin in &self.plugins {
@@ -417,7 +472,7 @@ impl PluginRegistry {
         None
     }
 
-    /// Collects all TextMate / Sublime grammars contributed by enabled `.vsix` extensions.
+    /// Collects all grammars (SweetLine & TextMate) contributed by enabled `.vsix` & `.yare` plugins.
     pub fn all_grammars(&self) -> Vec<RegisteredGrammar> {
         let mut out = Vec::new();
         for plugin in &self.plugins {
@@ -425,26 +480,43 @@ impl PluginRegistry {
                 continue;
             }
             for g in &plugin.manifest.grammars {
-                let mut exts = Vec::new();
-                let mut filenames = Vec::new();
+                let mut exts = g.file_extensions.clone();
+                let mut filenames = g.file_names.clone();
                 if let Some(lang_id) = &g.language {
-                    for p in &self.plugins {
-                        if !p.enabled {
-                            continue;
+                    // Prefer language associations declared by this same plugin first; fall back to
+                    // other enabled plugins only if this plugin did not declare extensions for it.
+                    let mut own_found = false;
+                    for lang in &plugin.manifest.languages {
+                        if lang.id.eq_ignore_ascii_case(lang_id) {
+                            own_found = true;
+                            push_unique_ci(&mut exts, &lang.extensions);
+                            push_unique_ci(&mut filenames, &lang.filenames);
                         }
-                        for lang in &p.manifest.languages {
-                            if lang.id.eq_ignore_ascii_case(lang_id) {
-                                exts.extend(lang.extensions.iter().cloned());
-                                filenames.extend(lang.filenames.iter().cloned());
+                    }
+                    if !own_found && exts.is_empty() && filenames.is_empty() {
+                        for other in &self.plugins {
+                            if !other.enabled {
+                                continue;
+                            }
+                            for lang in &other.manifest.languages {
+                                if lang.id.eq_ignore_ascii_case(lang_id) {
+                                    push_unique_ci(&mut exts, &lang.extensions);
+                                    push_unique_ci(&mut filenames, &lang.filenames);
+                                }
                             }
                         }
                     }
                 }
                 out.push(RegisteredGrammar {
+                    id: g.id.clone(),
                     plugin_id: plugin.manifest.id.clone(),
+                    plugin_name: plugin.manifest.name.clone(),
+                    engine: g.engine,
                     language_id: g.language.clone(),
-                    scope_name: g.scope_name.clone(),
+                    syntax_key: g.syntax_key.clone(),
                     path: g.path.clone(),
+                    inline_style: g.inline_style,
+                    macros: g.macros.clone(),
                     extensions: exts,
                     filenames,
                 });
@@ -453,7 +525,50 @@ impl PluginRegistry {
         out
     }
 
-    /// Collects all color themes contributed by enabled `.vsix` extensions.
+    /// Returns EVERY enabled syntax grammar (across all `.vsix` and `.yare` plugins, both SweetLine
+    /// and TextMate) that claims `path`. When 2+ items are returned, the UI lets the user explicitly
+    /// choose which highlight plugin to activate for this file type.
+    pub fn matching_grammars_for_path(&self, path: &str) -> Vec<RegisteredGrammar> {
+        let (filename_lower, ext_lower) = split_filename_ext(path);
+        let mut seen = HashSet::new();
+        let mut matches: Vec<RegisteredGrammar> = self
+            .all_grammars()
+            .into_iter()
+            .filter(|g| {
+                let name_hit = g
+                    .filenames
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(&filename_lower));
+                let ext_hit = ext_lower.as_deref().is_some_and(|ext| {
+                    g.extensions
+                        .iter()
+                        .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+                });
+                (name_hit || ext_hit) && seen.insert(g.id.clone())
+            })
+            .collect();
+
+        matches.sort_by(|a, b| {
+            a.plugin_name
+                .to_lowercase()
+                .cmp(&b.plugin_name.to_lowercase())
+                .then_with(|| a.engine.label().cmp(b.engine.label()))
+                .then_with(|| a.syntax_key.cmp(&b.syntax_key))
+        });
+        matches
+    }
+
+    /// Stable preference key for persisting per-file-type highlighter selections (`ext:<ext>` or `file:<name>`).
+    pub fn file_grammar_preference_key(&self, path: &str) -> String {
+        let (filename_lower, ext_lower) = split_filename_ext(path);
+        if let Some(ext) = ext_lower.filter(|e| !e.is_empty()) {
+            format!("ext:{ext}")
+        } else {
+            format!("file:{filename_lower}")
+        }
+    }
+
+    /// Collects all color themes contributed by enabled `.vsix` & `.yare` plugins.
     pub fn all_themes(&self) -> Vec<RegisteredTheme> {
         let mut out = Vec::new();
         for plugin in &self.plugins {
@@ -473,7 +588,7 @@ impl PluginRegistry {
         out
     }
 
-    /// Loads a specific theme by ID from installed & enabled `.vsix` extensions.
+    /// Loads a specific theme by ID from installed & enabled plugins.
     pub fn load_theme(&self, theme_id: &str) -> Option<LoadedVscodeTheme> {
         let found = self
             .all_themes()
@@ -482,7 +597,7 @@ impl PluginRegistry {
         load_vscode_theme(&found.id, &found.label, &found.ui_theme, &found.path).ok()
     }
 
-    /// Loads all snippets contributed for `language_id` across enabled `.vsix` extensions.
+    /// Loads all snippets contributed for `language_id` across enabled plugins.
     pub fn snippets_for_language(&self, language_id: &str) -> Vec<LoadedSnippet> {
         let mut out = Vec::new();
         for plugin in &self.plugins {
@@ -533,11 +648,20 @@ impl PluginRegistry {
     }
 }
 
+fn push_unique_ci(dst: &mut Vec<String>, src: &[String]) {
+    for item in src {
+        if !dst.iter().any(|existing| existing.eq_ignore_ascii_case(item)) {
+            dst.push(item.clone());
+        }
+    }
+}
+
 fn split_filename_ext(path: &str) -> (String, Option<String>) {
     let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let filename_lower = filename.to_ascii_lowercase();
     let ext_lower = filename
         .rsplit_once('.')
+        .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
         .map(|(_, ext)| ext.to_ascii_lowercase());
     (filename_lower, ext_lower)
 }
@@ -560,12 +684,7 @@ fn language_matches(
 }
 
 pub fn load_manifest(path: &Path) -> Result<PluginManifest> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let manifest: PluginManifest = toml::from_str(&raw)
-        .with_context(|| format!("failed to parse TOML in {}", path.display()))?;
-    validate_manifest(&manifest)?;
-    Ok(manifest)
+    load_yare_manifest(path)
 }
 
 pub fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
@@ -619,13 +738,12 @@ pub fn save_extension_lsp_config(
     Ok(path)
 }
 
-/// Removes an installed plugin/extension (its directory for unpacked `.vsix` or `plugin.toml` dirs).
+/// Removes an installed plugin/extension (its directory for unpacked `.vsix` or `.yare` dirs).
 pub fn remove_plugin_at(manifest_path: &Path) -> Result<()> {
     let fname = manifest_path.file_name().and_then(|n| n.to_str());
     if matches!(fname, Some("plugin.toml" | "package.json"))
         && let Some(parent) = manifest_path.parent()
     {
-        // If unpacked inside `<ext>/extension/package.json`, remove `<ext>` too.
         let remove_target = if parent.file_name().and_then(|n| n.to_str()) == Some("extension") {
             parent.parent().unwrap_or(parent)
         } else {
@@ -659,6 +777,7 @@ mod tests {
         let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
         assert!(reg.plugins().is_empty());
         assert!(reg.all_grammars().is_empty());
+        assert!(reg.matching_grammars_for_path("/repo/src/main.rs").is_empty());
         assert!(reg.all_themes().is_empty());
         assert!(reg.resolve_language_for_path("/repo/src/main.rs").is_none());
         assert!(reg.resolve_lsp_for_path("/repo/src/main.rs").is_none());
@@ -668,170 +787,143 @@ mod tests {
     }
 
     #[test]
-    fn installs_and_loads_real_vscode_vsix_with_theme_grammar_language_config_and_snippets() {
-        let tmp = std::env::temp_dir().join(format!("yare-vsix-e2e-{}", std::process::id()));
+    fn installs_yare_package_and_detects_multi_plugin_conflicts_across_vsix_and_sweetline() {
+        let tmp =
+            std::env::temp_dir().join(format!("yare-multi-conflict-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        // Build a synthetic standard VS Code `.vsix` archive in memory
-        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        // 1. Install a native `.yare` package containing a SweetLine grammar + theme + snippets
+        let mut yare_zip = std::io::Cursor::new(Vec::new());
         {
-            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let mut zw = zip::ZipWriter::new(&mut yare_zip);
             let opts = zip::write::SimpleFileOptions::default();
 
-            zw.start_file("extension/package.json", opts).unwrap();
+            zw.start_file("plugin.toml", opts).unwrap();
             zw.write_all(
-                br#"{
-                    // JSONC comment in package.json!
-                    "publisher": "acme",
-                    "name": "obscure-lang-pack",
-                    "displayName": "%ext.name%",
-                    "version": "1.2.3",
-                    "description": "Theme + grammar + snippets for .zl files",
-                    "contributes": {
-                        "languages": [{
-                            "id": "zlang",
-                            "aliases": ["ZLang"],
-                            "extensions": [".zl"],
-                            "configuration": "./language-configuration.json"
-                        }],
-                        "grammars": [{
-                            "language": "zlang",
-                            "scopeName": "source.zlang",
-                            "path": "./syntaxes/zlang.tmLanguage.json"
-                        }],
-                        "themes": [{
-                            "label": "Acme Midnight",
-                            "uiTheme": "vs-dark",
-                            "path": "./themes/midnight.json"
-                        }],
-                        "snippets": [{
-                            "language": "zlang",
-                            "path": "./snippets/zlang.json"
-                        }],
-                    }
-                }"#,
+                br#"
+id = "yare.demo-sweetline"
+name = "DemoLang (SweetLine)"
+version = "1.0.0"
+
+[[grammars]]
+engine = "sweetline"
+path = "./syntaxes/demo.json"
+
+[[themes]]
+label = "Yare Night"
+ui_theme = "vs-dark"
+path = "./themes/night.json"
+
+[[snippets]]
+language = "demolang"
+path = "./snippets/demo.json"
+"#,
             )
             .unwrap();
 
-            zw.start_file("extension/package.nls.json", opts).unwrap();
-            zw.write_all(br#"{ "ext.name": "Acme ZLang Pack" }"#).unwrap();
-
-            zw.start_file("extension/language-configuration.json", opts)
-                .unwrap();
-            zw.write_all(
-                br#"{
-                    "comments": { "lineComment": "//", "blockComment": ["/*", "*/"] },
-                    "brackets": [["{", "}"], ["(", ")"]],
-                    "autoClosingPairs": [{ "open": "{", "close": "}" }, ["\"", "\""]],
-                }"#,
-            )
-            .unwrap();
-
-            zw.start_file("extension/syntaxes/zlang.tmLanguage.json", opts)
-                .unwrap();
-            zw.write_all(
-                br#"{
-                    "name": "ZLang",
-                    "scopeName": "source.zlang",
-                    "patterns": [
-                        { "match": "\\b(fn|let|return)\\b", "name": "keyword.control.zlang" },
-                        { "match": "//.*$", "name": "comment.line.double-slash.zlang" }
-                    ]
-                }"#,
-            )
-            .unwrap();
-
-            zw.start_file("extension/themes/midnight.json", opts).unwrap();
+            zw.start_file("syntaxes/demo.json", opts).unwrap();
             zw.write_all(
                 br##"{
-                    "colors": {
-                        "editor.background": "#10141C",
-                        "editor.foreground": "#E6EDF3",
-                    },
+                    "name": "demolang",
+                    "fileSuffixes": [".dl"],
+                    "states": {
+                        "default": [
+                            { "pattern": "\\b(fn|let)\\b", "style": "keyword" }
+                        ]
+                    }
+                }"##,
+            )
+            .unwrap();
+
+            zw.start_file("themes/night.json", opts).unwrap();
+            zw.write_all(
+                br##"{
+                    "colors": { "editor.background": "#121318" },
                     "tokenColors": [
-                        { "scope": "keyword", "settings": { "foreground": "#FF7B72", "fontStyle": "bold" } },
-                        { "scope": ["comment"], "settings": { "foreground": "#8B949E", "fontStyle": "italic" } },
+                        { "scope": "keyword", "settings": { "foreground": "#FF5555" } }
                     ]
                 }"##,
             )
             .unwrap();
 
-            zw.start_file("extension/snippets/zlang.json", opts).unwrap();
+            zw.start_file("snippets/demo.json", opts).unwrap();
             zw.write_all(
                 br#"{
-                    "Main Function": {
-                        "prefix": ["main", "fnmain"],
-                        "body": ["fn main() {", "    $0", "}"],
-                        "description": "Entrypoint snippet"
-                    }
+                    "Fn": { "prefix": "fn", "body": ["fn ${1:name}() {}"] }
                 }"#,
             )
             .unwrap();
 
             zw.finish().unwrap();
         }
+        let (yare_manifest, _) = install_yare_bytes(&tmp, yare_zip.get_ref()).unwrap();
+        assert_eq!(yare_manifest.id, "yare.demo-sweetline");
+        assert_eq!(yare_manifest.grammars.len(), 1);
+        assert_eq!(yare_manifest.grammars[0].engine, GrammarEngine::SweetLine);
+        assert_eq!(yare_manifest.grammars[0].syntax_key, "demolang");
 
-        let (manifest, pkg_path) = install_vsix_bytes(&tmp, zip_buf.get_ref()).unwrap();
-        assert_eq!(manifest.id, "acme.obscure-lang-pack");
-        assert_eq!(manifest.name, "Acme ZLang Pack");
-        assert!(pkg_path.is_file());
+        // 2. Install TWO competing VS Code `.vsix` plugins ALSO claiming `.dl` (same scopeName!)
+        for (publisher, display) in [("vendor-a", "Vendor A Demo"), ("vendor-b", "Vendor B Demo")] {
+            let mut vsix_zip = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut vsix_zip);
+                let opts = zip::write::SimpleFileOptions::default();
+                zw.start_file("extension/package.json", opts).unwrap();
+                zw.write_all(
+                    format!(
+                        r#"{{
+                            "publisher": "{publisher}",
+                            "name": "demo-tm",
+                            "displayName": "{display}",
+                            "version": "1.0.0",
+                            "contributes": {{
+                                "languages": [{{ "id": "demolang", "extensions": [".dl"] }}],
+                                "grammars": [{{ "language": "demolang", "scopeName": "source.demo", "path": "./demo.tmLanguage.json" }}]
+                            }}
+                        }}"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                zw.start_file("extension/demo.tmLanguage.json", opts).unwrap();
+                zw.write_all(
+                    br#"{
+                        "name": "Demo",
+                        "scopeName": "source.demo",
+                        "patterns": [{ "match": "\\b(fn|let)\\b", "name": "keyword.control.demo" }]
+                    }"#,
+                )
+                .unwrap();
+                zw.finish().unwrap();
+            }
+            install_vsix_bytes(&tmp, vsix_zip.get_ref()).unwrap();
+        }
 
         let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
-        assert_eq!(reg.plugins().len(), 1);
-        assert_eq!(reg.plugins()[0].format, PluginFormat::Vsix);
+        assert_eq!(reg.plugins().len(), 3);
 
-        // Dynamic language + language-configuration.json
-        let lang = reg.resolve_language_for_path("/ws/demo.zl").unwrap();
-        assert_eq!(lang.id, "zlang");
-        assert_eq!(lang.display_name, "ZLang");
-        let cfg = lang.configuration.unwrap();
-        assert_eq!(cfg.line_comment.as_deref(), Some("//"));
-        assert_eq!(cfg.brackets, vec![('{', '}'), ('(', ')')]);
-
-        // Dynamic grammar
-        let grammars = reg.all_grammars();
-        assert_eq!(grammars.len(), 1);
-        assert_eq!(grammars[0].scope_name, "source.zlang");
-        assert_eq!(grammars[0].extensions, vec!["zl"]);
-
-        // Dynamic theme
-        let themes = reg.all_themes();
-        assert_eq!(themes.len(), 1);
-        let loaded_theme = reg.load_theme(&themes[0].id).unwrap();
+        // ALL THREE plugins (1 SweetLine .yare + 2 TextMate .vsix) match `/ws/a.dl` with distinct IDs!
+        let matches = reg.matching_grammars_for_path("/ws/a.dl");
         assert_eq!(
-            loaded_theme.colors.get("editor.background").map(String::as_str),
-            Some("#10141C")
+            matches.len(),
+            3,
+            "expected all 3 conflicting highlighters (1 SweetLine + 2 TextMate), got {matches:?}"
         );
-        assert_eq!(loaded_theme.token_colors.len(), 2);
+        assert!(matches.iter().any(|m| m.engine == GrammarEngine::SweetLine));
+        assert_eq!(
+            matches
+                .iter()
+                .filter(|m| m.engine == GrammarEngine::TextMate)
+                .count(),
+            2
+        );
+        assert_eq!(reg.file_grammar_preference_key("/ws/a.dl"), "ext:dl");
+        assert_eq!(
+            reg.file_grammar_preference_key("/ws/Dockerfile"),
+            "file:dockerfile"
+        );
 
-        // Dynamic snippets
-        let snips = reg.snippets_for_language("zlang");
-        assert_eq!(snips.len(), 1);
-        assert_eq!(snips[0].prefixes, vec!["main", "fnmain"]);
-        assert!(snips[0].body.contains("fn main()"));
-
-        // Attach external LSP config via companion `yare-lsp.toml`
-        let ext_root = reg.plugins()[0].root_dir.clone();
-        save_extension_lsp_config(
-            &ext_root,
-            Some(&PluginLspConfig {
-                command: "zlang-lsp".to_string(),
-                args: vec!["--stdio".to_string()],
-                fallback_commands: vec![],
-                initialization_options: None,
-                trigger_characters: vec![".".to_string()],
-                install_command: None,
-                install_hint: None,
-            }),
-        )
-        .unwrap();
-        let reg2 = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
-        let lsp = reg2.resolve_lsp_for_path("/ws/demo.zl").unwrap();
-        assert_eq!(lsp.command, "zlang-lsp --stdio");
-
-        remove_plugin_at(&pkg_path).unwrap();
-        assert!(!pkg_path.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

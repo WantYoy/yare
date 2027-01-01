@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -135,6 +136,10 @@ pub struct YareConfig {
     /// OpenVSX-compatible extension registry API endpoint for searching/downloading `.vsix` packages.
     #[serde(default = "default_openvsx_url")]
     pub openvsx_url: String,
+    /// Explicit per-extension / per-filename highlighter choices (`"ext:rs" -> "<plugin>::<engine>::<syntax>"`
+    /// or `"__none__"` when disabled) whenever multiple highlight plugins match the same file.
+    #[serde(default)]
+    pub preferred_grammars: HashMap<String, String>,
 }
 
 impl Default for YareConfig {
@@ -147,6 +152,7 @@ impl Default for YareConfig {
             disabled_plugins: Vec::new(),
             active_theme: None,
             openvsx_url: default_openvsx_url(),
+            preferred_grammars: HashMap::new(),
         }
     }
 }

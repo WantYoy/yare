@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use crate::jsonc::parse_jsonc;
 use crate::{
-    GrammarContribution, LanguageConfiguration, PluginLanguage, PluginLspConfig, PluginManifest,
-    SnippetContribution, ThemeContribution,
+    GrammarContribution, GrammarEngine, LanguageConfiguration, PluginLanguage, PluginLspConfig,
+    PluginManifest, SnippetContribution, ThemeContribution,
 };
 
 /// A VS Code color theme loaded dynamically from an installed `.vsix` extension.
@@ -473,10 +473,17 @@ fn parse_vsix_manifest_from_dir(
                     continue;
                 };
                 let language = g.get("language").and_then(Value::as_str).map(String::from);
+                let grammar_id = format!("{id}::textmate::{scope_name}");
                 grammars.push(GrammarContribution {
+                    id: grammar_id,
+                    engine: GrammarEngine::TextMate,
                     language,
-                    scope_name: scope_name.to_string(),
+                    syntax_key: scope_name.to_string(),
                     path,
+                    inline_style: false,
+                    macros: Vec::new(),
+                    file_extensions: Vec::new(),
+                    file_names: Vec::new(),
                 });
             }
         }

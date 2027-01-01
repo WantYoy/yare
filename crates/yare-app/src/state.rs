@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState};
+use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState, TextChange};
 use yare_lsp::{
     LspClient, LspCompletionItem, LspDiagnostic, LspFoldingRange, LspHover, LspLocation,
     LspSemanticToken, LspSeverity, LspTextEdit,
@@ -13,8 +13,31 @@ use yare_plugin::OpenVsxExtension;
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
 };
+use yare_syntax::{GrammarBackend, SweetLineSession};
 
 use crate::dialogs::DialogOutcome;
+
+/// Candidate syntax highlight plugin matching an open file (used for per-file conflict selection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrammarChoice {
+    pub id: String,
+    pub plugin_name: String,
+    pub engine: GrammarBackend,
+    pub syntax_key: String,
+}
+
+impl GrammarChoice {
+    pub fn engine_label(&self) -> &'static str {
+        match self.engine {
+            GrammarBackend::SweetLine => "SweetLine",
+            GrammarBackend::TextMate => "TextMate",
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        format!("{} [{}]", self.plugin_name, self.engine_label())
+    }
+}
 
 /// Maximum file size opened directly without confirmation (10 MiB).
 pub const MAX_DIRECT_OPEN_BYTES: u64 = 10 * 1024 * 1024;
@@ -149,7 +172,7 @@ pub enum DialogKind {
     OpenFile,
     OpenFolder,
     SaveAs { tab_index: usize },
-    ImportVsix,
+    ImportExtension,
 }
 
 pub struct PathPromptState {
@@ -288,10 +311,23 @@ pub struct EditorTab {
     pub source: TabSource,
     pub path: String,
     pub title: String,
-    /// Dynamic language identifier resolved solely from installed `.vsix` / external plugins.
+    /// Dynamic language identifier resolved solely from installed `.vsix` / `.yare` plugins.
     pub language_id: Option<String>,
     /// Display name for the status bar (from installed plugin or `"Plain Text"`).
     pub language_name: String,
+    /// Selected syntax grammar ID (explicitly chosen by user when 2+ plugins match this file).
+    pub active_grammar_id: Option<String>,
+    pub active_grammar_engine: Option<GrammarBackend>,
+    pub active_grammar_label: String,
+    /// All enabled syntax highlighters matching this tab's file path.
+    pub grammar_candidates: Vec<GrammarChoice>,
+    /// True when 2+ highlighters match this file and the user has not chosen one yet.
+    pub grammar_conflict_unresolved: bool,
+    /// Per-tab incremental SweetLine session when `active_grammar_engine == Some(SweetLine)`.
+    pub sweetline_session: Option<SweetLineSession>,
+    pub sweetline_viewport_dirty: bool,
+    pub sweetline_last_viewport: Option<(u32, u32)>,
+    pub pending_text_changes: Vec<TextChange>,
     pub editor: Editor,
     pub render_model: Option<EditorRenderModel>,
     pub dirty: bool,

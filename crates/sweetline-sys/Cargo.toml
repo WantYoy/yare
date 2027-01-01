@@ -1,0 +1,9 @@
+[package]
+name = "sweetline-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "sweetline_static"
+
+[build-dependencies]
+cmake = "0.1"

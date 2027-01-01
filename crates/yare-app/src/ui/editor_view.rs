@@ -79,6 +79,9 @@ pub struct EditorViewOutput {
     pub request_hover: Option<(usize, usize)>,
     pub request_definition: Option<(usize, usize)>,
     pub request_format: bool,
+    /// Set when the user clicks a choice on the inline multi-highlighter conflict banner.
+    /// `Some(Some(grammar_id))` enables that plugin; `Some(None)` disables highlighting for this file type.
+    pub select_grammar: Option<Option<String>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,6 +109,7 @@ pub fn show_editor_view(
         request_hover: None,
         request_definition: None,
         request_format: false,
+        select_grammar: None,
     };
 
     let ctx = ui.ctx().clone();
@@ -130,6 +134,12 @@ pub fn show_editor_view(
             }
         }
         BreadcrumbFoldAction::None => {}
+    }
+
+    // Inline multi-highlighter conflict banner: when 2+ enabled plugins provide syntax highlighting
+    // for this file and the user has not chosen one yet, let the user pick with 1 click!
+    if tab.grammar_conflict_unresolved && tab.grammar_candidates.len() >= 2 {
+        show_highlighter_conflict_banner(ui, tab, &mut output);
     }
 
     // Floating Find / Replace bar inside top-right of the editor area
@@ -1175,6 +1185,66 @@ fn show_breadcrumb_bar(
     fold_action
 }
 
+fn show_highlighter_conflict_banner(
+    ui: &mut egui::Ui,
+    tab: &EditorTab,
+    output: &mut EditorViewOutput,
+) {
+    let t = theme::current();
+    egui::Frame::new()
+        .fill(t.bg_elevated)
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .stroke(Stroke::new(1.0, t.accent_amber))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ {} highlight plugins match this file — choose one:",
+                        tab.grammar_candidates.len()
+                    ))
+                    .size(11.5)
+                    .color(t.accent_amber),
+                );
+                for cand in &tab.grammar_candidates {
+                    let is_sl = cand.engine == yare_syntax::GrammarBackend::SweetLine;
+                    let fill = if is_sl { t.accent_remote } else { t.accent_blue };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(cand.display_label())
+                                    .size(11.0)
+                                    .color(t.text_bright),
+                            )
+                            .fill(fill),
+                        )
+                        .on_hover_text(format!(
+                            "Enable `{}` ({}) for this file type",
+                            cand.plugin_name, cand.syntax_key
+                        ))
+                        .clicked()
+                    {
+                        output.select_grammar = Some(Some(cand.id.clone()));
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Plain Text")
+                                .size(11.0)
+                                .color(t.text_secondary),
+                        )
+                        .fill(t.bg_chrome),
+                    )
+                    .on_hover_text("Disable syntax highlighting for this file type")
+                    .clicked()
+                {
+                    output.select_grammar = Some(None);
+                }
+            });
+        });
+}
+
 fn show_find_bar(
     ui: &mut egui::Ui,
     tab: &mut EditorTab,
@@ -1303,6 +1373,8 @@ fn show_find_bar(
                             tab.dirty = true;
                             tab.needs_highlight = true;
                             tab.last_edit_at = Some(Instant::now());
+                            tab.pending_text_changes
+                                .extend(res.text_changes.iter().cloned());
                         }
                         find_bar.last_state = tab.editor.search_state().ok();
                         tab.render_model = None;
@@ -1317,6 +1389,8 @@ fn show_find_bar(
                             tab.dirty = true;
                             tab.needs_highlight = true;
                             tab.last_edit_at = Some(Instant::now());
+                            tab.pending_text_changes
+                                .extend(res.text_changes.iter().cloned());
                         }
                         find_bar.last_state = tab.editor.search_state().ok();
                         tab.render_model = None;
@@ -1580,6 +1654,7 @@ fn apply_action_result(
         tab.last_edit_at = Some(Instant::now());
         tab.lsp_dirty_sync = true;
         tab.last_lsp_edit_at = Some(Instant::now());
+        tab.pending_text_changes.extend(res.text_changes.iter().cloned());
     }
     if res.animation_flags != 0 {
         let delay = res.next_animation_delay_ms.max(16) as u64;
@@ -1639,6 +1714,15 @@ mod tests {
             title: "test.rs".to_string(),
             language_id: None,
             language_name: "Plain Text".to_string(),
+            active_grammar_id: None,
+            active_grammar_engine: None,
+            active_grammar_label: String::new(),
+            grammar_candidates: Vec::new(),
+            grammar_conflict_unresolved: false,
+            sweetline_session: None,
+            sweetline_viewport_dirty: false,
+            sweetline_last_viewport: None,
+            pending_text_changes: Vec::new(),
             editor,
             render_model: None,
             dirty: false,

@@ -4999,6 +4999,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sweetline"
+version = "0.1.0"
+dependencies = [
+ "sweetline-sys",
+ "thiserror 2.0.28",
+]
+
+[[package]]
+name = "sweetline-sys"
+version = "0.1.0"
+dependencies = [
+ "cmake",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6671,6 +6686,7 @@ dependencies = [
  "plist",
  "serde_json",
  "sweeteditor",
+ "sweetline",
  "syntect",
  "tracing",
 ]

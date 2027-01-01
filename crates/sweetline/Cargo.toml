@@ -1,0 +1,9 @@
+[package]
+name = "sweetline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sweetline-sys = { path = "../sweetline-sys" }
+thiserror.workspace = true

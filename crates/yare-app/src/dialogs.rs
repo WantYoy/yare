@@ -50,10 +50,10 @@ pub fn pick_save_file(start_dir: Option<&Path>, suggested_name: &str) -> DialogO
 }
 
 #[cfg(windows)]
-pub fn pick_vsix_file(start_dir: Option<&Path>) -> DialogOutcome {
+pub fn pick_extension_file(start_dir: Option<&Path>) -> DialogOutcome {
     let mut dlg = rfd::FileDialog::new()
-        .set_title("Import VS Code Extension (.vsix)")
-        .add_filter("VS Code Extension (*.vsix)", &["vsix"]);
+        .set_title("Import Extension Package (.yare / .vsix)")
+        .add_filter("yare / VS Code Extension (*.yare, *.vsix)", &["yare", "vsix"]);
     if let Some(dir) = start_dir.filter(|p| p.is_dir()) {
         dlg = dlg.set_directory(dir);
     }
@@ -158,11 +158,11 @@ pub fn pick_save_file(start_dir: Option<&Path>, suggested_name: &str) -> DialogO
 }
 
 #[cfg(not(windows))]
-pub fn pick_vsix_file(start_dir: Option<&Path>) -> DialogOutcome {
+pub fn pick_extension_file(start_dir: Option<&Path>) -> DialogOutcome {
     let mut z_args = vec![
         "--file-selection".to_string(),
-        "--title=Import VS Code Extension (.vsix)".to_string(),
-        "--file-filter=VS Code Extension (*.vsix) | *.vsix".to_string(),
+        "--title=Import Extension Package (.yare / .vsix)".to_string(),
+        "--file-filter=Extension Packages (*.yare, *.vsix) | *.yare *.vsix".to_string(),
     ];
     if let Some(dir) = start_dir.filter(|p| p.is_dir()) {
         z_args.push(format!("--filename={}/", dir.display()));
@@ -180,7 +180,7 @@ pub fn pick_vsix_file(start_dir: Option<&Path>) -> DialogOutcome {
         &[
             "--getopenfilename".to_string(),
             k_start,
-            "*.vsix|VS Code Extension".to_string(),
+            "*.yare *.vsix|Extension Package".to_string(),
         ],
     ) {
         return res;
