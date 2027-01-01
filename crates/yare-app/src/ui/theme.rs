@@ -30,6 +30,7 @@ pub struct UiTheme {
     pub border_strong: Color32,
 
     pub text_bright: Color32,
+    pub text_on_accent: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
@@ -83,85 +84,87 @@ impl Default for UiTheme {
 }
 
 impl UiTheme {
-    /// Minimal unbranded neutral dark base used only when no `.vsix` theme is active.
+    /// Minimal unbranded pure-black base used only when no external `.yare` / `.vsix` theme is active.
     pub const fn default_neutral() -> Self {
         Self {
             is_light: false,
-            bg_chrome: Color32::from_rgb(0x18, 0x18, 0x18),
-            bg_sidebar: Color32::from_rgb(0x18, 0x18, 0x18),
-            bg_editor: Color32::from_rgb(0x1F, 0x1F, 0x1F),
-            bg_gutter: Color32::from_rgb(0x1F, 0x1F, 0x1F),
-            bg_terminal: Color32::from_rgb(0x1F, 0x1F, 0x1F),
-            bg_elevated: Color32::from_rgb(0x25, 0x25, 0x26),
-            bg_input: Color32::from_rgb(0x31, 0x31, 0x31),
-            bg_hover: Color32::from_rgb(0x2A, 0x2D, 0x2E),
-            bg_current_line: Color32::from_rgb(0x28, 0x28, 0x28),
-            bg_list_active: Color32::from_rgb(0x04, 0x39, 0x5E),
-            bg_tab_inactive: Color32::from_rgb(0x18, 0x18, 0x18),
-            border_subtle: Color32::from_rgb(0x2B, 0x2B, 0x2B),
-            border_strong: Color32::from_rgb(0x3C, 0x3C, 0x3C),
+            bg_chrome: Color32::from_rgb(0x00, 0x00, 0x00),
+            bg_sidebar: Color32::from_rgb(0x00, 0x00, 0x00),
+            bg_editor: Color32::from_rgb(0x00, 0x00, 0x00),
+            bg_gutter: Color32::from_rgb(0x00, 0x00, 0x00),
+            bg_terminal: Color32::from_rgb(0x00, 0x00, 0x00),
+            bg_elevated: Color32::from_rgb(0x07, 0x09, 0x0D),
+            bg_input: Color32::from_rgb(0x0B, 0x0E, 0x14),
+            bg_hover: Color32::from_rgb(0x11, 0x15, 0x1C),
+            bg_current_line: Color32::from_rgb(0x0A, 0x0D, 0x12),
+            bg_list_active: Color32::from_rgb(0x13, 0x29, 0x44),
+            bg_tab_inactive: Color32::from_rgb(0x00, 0x00, 0x00),
+            border_subtle: Color32::from_rgb(0x1C, 0x1F, 0x26),
+            border_strong: Color32::from_rgb(0x26, 0x2B, 0x36),
             text_bright: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            text_primary: Color32::from_rgb(0xCC, 0xCC, 0xCC),
-            text_secondary: Color32::from_rgb(0x9D, 0x9D, 0x9D),
-            text_muted: Color32::from_rgb(0x6E, 0x76, 0x81),
-            accent_blue: Color32::from_rgb(0x00, 0x78, 0xD4),
-            accent_focus: Color32::from_rgb(0x00, 0x7F, 0xD4),
-            accent_remote: Color32::from_rgb(0x16, 0x82, 0x5D),
-            accent_green: Color32::from_rgb(0x89, 0xD1, 0x85),
-            accent_amber: Color32::from_rgb(0xE2, 0xC0, 0x8D),
-            accent_red: Color32::from_rgb(0xF1, 0x4C, 0x4C),
-            accent_cyan: Color32::from_rgb(0x4E, 0xC9, 0xB0),
-            editor_foreground: Color32::from_rgb(0xD4, 0xD4, 0xD4),
-            editor_selection_bg: argb(0xA0, 0x26, 0x4F, 0x78),
-            editor_caret: Color32::from_rgb(0x00, 0x78, 0xD4),
-            editor_line_number: Color32::from_rgb(0x6E, 0x76, 0x81),
-            editor_line_number_active: Color32::from_rgb(0xCC, 0xCC, 0xCC),
+            text_on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            text_primary: Color32::from_rgb(0xD8, 0xDE, 0xE9),
+            text_secondary: Color32::from_rgb(0x8B, 0x94, 0xA3),
+            text_muted: Color32::from_rgb(0x4B, 0x53, 0x63),
+            accent_blue: Color32::from_rgb(0x2F, 0x81, 0xF7),
+            accent_focus: Color32::from_rgb(0x3B, 0x8E, 0xEA),
+            accent_remote: Color32::from_rgb(0x13, 0x7A, 0x55),
+            accent_green: Color32::from_rgb(0x63, 0xD4, 0x71),
+            accent_amber: Color32::from_rgb(0xF2, 0xB8, 0x4B),
+            accent_red: Color32::from_rgb(0xFF, 0x6B, 0x6B),
+            accent_cyan: Color32::from_rgb(0x56, 0xD4, 0xDD),
+            editor_foreground: Color32::from_rgb(0xE6, 0xEA, 0xF0),
+            editor_selection_bg: argb(0xB8, 0x1D, 0x42, 0x73),
+            editor_caret: Color32::from_rgb(0x58, 0xA6, 0xFF),
+            editor_line_number: Color32::from_rgb(0x4B, 0x53, 0x63),
+            editor_line_number_active: Color32::from_rgb(0xC8, 0xD0, 0xDC),
             scrollbar_track: Color32::TRANSPARENT,
-            scrollbar_thumb: rgba_const(0x79, 0x79, 0x79, 0x58),
-            scrollbar_thumb_hover: rgba_const(0x79, 0x79, 0x79, 0x90),
-            scrollbar_thumb_active: rgba_const(0xBF, 0xBF, 0xBF, 0x80),
-            terminal_selection_bg: rgba_const(0x26, 0x4F, 0x78, 0xB8),
+            scrollbar_thumb: rgba_const(0x6E, 0x76, 0x81, 0x48),
+            scrollbar_thumb_hover: rgba_const(0x8B, 0x94, 0x9E, 0x80),
+            scrollbar_thumb_active: rgba_const(0xB1, 0xBA, 0xC4, 0x99),
+            terminal_selection_bg: rgba_const(0x1D, 0x42, 0x73, 0xB8),
         }
     }
 
-    /// Minimal neutral light base used as fallback for omitted keys in light `.vsix` themes (`uiTheme == "vs"`).
+    /// Minimal neutral light base used as fallback for omitted keys in light themes (`uiTheme == "vs"`).
     const fn default_light_base() -> Self {
         Self {
             is_light: true,
-            bg_chrome: Color32::from_rgb(0xF3, 0xF3, 0xF3),
-            bg_sidebar: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+            bg_chrome: Color32::from_rgb(0xF0, 0xF3, 0xF7),
+            bg_sidebar: Color32::from_rgb(0xF6, 0xF8, 0xFA),
             bg_editor: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             bg_gutter: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             bg_terminal: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_elevated: Color32::from_rgb(0xF8, 0xF8, 0xF8),
+            bg_elevated: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            bg_hover: Color32::from_rgb(0xE8, 0xE8, 0xE8),
-            bg_current_line: Color32::from_rgb(0xF0, 0xF0, 0xF0),
-            bg_list_active: Color32::from_rgb(0x00, 0x60, 0xC0),
-            bg_tab_inactive: Color32::from_rgb(0xEC, 0xEC, 0xEC),
-            border_subtle: Color32::from_rgb(0xE0, 0xE0, 0xE0),
-            border_strong: Color32::from_rgb(0xC8, 0xC8, 0xC8),
+            bg_hover: Color32::from_rgb(0xE9, 0xEE, 0xF4),
+            bg_current_line: Color32::from_rgb(0xF3, 0xF7, 0xFC),
+            bg_list_active: Color32::from_rgb(0xDC, 0xEB, 0xFA),
+            bg_tab_inactive: Color32::from_rgb(0xEE, 0xF2, 0xF6),
+            border_subtle: Color32::from_rgb(0xDF, 0xE5, 0xEC),
+            border_strong: Color32::from_rgb(0xC8, 0xD1, 0xDC),
             text_bright: Color32::from_rgb(0x11, 0x11, 0x11),
-            text_primary: Color32::from_rgb(0x33, 0x33, 0x33),
-            text_secondary: Color32::from_rgb(0x61, 0x61, 0x61),
-            text_muted: Color32::from_rgb(0x88, 0x88, 0x88),
-            accent_blue: Color32::from_rgb(0x00, 0x66, 0xB8),
-            accent_focus: Color32::from_rgb(0x00, 0x7A, 0xCC),
-            accent_remote: Color32::from_rgb(0x16, 0x82, 0x5D),
-            accent_green: Color32::from_rgb(0x22, 0x86, 0x3A),
-            accent_amber: Color32::from_rgb(0xB0, 0x72, 0x19),
-            accent_red: Color32::from_rgb(0xD3, 0x2F, 0x2F),
-            accent_cyan: Color32::from_rgb(0x00, 0x7C, 0x89),
-            editor_foreground: Color32::from_rgb(0x1F, 0x1F, 0x1F),
-            editor_selection_bg: argb(0x70, 0xAD, 0xD6, 0xFF),
-            editor_caret: Color32::from_rgb(0x00, 0x00, 0x00),
-            editor_line_number: Color32::from_rgb(0x6E, 0x76, 0x81),
-            editor_line_number_active: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+            text_on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            text_primary: Color32::from_rgb(0x24, 0x29, 0x2F),
+            text_secondary: Color32::from_rgb(0x57, 0x60, 0x6A),
+            text_muted: Color32::from_rgb(0x8C, 0x95, 0x9F),
+            accent_blue: Color32::from_rgb(0x09, 0x69, 0xDA),
+            accent_focus: Color32::from_rgb(0x09, 0x69, 0xDA),
+            accent_remote: Color32::from_rgb(0x11, 0x7A, 0x54),
+            accent_green: Color32::from_rgb(0x1A, 0x7F, 0x37),
+            accent_amber: Color32::from_rgb(0x9A, 0x67, 0x00),
+            accent_red: Color32::from_rgb(0xCF, 0x22, 0x2E),
+            accent_cyan: Color32::from_rgb(0x0B, 0x72, 0x85),
+            editor_foreground: Color32::from_rgb(0x14, 0x18, 0x1F),
+            editor_selection_bg: argb(0x80, 0x9C, 0xD0, 0xFF),
+            editor_caret: Color32::from_rgb(0x09, 0x69, 0xDA),
+            editor_line_number: Color32::from_rgb(0x8C, 0x95, 0x9F),
+            editor_line_number_active: Color32::from_rgb(0x1F, 0x23, 0x28),
             scrollbar_track: Color32::TRANSPARENT,
-            scrollbar_thumb: rgba_const(0x64, 0x64, 0x64, 0x58),
-            scrollbar_thumb_hover: rgba_const(0x64, 0x64, 0x64, 0x88),
-            scrollbar_thumb_active: rgba_const(0x40, 0x40, 0x40, 0xA0),
-            terminal_selection_bg: rgba_const(0xAD, 0xD6, 0xFF, 0xB0),
+            scrollbar_thumb: rgba_const(0x6E, 0x77, 0x81, 0x44),
+            scrollbar_thumb_hover: rgba_const(0x57, 0x60, 0x6A, 0x78),
+            scrollbar_thumb_active: rgba_const(0x42, 0x4A, 0x53, 0x99),
+            terminal_selection_bg: rgba_const(0x9C, 0xD0, 0xFF, 0x90),
         }
     }
 
@@ -354,7 +357,10 @@ impl UiTheme {
         ) {
             t.accent_amber = c;
         }
-        if let Some(c) = pick_opaque(&["terminal.ansiGreen"], t.bg_editor) {
+        if let Some(c) = pick_opaque(
+            &["gitDecoration.addedResourceForeground", "terminal.ansiGreen"],
+            t.bg_editor,
+        ) {
             t.accent_green = c;
         }
         if let Some(c) = pick_opaque(&["terminal.ansiCyan"], t.bg_editor) {
@@ -631,6 +637,7 @@ pub fn bg_list_active() -> Color32 { current().bg_list_active }
 pub fn border_subtle() -> Color32 { current().border_subtle }
 pub fn border_strong() -> Color32 { current().border_strong }
 pub fn text_bright() -> Color32 { current().text_bright }
+pub fn text_on_accent() -> Color32 { current().text_on_accent }
 pub fn text_primary() -> Color32 { current().text_primary }
 pub fn text_secondary() -> Color32 { current().text_secondary }
 pub fn text_muted() -> Color32 { current().text_muted }

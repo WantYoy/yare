@@ -53,7 +53,7 @@ pub fn show_top_bar(
             egui::Align2::CENTER_CENTER,
             "Y",
             egui::FontId::proportional(12.5),
-            theme::text_bright(),
+            theme::text_on_accent(),
         );
         ui.add_space(4.0);
 

@@ -81,10 +81,10 @@ jobs:
           name: yare-linux-relay-and-agents
           path: dist-linux/*
 
-      - name: Upload External SweetLine .yare Plugins
+      - name: Upload External .yare Plugins (Themes + SweetLine Languages)
         uses: actions/upload-artifact@v7
         with:
-          name: yare-sweetline-plugins
+          name: yare-external-plugins
           path: plugins/dist/*.yare
 
   windows-build-and-package:
@@ -116,6 +116,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\yare.exe dist\yare-portable-x86_64.exe
           Copy-Item target\release\yare-agent.exe dist\yare-agent-windows-x86_64.exe
+
+          # Unpack external official theme package (`yare-theme.yare`) into installer staging dir
+          if (Test-Path dist\bundled-plugins) { Remove-Item -Recurse -Force dist\bundled-plugins }
+          New-Item -ItemType Directory -Force -Path dist\bundled-plugins\yare.theme | Out-Null
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory(
+            (Resolve-Path plugins\dist\yare-theme.yare).Path,
+            (Resolve-Path dist\bundled-plugins\yare.theme).Path
+          )
 
           $makensis = Get-Command makensis -ErrorAction SilentlyContinue
           if (-not $makensis) {

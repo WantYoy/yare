@@ -121,8 +121,14 @@ impl YareApp {
         let config = load_config();
         let ssh_config_hosts = load_ssh_config_hosts();
         let plugins_dir = PluginRegistry::user_plugins_dir().ok();
+        let app_plugins_dir = PluginRegistry::app_plugins_dir();
         let disabled_set: HashSet<String> = config.disabled_plugins.iter().cloned().collect();
-        let plugins = PluginRegistry::discover(plugins_dir.as_deref(), &[], &disabled_set);
+        let plugins = PluginRegistry::discover_all(
+            plugins_dir.as_deref(),
+            &[],
+            app_plugins_dir.as_deref(),
+            &disabled_set,
+        );
 
         let mut connect_modal = ConnectModalState::default();
         if let Some(first) = config.hosts.first().or_else(|| ssh_config_hosts.first()) {
@@ -1697,12 +1703,42 @@ impl YareApp {
         }
     }
 
+    fn default_external_theme_id(&self) -> Option<String> {
+        let themes = self.plugins.all_themes();
+        themes
+            .iter()
+            .find(|th| {
+                !th.ui_theme.eq_ignore_ascii_case("vs")
+                    && !th.ui_theme.eq_ignore_ascii_case("hc-light")
+            })
+            .or_else(|| themes.first())
+            .map(|th| th.id.clone())
+    }
+
+    fn resolved_active_theme_id(&self) -> Option<String> {
+        match self.config.active_theme.as_deref() {
+            Some("") => None,
+            Some(id) => {
+                if self
+                    .plugins
+                    .all_themes()
+                    .iter()
+                    .any(|th| th.id == id || th.label.eq_ignore_ascii_case(id))
+                {
+                    Some(id.to_string())
+                } else {
+                    self.default_external_theme_id()
+                }
+            }
+            None => self.default_external_theme_id(),
+        }
+    }
+
     fn sync_syntax_and_theme(&mut self) {
-        // 1. Apply active external color theme (or minimal neutral default) FIRST so SweetLine
+        // 1. Apply active external color theme (or minimal pure-black fallback) FIRST so SweetLine
         //    style name registration binds directly to the active theme's `TokenPalette`.
         let loaded_theme = self
-            .config
-            .active_theme
+            .resolved_active_theme_id()
             .as_deref()
             .and_then(|id| self.plugins.load_theme(id));
 
@@ -1944,7 +1980,13 @@ impl YareApp {
                     .join("plugins"),
             );
         }
-        self.plugins = PluginRegistry::discover(self.plugins_dir.as_deref(), &ws_dirs, &disabled);
+        let app_plugins_dir = PluginRegistry::app_plugins_dir();
+        self.plugins = PluginRegistry::discover_all(
+            self.plugins_dir.as_deref(),
+            &ws_dirs,
+            app_plugins_dir.as_deref(),
+            &disabled,
+        );
         self.sync_syntax_and_theme();
 
         // Shut down any running LSP servers whose owning plugin was disabled or uninstalled
@@ -2181,7 +2223,9 @@ impl YareApp {
                             .map(|th| th.label)
                     })
                     .unwrap_or_else(|| "Minimal Default".to_string());
-                self.config.active_theme = theme_id;
+                // Persist empty string when user explicitly disables external themes so first-run
+                // auto-selection does not override an intentional switch back to Minimal Default.
+                self.config.active_theme = Some(theme_id.unwrap_or_default());
                 let _ = save_config(&self.config);
                 self.sync_syntax_and_theme();
                 self.show_toast(format!("Applied theme: {label}"), false);
@@ -3212,7 +3256,7 @@ impl YareApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Save").color(theme::text_bright()))
+                            egui::Button::new(RichText::new("Save").color(theme::text_on_accent()))
                                 .fill(theme::accent_blue()),
                         )
                         .clicked()
@@ -3287,7 +3331,7 @@ impl YareApp {
                     if (ui
                         .add(
                             egui::Button::new(
-                                RichText::new(action_label).color(theme::text_bright()),
+                                RichText::new(action_label).color(theme::text_on_accent()),
                             )
                             .fill(theme::accent_blue()),
                         )
@@ -3325,6 +3369,7 @@ impl YareApp {
         }
         let mut open = self.settings_open;
         let available_themes = self.plugins.all_themes();
+        let active_theme_id = self.resolved_active_theme_id();
         let mut theme_changed_to: Option<Option<String>> = None;
         let mut save_registry_url = false;
 
@@ -3340,9 +3385,7 @@ impl YareApp {
                     .spacing([14.0, 8.0])
                     .show(ui, |ui| {
                         ui.label("Color Theme:");
-                        let current_theme_label = self
-                            .config
-                            .active_theme
+                        let current_theme_label = active_theme_id
                             .as_deref()
                             .and_then(|id| {
                                 available_themes
@@ -3357,7 +3400,7 @@ impl YareApp {
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(
-                                        self.config.active_theme.is_none(),
+                                        active_theme_id.is_none(),
                                         "Minimal Default",
                                     )
                                     .clicked()
@@ -3366,7 +3409,7 @@ impl YareApp {
                                 }
                                 for th in &available_themes {
                                     let selected =
-                                        self.config.active_theme.as_deref() == Some(th.id.as_str());
+                                        active_theme_id.as_deref() == Some(th.id.as_str());
                                     if ui.selectable_label(selected, &th.label).clicked() {
                                         theme_changed_to = Some(Some(th.id.clone()));
                                     }
@@ -3437,7 +3480,7 @@ impl YareApp {
         self.settings_open = open;
 
         if let Some(next_theme) = theme_changed_to {
-            self.config.active_theme = next_theme;
+            self.config.active_theme = Some(next_theme.unwrap_or_default());
             let _ = save_config(&self.config);
             self.sync_syntax_and_theme();
         }
@@ -3470,7 +3513,7 @@ impl YareApp {
             let badge_btn = egui::Button::new(
                 RichText::new(badge_text)
                     .size(11.5)
-                    .color(theme::text_bright()),
+                    .color(theme::text_on_accent()),
             )
             .fill(badge_fill)
             .stroke(Stroke::NONE)
@@ -3548,6 +3591,82 @@ impl YareApp {
                     .clicked()
                 {
                     self.settings_open = !self.settings_open;
+                }
+
+                // 1-click Color Theme switcher in Status Bar (lists all external .yare / .vsix themes)
+                let status_themes = self.plugins.all_themes();
+                let active_theme_id = self.resolved_active_theme_id();
+                let mut status_select_theme: Option<Option<String>> = None;
+                if !status_themes.is_empty() {
+                    let active_label = active_theme_id
+                        .as_deref()
+                        .and_then(|id| {
+                            status_themes
+                                .iter()
+                                .find(|th| th.id == id)
+                                .map(|th| th.label.as_str())
+                        })
+                        .unwrap_or("Minimal Default");
+                    let icon = if theme::current().is_light { "☀" } else { "◑" };
+                    ui.menu_button(
+                        RichText::new(format!("{icon} {active_label}"))
+                            .size(11.5)
+                            .color(theme::text_secondary()),
+                        |ui| {
+                            ui.set_min_width(180.0);
+                            ui.label(
+                                RichText::new("Color Theme")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(theme::text_secondary()),
+                            );
+                            ui.separator();
+                            for th in &status_themes {
+                                let selected = active_theme_id.as_deref() == Some(th.id.as_str());
+                                let th_icon = if th.ui_theme.eq_ignore_ascii_case("vs")
+                                    || th.ui_theme.eq_ignore_ascii_case("hc-light")
+                                {
+                                    "☀"
+                                } else {
+                                    "◑"
+                                };
+                                let mark = if selected { "✓" } else { "  " };
+                                if ui
+                                    .button(
+                                        RichText::new(format!("{mark} {th_icon} {}", th.label))
+                                            .size(12.0)
+                                            .color(if selected {
+                                                theme::text_bright()
+                                            } else {
+                                                theme::text_primary()
+                                            }),
+                                    )
+                                    .clicked()
+                                {
+                                    status_select_theme = Some(Some(th.id.clone()));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            let min_mark = if active_theme_id.is_none() { "✓" } else { "  " };
+                            if ui
+                                .button(
+                                    RichText::new(format!("{min_mark} Minimal Default"))
+                                        .size(12.0)
+                                        .color(theme::text_secondary()),
+                                )
+                                .clicked()
+                            {
+                                status_select_theme = Some(None);
+                                ui.close();
+                            }
+                        },
+                    );
+                }
+                if let Some(next_theme) = status_select_theme {
+                    self.config.active_theme = Some(next_theme.unwrap_or_default());
+                    let _ = save_config(&self.config);
+                    self.sync_syntax_and_theme();
                 }
 
                 let mut status_select_grammar: Option<(usize, Option<String>)> = None;
@@ -4013,7 +4132,7 @@ impl eframe::App for YareApp {
                     SidebarView::Plugins => {
                         let runtime_status = self.collect_plugin_runtime_status();
                         let remote_connected = self.connection_info.is_some();
-                        let active_theme_id = self.config.active_theme.clone();
+                        let active_theme_id = self.resolved_active_theme_id();
                         if let Some(act) = show_plugins_panel(
                             ui,
                             &self.plugins,

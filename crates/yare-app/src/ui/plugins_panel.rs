@@ -194,7 +194,7 @@ pub fn show_plugins_panel(
                 .add_sized(
                     Vec2::new(half_w, 21.0),
                     egui::Button::new(RichText::new("OpenVSX").size(11.0).color(if ovsx_active {
-                        t.text_bright
+                        t.text_on_accent
                     } else {
                         t.text_secondary
                     }))
@@ -374,7 +374,7 @@ fn show_installed_tab(
                                     egui::Button::new(
                                         RichText::new("Browse OpenVSX Store")
                                             .size(11.5)
-                                            .color(t.text_bright),
+                                            .color(t.text_on_accent),
                                     )
                                     .fill(t.accent_blue),
                                 )
@@ -440,7 +440,7 @@ fn show_openvsx_tab(
             let go = ui
                 .add_enabled(
                     !form.openvsx_loading,
-                    egui::Button::new(RichText::new("Go").size(11.0).color(t.text_bright))
+                    egui::Button::new(RichText::new("Go").size(11.0).color(t.text_on_accent))
                         .fill(t.accent_blue),
                 )
                 .clicked();
@@ -592,7 +592,7 @@ fn show_openvsx_tab(
                                         egui::Button::new(
                                             RichText::new("Install")
                                                 .size(10.5)
-                                                .color(t.text_bright),
+                                                .color(t.text_on_accent),
                                         )
                                         .min_size(Vec2::new(46.0, 18.0))
                                         .fill(t.accent_blue),
@@ -747,7 +747,7 @@ fn show_custom_plugin_form(
                         egui::Button::new(
                             RichText::new("Save & Install")
                                 .size(11.5)
-                                .color(t.text_bright),
+                                .color(t.text_on_accent),
                         )
                         .fill(t.accent_blue),
                     )
@@ -841,7 +841,7 @@ fn show_installed_plugin_card(
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if plugin.source == PluginSource::UserDir
+                    if matches!(plugin.source, PluginSource::UserDir | PluginSource::AppDir)
                         && ui
                             .add(
                                 egui::Button::new(
@@ -913,6 +913,8 @@ fn show_installed_plugin_card(
 
                 if plugin.source == PluginSource::WorkspaceDir {
                     ui.label(RichText::new("WS").size(9.5).color(t.text_muted));
+                } else if plugin.source == PluginSource::AppDir {
+                    ui.label(RichText::new("APP").size(9.5).color(t.text_muted));
                 }
 
                 if !plugin.manifest.themes.is_empty() {
@@ -1052,7 +1054,9 @@ fn show_installed_plugin_card(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(btn_text).size(10.0).color(t.text_bright),
+                                        RichText::new(btn_text)
+                                            .size(10.0)
+                                            .color(t.text_on_accent),
                                     )
                                     .fill(btn_fill),
                                 )
@@ -1175,7 +1179,7 @@ fn show_installed_plugin_card(
                         t.bg_chrome
                     };
                     let txt_color = if is_failed {
-                        t.text_bright
+                        t.text_on_accent
                     } else {
                         t.accent_cyan
                     };
@@ -1230,7 +1234,7 @@ fn show_installed_plugin_card(
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Save LSP").size(10.5).color(t.text_bright),
+                                RichText::new("Save LSP").size(10.5).color(t.text_on_accent),
                             )
                             .fill(t.accent_blue),
                         )

@@ -168,7 +168,7 @@ pub fn show_file_tree(
         if ui
             .add_sized(
                 Vec2::new(btn_w, 28.0),
-                egui::Button::new(RichText::new("Open Folder").color(theme::text_bright()))
+                egui::Button::new(RichText::new("Open Folder").color(theme::text_on_accent()))
                     .fill(theme::accent_blue()),
             )
             .clicked()
@@ -210,7 +210,7 @@ pub fn show_file_tree(
                 .add_sized(
                     Vec2::new(btn_w, 28.0),
                     egui::Button::new(
-                        RichText::new("Connect Remote Host").color(theme::text_bright()),
+                        RichText::new("Connect Remote Host").color(theme::text_on_accent()),
                     )
                     .fill(theme::accent_remote()),
                 )

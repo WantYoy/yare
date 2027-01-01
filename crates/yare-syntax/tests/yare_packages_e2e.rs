@@ -2,8 +2,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use yare_plugin::{GrammarEngine, PluginRegistry, install_extension_file};
-use yare_syntax::{ExternalGrammarSpec, GrammarBackend, SyntaxEngine, TokenPalette};
+use yare_plugin::{GrammarEngine, PluginRegistry, PluginSource, install_extension_file};
+use yare_syntax::{
+    ExternalGrammarSpec, GrammarBackend, SyntaxEngine, TokenColorRuleInput, TokenPalette,
+};
 
 fn dist_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -303,4 +305,113 @@ class Uninstalled {}
     );
 
     let _ = fs::remove_dir_all(&plugins_dir);
+}
+
+#[test]
+fn external_yare_theme_package_provides_pure_black_dark_and_light_for_sweetline() {
+    let app_plugins = fresh_temp_dir("yare-theme-app");
+    let user_plugins = fresh_temp_dir("yare-theme-user");
+
+    install_extension_file(&app_plugins, &dist_dir().join("yare-theme.yare"))
+        .expect("install yare-theme.yare");
+    install_extension_file(&user_plugins, &dist_dir().join("yare-sweetline-rust.yare"))
+        .expect("install rust.yare");
+
+    let reg = PluginRegistry::discover_all(
+        Some(&user_plugins),
+        &[],
+        Some(&app_plugins),
+        &HashSet::new(),
+    );
+    assert!(reg.load_errors().is_empty(), "{:?}", reg.load_errors());
+    assert_eq!(reg.plugins().len(), 2);
+
+    let theme_plugin = reg.get_plugin("yare.theme").expect("yare.theme loaded");
+    assert_eq!(theme_plugin.source, PluginSource::AppDir);
+
+    let themes = reg.all_themes();
+    assert_eq!(themes.len(), 2);
+    let dark = reg
+        .load_theme("yare.theme::Yare Dark")
+        .expect("load Yare Dark");
+    let light = reg
+        .load_theme("yare.theme::Yare Light")
+        .expect("load Yare Light");
+
+    assert_eq!(dark.ui_theme, "vs-dark");
+    assert_eq!(
+        dark.colors.get("editor.background").map(String::as_str),
+        Some("#000000")
+    );
+    assert_eq!(
+        dark.colors.get("sideBar.background").map(String::as_str),
+        Some("#000000")
+    );
+    assert_eq!(
+        dark.colors.get("terminal.background").map(String::as_str),
+        Some("#000000")
+    );
+
+    assert_eq!(light.ui_theme, "vs");
+    assert_eq!(
+        light.colors.get("editor.background").map(String::as_str),
+        Some("#FFFFFF")
+    );
+
+    // Compile SweetLine Rust against BOTH Yare Dark & Yare Light palettes and verify every
+    // token class maps cleanly with zero deprecated-strikethrough collisions.
+    let rust_sample = "pub fn main() {\n    let s = \"hi\";\n    // ok\n}\n";
+    let rust_gid = reg.matching_grammars_for_path("src/main.rs")[0].id.clone();
+
+    for theme in [&dark, &light] {
+        let rules: Vec<TokenColorRuleInput> = theme
+            .token_colors
+            .iter()
+            .map(|r| TokenColorRuleInput {
+                scopes: r.scopes.clone(),
+                foreground: r.foreground.clone(),
+                background: r.background.clone(),
+                font_style: r.font_style.clone(),
+            })
+            .collect();
+        let palette = TokenPalette::from_vscode_rules(&rules);
+        let mut engine = SyntaxEngine::new();
+        let warnings = engine.rebuild(&to_syntax_specs(&reg), &palette);
+        assert!(warnings.is_empty(), "{}: {warnings:?}", theme.label);
+
+        let spans = engine.highlight_with_grammar(&rust_gid, rust_sample, &palette);
+        let seen: HashSet<u32> = spans
+            .iter()
+            .flat_map(|(_, row)| row.iter().map(|s| s.style_id))
+            .collect();
+        assert!(
+            !seen.contains(&palette.deprecated_style_id()),
+            "{}: emitted deprecated/strikethrough ID",
+            theme.label
+        );
+        for style_name in ["keyword", "method", "string", "comment", "punctuation"] {
+            let sid = palette
+                .style_id_for_sweetline_style(style_name)
+                .unwrap_or_else(|| panic!("{}: missing `{style_name}` rule", theme.label));
+            assert!(
+                seen.contains(&sid),
+                "{}: missing `{style_name}` token in {spans:?}",
+                theme.label
+            );
+        }
+    }
+
+    // Disabling `yare.theme` cleanly removes both themes
+    let mut disabled = HashSet::new();
+    disabled.insert("yare.theme".to_string());
+    let disabled_reg = PluginRegistry::discover_all(
+        Some(&user_plugins),
+        &[],
+        Some(&app_plugins),
+        &disabled,
+    );
+    assert!(disabled_reg.all_themes().is_empty());
+
+    let _ = fs::remove_dir_all(&app_plugins);
+    let _ = fs::remove_dir_all(&user_plugins);
 }

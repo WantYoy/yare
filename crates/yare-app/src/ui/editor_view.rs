@@ -1214,7 +1214,7 @@ fn show_highlighter_conflict_banner(
                             egui::Button::new(
                                 RichText::new(cand.display_label())
                                     .size(11.0)
-                                    .color(t.text_bright),
+                                    .color(t.text_on_accent),
                             )
                             .fill(fill),
                         )

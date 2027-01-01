@@ -44,6 +44,11 @@ Section "yare Core (Required)" SecCore
   File "..\..\README.md"
   File "icon.ico"
 
+  ; External Yare Dark / Yare Light theme plugin (standard .yare format loaded dynamically from $INSTDIR\plugins)
+  SetOutPath "$INSTDIR\plugins\yare.theme"
+  File /r "..\..\dist\bundled-plugins\yare.theme\*.*"
+  SetOutPath "$INSTDIR"
+
   ; Start Menu shortcuts
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\icon.ico"
@@ -75,6 +80,7 @@ Section "Uninstall"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\Uninstall.exe"
+  RMDir /r "$INSTDIR\plugins"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"

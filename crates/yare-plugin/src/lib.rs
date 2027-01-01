@@ -234,6 +234,8 @@ impl PluginLspConfig {
 pub enum PluginSource {
     UserDir,
     WorkspaceDir,
+    /// External plugins directory located next to the running application executable (`<exe_dir>/plugins`).
+    AppDir,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,10 +334,29 @@ impl PluginRegistry {
         Ok(base.join("yare").join("plugins"))
     }
 
+    /// Returns `<executable_dir>/plugins` if an external plugins directory exists alongside the
+    /// running binary (standard external distribution directory; zero built-in data in kernel).
+    pub fn app_plugins_dir() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?.join("plugins");
+        dir.is_dir().then_some(dir)
+    }
+
     /// Scans user plugins dir (and any optional workspace plugin dirs) without any built-in defaults.
     pub fn discover(
         user_dir: Option<&Path>,
         workspace_dirs: &[PathBuf],
+        disabled_ids: &HashSet<String>,
+    ) -> Self {
+        Self::discover_all(user_dir, workspace_dirs, None, disabled_ids)
+    }
+
+    /// Scans workspace, user, and optional app-adjacent external plugin directories in priority order.
+    /// Workspace and user extensions always override app-directory packages with the same ID.
+    pub fn discover_all(
+        user_dir: Option<&Path>,
+        workspace_dirs: &[PathBuf],
+        app_dir: Option<&Path>,
         disabled_ids: &HashSet<String>,
     ) -> Self {
         let mut reg = Self::default();
@@ -346,6 +367,9 @@ impl PluginRegistry {
         }
         if let Some(dir) = user_dir {
             reg.scan_dir(dir, PluginSource::UserDir, disabled_ids, &mut seen_ids);
+        }
+        if let Some(dir) = app_dir {
+            reg.scan_dir(dir, PluginSource::AppDir, disabled_ids, &mut seen_ids);
         }
 
         reg.plugins.sort_by_key(|a| a.manifest.name.to_lowercase());
