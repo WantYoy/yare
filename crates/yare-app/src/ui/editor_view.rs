@@ -115,7 +115,22 @@ pub fn show_editor_view(
     let line_height = metrics.line_height();
 
     // VS Code-style slim breadcrumb strip
-    show_breadcrumb_bar(ui, tab, wrap_lines, remote_label, &mut output);
+    let mut needs_rebuild = tab.render_model.is_none();
+    match show_breadcrumb_bar(ui, tab, wrap_lines, remote_label, &mut output) {
+        BreadcrumbFoldAction::FoldAll => {
+            if let Ok(res) = tab.editor.fold_all() {
+                apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                needs_rebuild = true;
+            }
+        }
+        BreadcrumbFoldAction::UnfoldAll => {
+            if let Ok(res) = tab.editor.unfold_all() {
+                apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                needs_rebuild = true;
+            }
+        }
+        BreadcrumbFoldAction::None => {}
+    }
 
     // Floating Find / Replace bar inside top-right of the editor area
     let mut keep_cursor_comfortable = std::mem::take(&mut tab.ensure_cursor_comfort);
@@ -163,7 +178,6 @@ pub fn show_editor_view(
             );
         });
     }
-    let mut needs_rebuild = tab.render_model.is_none();
 
     // Pointer / Mouse / Wheel forwarding to SweetEditor
     let modifiers = ui.input(|i| map_modifiers(i.modifiers));
@@ -453,6 +467,41 @@ pub fn show_editor_view(
                         }
                         continue;
                     }
+                    // VS Code code folding shortcuts:
+                    // Ctrl+Shift+[ / ] -> fold / unfold current region
+                    // Ctrl+Alt+[ / ]   -> fold all / unfold all
+                    if ctrl && mods.shift && !mods.alt && key == Key::OpenBracket {
+                        let line = tab.editor.cursor_position().line.max(0) as usize;
+                        if let Ok(res) = tab.editor.fold_at(line) {
+                            apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            needs_rebuild = true;
+                            keep_cursor_comfortable = true;
+                        }
+                        continue;
+                    }
+                    if ctrl && mods.shift && !mods.alt && key == Key::CloseBracket {
+                        let line = tab.editor.cursor_position().line.max(0) as usize;
+                        if let Ok(res) = tab.editor.unfold_at(line) {
+                            apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            needs_rebuild = true;
+                            keep_cursor_comfortable = true;
+                        }
+                        continue;
+                    }
+                    if ctrl && mods.alt && key == Key::OpenBracket {
+                        if let Ok(res) = tab.editor.fold_all() {
+                            apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            needs_rebuild = true;
+                        }
+                        continue;
+                    }
+                    if ctrl && mods.alt && key == Key::CloseBracket {
+                        if let Ok(res) = tab.editor.unfold_all() {
+                            apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            needs_rebuild = true;
+                        }
+                        continue;
+                    }
 
                     if let Some(se_key) = map_special_key(key) {
                         if matches!(
@@ -709,6 +758,29 @@ fn paint_render_model(
             let top_y = run.y - ascent;
             let pos = origin + Vec2::new(run.x, top_y);
 
+            if run.run_type == VisualRunType::FoldPlaceholder {
+                let pill_w = run.width.max(22.0);
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(pos.x + 2.0, pos.y + 1.5),
+                    Vec2::new((pill_w - 4.0).max(16.0), (line_height - 3.0).max(12.0)),
+                );
+                text_painter.rect_filled(pill_rect, 3.0, theme::BG_ELEVATED);
+                text_painter.rect_stroke(
+                    pill_rect,
+                    3.0,
+                    Stroke::new(1.0, theme::BORDER_STRONG),
+                    StrokeKind::Inside,
+                );
+                text_painter.text(
+                    pill_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "…",
+                    font_id.clone(),
+                    theme::TEXT_SECONDARY,
+                );
+                continue;
+            }
+
             if run.style.background_color != 0 {
                 text_painter.rect_filled(
                     Rect::from_min_size(pos, Vec2::new(run.width.max(1.0), line_height)),
@@ -870,18 +942,16 @@ fn paint_render_model(
                 origin + Vec2::new(marker.rect.origin.x, marker.rect.origin.y),
                 Vec2::new(marker.rect.width, marker.rect.height),
             );
-            let sym = if marker.fold_state == FoldState::Collapsed {
-                "▸"
+            let hovered = hover_pos.is_some_and(|p| r.expand(2.0).contains(p));
+            let expanded = marker.fold_state == FoldState::Expanded;
+            let color = if hovered {
+                theme::TEXT_BRIGHT
+            } else if !expanded {
+                theme::TEXT_PRIMARY
             } else {
-                "▾"
+                theme::TEXT_SECONDARY
             };
-            gutter_painter.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                sym,
-                FontId::proportional(11.0),
-                theme::TEXT_SECONDARY,
-            );
+            theme::paint_chevron(&gutter_painter, r.center(), expanded, 6.8, color);
         }
 
         if model.split_line_visible {
@@ -988,13 +1058,20 @@ fn paint_scrollbar(
     painter.rect_filled(thumb, 3.5, base_color.gamma_multiply(sb.alpha));
 }
 
+enum BreadcrumbFoldAction {
+    None,
+    FoldAll,
+    UnfoldAll,
+}
+
 fn show_breadcrumb_bar(
     ui: &mut egui::Ui,
     tab: &EditorTab,
     wrap_lines: bool,
     remote_label: Option<&str>,
     output: &mut EditorViewOutput,
-) {
+) -> BreadcrumbFoldAction {
+    let mut fold_action = BreadcrumbFoldAction::None;
     egui::Frame::new()
         .fill(theme::BG_EDITOR)
         .inner_margin(egui::Margin::symmetric(12, 3))
@@ -1036,6 +1113,7 @@ fn show_breadcrumb_bar(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let wrap_text = if wrap_lines { "Wrap: On" } else { "Wrap: Off" };
                     if ui
                         .add(
@@ -1055,6 +1133,34 @@ fn show_breadcrumb_bar(
                     {
                         output.toggle_wrap = true;
                     }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Unfold")
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Unfold all regions (Ctrl+Alt+], current: Ctrl+Shift+])")
+                        .clicked()
+                    {
+                        fold_action = BreadcrumbFoldAction::UnfoldAll;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Fold All")
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Fold all regions (Ctrl+Alt+[, current: Ctrl+Shift+[)")
+                        .clicked()
+                    {
+                        fold_action = BreadcrumbFoldAction::FoldAll;
+                    }
                 });
             });
         });
@@ -1066,6 +1172,7 @@ fn show_breadcrumb_bar(
         ],
         Stroke::new(1.0, theme::BORDER_SUBTLE),
     );
+    fold_action
 }
 
 fn show_find_bar(
@@ -1456,7 +1563,12 @@ fn apply_action_result(
     res: &EditorActionResult,
     needs_rebuild: &mut bool,
 ) {
-    if res.needs_redraw || res.cursor_changed || res.selection_changed || res.scroll_changed {
+    if res.needs_redraw
+        || res.cursor_changed
+        || res.selection_changed
+        || res.scroll_changed
+        || res.decoration_changed
+    {
         *needs_rebuild = true;
     }
     if res.cursor_changed || !res.text_changes.is_empty() {
@@ -2169,6 +2281,126 @@ mod tests {
             bottom_gap >= ch * 2.5,
             "typing at bottom of file must keep cursor well above horizontal scrollbar; bottom_gap={bottom_gap:.1}px, line_h={ch:.1}px, vp_h={:.1}px",
             scroll.viewport_size.height
+        );
+    }
+
+    #[test]
+    fn editor_view_supports_code_folding_regions_and_keyboard_shortcuts() {
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_code_folding_canvas");
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 340.0));
+        let src = "fn outer() {\n    if cond {\n        work();\n    }\n}\n";
+        let mut tab = make_test_tab(&ctx, src);
+        let structure = yare_syntax::analyze_structure(src, 4);
+        tab.editor
+            .set_fold_regions(&structure.fold_regions)
+            .unwrap();
+        tab.editor
+            .set_indent_guides(&structure.indent_guides)
+            .unwrap();
+        let mut find_bar = FindBarState::default();
+        let mut completion = CompletionPopupState::default();
+        let mut hover = HoverPopupState::default();
+
+        let run_frame = |tab: &mut EditorTab,
+                         find_bar: &mut FindBarState,
+                         completion: &mut CompletionPopupState,
+                         hover: &mut HoverPopupState,
+                         events: Vec<Event>,
+                         request_focus: bool| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        show_editor_view(
+                            ui,
+                            tab,
+                            find_bar,
+                            completion,
+                            hover,
+                            &[],
+                            14.0,
+                            false,
+                            None,
+                            focus_id,
+                            request_focus,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        // Focus editor at line 0 -> fold markers & indent guides should be emitted
+        run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![],
+            true,
+        );
+        let model = tab.render_model.as_ref().unwrap();
+        assert!(
+            !model.fold_markers.is_empty(),
+            "expected fold markers for brace blocks"
+        );
+        assert!(
+            !model.guide_segments.is_empty(),
+            "expected indent guide segments for nested blocks"
+        );
+        assert!(tab.editor.is_line_visible(2));
+
+        // Ctrl+Shift+[ folds region at cursor (line 0) -> inner line 2 hidden!
+        run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![Event::Key {
+                key: Key::OpenBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+            }],
+            false,
+        );
+        assert!(
+            !tab.editor.is_line_visible(2),
+            "Ctrl+Shift+[ should collapse region at line 0 and hide inner lines"
+        );
+
+        // Ctrl+Shift+] unfolds region -> inner line 2 visible again!
+        run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![Event::Key {
+                key: Key::CloseBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+            }],
+            false,
+        );
+        assert!(
+            tab.editor.is_line_visible(2),
+            "Ctrl+Shift+] should unfold region and restore inner lines"
         );
     }
 }

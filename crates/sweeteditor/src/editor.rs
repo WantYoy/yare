@@ -330,6 +330,100 @@ impl Editor {
         })
     }
 
+    pub fn set_fold_regions(
+        &mut self,
+        regions: &[FoldRegion],
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let bytes = protocol::encode_fold_regions(regions);
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_set_fold_regions(self.handle, bytes.as_ptr(), bytes.len(), out_size)
+        })
+    }
+
+    pub fn toggle_fold(&mut self, line: usize) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_toggle_fold(self.handle, line, out_size)
+        })
+    }
+
+    pub fn fold_at(&mut self, line: usize) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_fold_at(self.handle, line, out_size)
+        })
+    }
+
+    pub fn unfold_at(&mut self, line: usize) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_unfold_at(self.handle, line, out_size)
+        })
+    }
+
+    pub fn fold_all(&mut self) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_fold_all(self.handle, out_size)
+        })
+    }
+
+    pub fn unfold_all(&mut self) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_unfold_all(self.handle, out_size)
+        })
+    }
+
+    pub fn is_line_visible(&self, line: usize) -> bool {
+        unsafe { sys::editor_is_line_visible(self.handle, line) != 0 }
+    }
+
+    pub fn set_indent_guides(
+        &mut self,
+        guides: &[IndentGuide],
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let bytes = protocol::encode_indent_guides(guides);
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_set_indent_guides(self.handle, bytes.as_ptr(), bytes.len(), out_size)
+        })
+    }
+
+    pub fn clear_guides(&mut self) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_clear_guides(self.handle, out_size)
+        })
+    }
+
+    pub fn set_bracket_pairs(
+        &mut self,
+        pairs: &[(char, char)],
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let open: Vec<u32> = pairs.iter().map(|&(o, _)| o as u32).collect();
+        let close: Vec<u32> = pairs.iter().map(|&(_, c)| c as u32).collect();
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_set_bracket_pairs(
+                self.handle,
+                open.as_ptr(),
+                close.as_ptr(),
+                pairs.len(),
+                out_size,
+            )
+        })
+    }
+
+    pub fn set_auto_closing_pairs(
+        &mut self,
+        pairs: &[(char, char)],
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let open: Vec<u32> = pairs.iter().map(|&(o, _)| o as u32).collect();
+        let close: Vec<u32> = pairs.iter().map(|&(_, c)| c as u32).collect();
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_set_auto_closing_pairs(
+                self.handle,
+                open.as_ptr(),
+                close.as_ptr(),
+                pairs.len(),
+                out_size,
+            )
+        })
+    }
+
     pub fn handle_gesture_event(
         &mut self,
         event: &GestureEvent,

@@ -324,6 +324,53 @@ unsafe extern "C" {
         out_size: *mut usize,
     ) -> *const u8;
 
+    // Code folding, structural guides & bracket matching
+    pub fn editor_set_indent_guides(
+        editor_handle: isize,
+        data: *const u8,
+        size: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_clear_guides(editor_handle: isize, out_size: *mut usize) -> *const u8;
+    pub fn editor_set_bracket_pairs(
+        editor_handle: isize,
+        open_chars: *const u32,
+        close_chars: *const u32,
+        count: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_set_auto_closing_pairs(
+        editor_handle: isize,
+        open_chars: *const u32,
+        close_chars: *const u32,
+        count: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_set_fold_regions(
+        editor_handle: isize,
+        data: *const u8,
+        size: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_toggle_fold(
+        editor_handle: isize,
+        line: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_fold_at(
+        editor_handle: isize,
+        line: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_unfold_at(
+        editor_handle: isize,
+        line: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_fold_all(editor_handle: isize, out_size: *mut usize) -> *const u8;
+    pub fn editor_unfold_all(editor_handle: isize, out_size: *mut usize) -> *const u8;
+    pub fn editor_is_line_visible(editor_handle: isize, line: usize) -> c_int;
+
     // Memory deallocation
     pub fn free_u16_string(string_ptr: isize);
     pub fn free_u8_string(string_ptr: isize);

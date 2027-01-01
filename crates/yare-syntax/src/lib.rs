@@ -1,7 +1,9 @@
+pub mod folding;
 pub mod highlighter;
 pub mod language;
 pub mod theme;
 
+pub use folding::{StructureAnalysis, analyze_structure};
 pub use highlighter::SyntaxEngine;
 pub use language::LanguageId;
 pub use theme::{HIGHLIGHT_NAMES, dark_syntax_styles};
@@ -53,5 +55,67 @@ mod tests {
 
         let json = engine.highlight(LanguageId::Json, "{\"name\": \"yare\", \"port\": 22}\n");
         assert!(!json.is_empty());
+    }
+
+    #[test]
+    fn analyzes_folding_and_indent_guides_across_brace_yaml_and_markdown() {
+        let rust_src = "\
+fn main() {
+    if true {
+        println!(\"{\"); // brace in string must be ignored
+    }
+}
+";
+        let rust = analyze_structure(rust_src, 4);
+        assert!(
+            rust.fold_regions
+                .iter()
+                .any(|r| r.start_line == 0 && r.end_line == 4),
+            "expected outer fn fold (0..=4), got {:?}",
+            rust.fold_regions
+        );
+        assert!(
+            rust.fold_regions
+                .iter()
+                .any(|r| r.start_line == 1 && r.end_line == 3),
+            "expected inner if fold (1..=3), got {:?}",
+            rust.fold_regions
+        );
+        assert!(!rust.indent_guides.is_empty());
+
+        let yaml_src = "\
+jobs:
+  build:
+    steps:
+      - run: echo hi
+      - run: echo ok
+  publish:
+    needs: build
+";
+        let yaml = analyze_structure(yaml_src, 2);
+        assert!(
+            yaml.fold_regions
+                .iter()
+                .any(|r| r.start_line == 0 && r.end_line == 6),
+            "expected top-level YAML fold (0..=6), got {:?}",
+            yaml.fold_regions
+        );
+        assert!(
+            yaml.fold_regions
+                .iter()
+                .any(|r| r.start_line == 1 && r.end_line == 4),
+            "expected nested YAML fold (1..=4), got {:?}",
+            yaml.fold_regions
+        );
+
+        let md_src = "# Title\nintro\n## Sub\ndetails\n# Next\nmore\n";
+        let md = analyze_structure(md_src, 4);
+        assert!(
+            md.fold_regions
+                .iter()
+                .any(|r| r.start_line == 0 && r.end_line == 3),
+            "expected markdown section fold (0..=3), got {:?}",
+            md.fold_regions
+        );
     }
 }

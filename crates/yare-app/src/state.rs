@@ -386,6 +386,7 @@ pub struct FileTreeState {
     pub root_input: String,
     pub expanded: HashSet<String>,
     pub loading: HashSet<String>,
+    pub loading_files: HashSet<String>,
     pub children: HashMap<String, Vec<RemoteEntry>>,
     pub selected_path: Option<String>,
     pub pending_dialog: Option<FsDialogState>,

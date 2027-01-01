@@ -73,13 +73,18 @@ async fn resolve_relay_udp_addrs(ws_url: &str, udp_ports: &[u16]) -> (Vec<Socket
     (addrs, is_loopback)
 }
 
-/// Priority dual-queue outbound sender: interactive PTY frames (`hi`) always preempt
-/// bulk file RPC / LSP stdio frames (`lo`).
+/// Three-tier priority outbound sender:
+/// - `hi`: interactive PTY (`PtyOutput` / `PtyExited` / `Pong` / `P2pOffer`)
+/// - `mid`: small responsive RPC replies (<= 64 KiB: `ListDir`, `Stat`, small files like `.bashrc`)
+/// - `lo`: large file payloads (> 64 KiB) & bulk LSP Stdio traffic
 #[derive(Clone)]
 struct AgentOutTx {
     hi: mpsc::UnboundedSender<AgentFrame>,
+    mid: mpsc::UnboundedSender<AgentFrame>,
     lo: mpsc::UnboundedSender<AgentFrame>,
 }
+
+const SMALL_RPC_PRIORITY_BYTES: usize = 64 * 1024;
 
 struct DirectQuicWriters {
     pty_tx: quinn::SendStream,
@@ -132,11 +137,13 @@ pub async fn handle_tunnel(
 
     let (mut e2e_tx, mut e2e_rx) = session.split();
 
-    // 2. Priority Dual-Queue + Seamless Live WS -> Direct QUIC Cutover Channels
+    // 2. Priority Three-Tier Queue + Seamless Live WS -> Direct QUIC Cutover Channels
     let (hi_tx, mut hi_rx) = mpsc::unbounded_channel::<AgentFrame>();
+    let (mid_tx, mut mid_rx) = mpsc::unbounded_channel::<AgentFrame>();
     let (lo_tx, mut lo_rx) = mpsc::unbounded_channel::<AgentFrame>();
     let out_tx = AgentOutTx {
         hi: hi_tx,
+        mid: mid_tx,
         lo: lo_tx,
     };
 
@@ -178,6 +185,14 @@ pub async fn handle_tunnel(
                         break None;
                     }
                 }
+                frame = mid_rx.recv() => {
+                    let Some(frame) = frame else { break None };
+                    let Ok(plain) = encode_frame(&frame) else { continue };
+                    let Ok(ct) = e2e_tx.encrypt(&plain) else { break None };
+                    if ws_tx.send(Message::Binary(ct.into())).await.is_err() {
+                        break None;
+                    }
+                }
                 frame = lo_rx.recv() => {
                     let Some(frame) = frame else { break None };
                     let Ok(plain) = encode_frame(&frame) else { continue };
@@ -208,7 +223,24 @@ pub async fn handle_tunnel(
                 let _ = pty_tx.finish();
             });
             let rpc_w = tokio::spawn(async move {
-                while let Some(frame) = lo_rx.recv().await {
+                let mut mid_closed = false;
+                let mut lo_closed = false;
+                while !(mid_closed && lo_closed) {
+                    let frame = tokio::select! {
+                        biased;
+                        res = mid_rx.recv(), if !mid_closed => {
+                            match res {
+                                Some(f) => f,
+                                None => { mid_closed = true; continue; }
+                            }
+                        }
+                        res = lo_rx.recv(), if !lo_closed => {
+                            match res {
+                                Some(f) => f,
+                                None => { lo_closed = true; continue; }
+                            }
+                        }
+                    };
                     let Ok(bytes) = encode_frame(&frame) else {
                         continue;
                     };
@@ -607,7 +639,20 @@ async fn handle_client_frame(
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
-                let _ = out_tx.lo.send(AgentFrame::Response { id, result });
+                let is_large_payload = matches!(
+                    &result,
+                    Ok(RpcResponse::Bytes(b)) if b.len() > SMALL_RPC_PRIORITY_BYTES
+                ) || matches!(
+                    &result,
+                    Ok(RpcResponse::ExecOutput { stdout, stderr, .. })
+                        if stdout.len() + stderr.len() > SMALL_RPC_PRIORITY_BYTES
+                );
+                let frame = AgentFrame::Response { id, result };
+                if is_large_payload {
+                    let _ = out_tx.lo.send(frame);
+                } else {
+                    let _ = out_tx.mid.send(frame);
+                }
             });
         }
     }

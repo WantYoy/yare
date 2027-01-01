@@ -722,6 +722,19 @@ pub struct LayoutMetrics {
     pub gutter_visible: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FoldRegion {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndentGuide {
+    pub start: TextPosition,
+    pub end: TextPosition,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollMetrics {
     pub scale: f32,

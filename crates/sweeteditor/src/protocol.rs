@@ -356,6 +356,29 @@ pub fn encode_u8_string(text: &str) -> Vec<u8> {
     w.into_bytes()
 }
 
+pub fn encode_fold_regions(regions: &[FoldRegion]) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4 + regions.len() * 9);
+    w.write_u32(regions.len() as u32);
+    for r in regions {
+        w.write_u32(r.start_line);
+        w.write_u32(r.end_line);
+        w.write_bool_u8(r.collapsed);
+    }
+    w.into_bytes()
+}
+
+pub fn encode_indent_guides(guides: &[IndentGuide]) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4 + guides.len() * 16);
+    w.write_u32(guides.len() as u32);
+    for g in guides {
+        w.write_i32(g.start.line);
+        w.write_i32(g.start.column);
+        w.write_i32(g.end.line);
+        w.write_i32(g.end.column);
+    }
+    w.into_bytes()
+}
+
 // --- Decoders ---
 
 fn skip_ime_state(r: &mut Reader<'_>) -> Result<(), ProtocolError> {

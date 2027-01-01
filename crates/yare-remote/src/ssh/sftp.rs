@@ -1,8 +1,13 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileType;
+use tokio::io::AsyncReadExt;
 
 use crate::types::{EntryKind, RemoteEntry, join_remote_path, remote_file_name};
+
+const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const BINARY_SNIFF_THRESHOLD: u64 = 64 * 1024;
+const BINARY_SNIFF_BYTES: usize = 4096;
 
 fn map_file_type(ft: FileType) -> EntryKind {
     match ft {
@@ -76,6 +81,37 @@ pub async fn stat(sftp: &SftpSession, path: &str) -> Result<RemoteEntry> {
 }
 
 pub async fn read_file(sftp: &SftpSession, path: &str) -> Result<Vec<u8>> {
+    if let Ok(meta) = sftp.metadata(path).await
+        && let Some(size) = meta.size
+    {
+        if size > MAX_READ_FILE_BYTES {
+            bail!(
+                "file is {:.1} MiB (exceeds 10 MiB remote editor limit)",
+                size as f64 / (1024.0 * 1024.0)
+            );
+        }
+        if size > BINARY_SNIFF_THRESHOLD {
+            let mut file = sftp
+                .open(path)
+                .await
+                .with_context(|| format!("failed to open remote file `{path}`"))?;
+            let mut head = vec![0u8; BINARY_SNIFF_BYTES.min(size as usize)];
+            let n = file
+                .read(&mut head)
+                .await
+                .with_context(|| format!("failed to read remote file `{path}`"))?;
+            head.truncate(n);
+            if head.contains(&0) {
+                bail!("Binary file detected; text editor only opens UTF-8 source files.");
+            }
+            let mut buf = Vec::with_capacity(size as usize);
+            buf.extend_from_slice(&head);
+            file.read_to_end(&mut buf)
+                .await
+                .with_context(|| format!("failed to read remote file `{path}`"))?;
+            return Ok(buf);
+        }
+    }
     sftp.read(path)
         .await
         .with_context(|| format!("failed to read remote file `{path}`"))

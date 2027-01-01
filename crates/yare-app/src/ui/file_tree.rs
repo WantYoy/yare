@@ -315,6 +315,19 @@ fn small_icon_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> bool {
     .clicked()
 }
 
+const TREE_BASE_X: f32 = 8.0;
+const TREE_INDENT_STEP: f32 = 16.0;
+const TREE_ICON_SLOT_W: f32 = 22.0;
+const TREE_ICON_GAP: f32 = 4.0;
+
+#[inline]
+fn tree_row_geometry(row_left: f32, depth: usize) -> (f32, f32) {
+    let slot_left = row_left + TREE_BASE_X + (depth as f32) * TREE_INDENT_STEP;
+    let icon_cx = slot_left + TREE_ICON_SLOT_W * 0.5;
+    let label_x = slot_left + TREE_ICON_SLOT_W + TREE_ICON_GAP;
+    (icon_cx, label_x)
+}
+
 fn render_dir_children(
     ui: &mut egui::Ui,
     state: &mut FileTreeState,
@@ -325,7 +338,7 @@ fn render_dir_children(
 ) {
     if state.loading.contains(dir_path) {
         ui.horizontal(|ui| {
-            ui.add_space((depth as f32) * 14.0 + 18.0);
+            ui.add_space(TREE_BASE_X + (depth as f32) * TREE_INDENT_STEP + TREE_ICON_SLOT_W);
             ui.label(
                 RichText::new("Loading...")
                     .size(11.5)
@@ -353,6 +366,7 @@ fn render_dir_children(
         let is_dir = entry.kind == EntryKind::Directory;
         let is_expanded = state.expanded.contains(&entry.path);
         let is_selected = state.selected_path.as_deref() == Some(entry.path.as_str());
+        let is_loading_file = !is_dir && state.loading_files.contains(&entry.path);
 
         let row_h = 22.0;
         let full_w = ui.available_width().max(40.0);
@@ -365,31 +379,31 @@ fn render_dir_children(
             painter.rect_filled(row_rect, 2.0, theme::BG_HOVER);
         }
 
-        // Subtle VS Code tree indent guides
+        // VS Code vertical indent guides: strictly for ancestor levels `0..depth`, aligned directly
+        // beneath each expanded parent folder's chevron center (never drawn for root siblings).
         for lvl in 0..depth {
-            let gx = row_rect.min.x + 8.0 + (lvl as f32) * 14.0;
+            let (ancestor_cx, _) = tree_row_geometry(row_rect.min.x, lvl);
+            let gx = ancestor_cx.round() + 0.5;
             painter.line_segment(
                 [Pos2::new(gx, row_rect.min.y), Pos2::new(gx, row_rect.max.y)],
                 Stroke::new(1.0, theme::BORDER_SUBTLE),
             );
         }
 
-        let x = row_rect.min.x + 6.0 + (depth as f32) * 14.0;
+        // Identical icon slot + label_x for sibling folders AND files so sibling files NEVER
+        // look visually indented under the last folder above them!
+        let (icon_cx, label_x) = tree_row_geometry(row_rect.min.x, depth);
         let cy = row_rect.center().y;
 
         if is_dir {
-            // Chevron
-            let chevron = if is_expanded { "▾" } else { "▸" };
+            let chevron_color = if is_selected || resp.hovered() {
+                theme::TEXT_BRIGHT
+            } else {
+                theme::TEXT_PRIMARY
+            };
+            theme::paint_chevron(&painter, Pos2::new(icon_cx, cy), is_expanded, 7.5, chevron_color);
             painter.text(
-                Pos2::new(x, cy),
-                Align2::LEFT_CENTER,
-                chevron,
-                egui::FontId::proportional(11.0),
-                theme::TEXT_SECONDARY,
-            );
-            // Folder name
-            painter.text(
-                Pos2::new(x + 14.0, cy),
+                Pos2::new(label_x, cy),
                 Align2::LEFT_CENTER,
                 &entry.name,
                 egui::FontId::proportional(12.5),
@@ -400,15 +414,18 @@ fn render_dir_children(
                 },
             );
         } else {
-            // Language extension badge
             let (badge, badge_color) = theme::file_badge(&entry.name);
-            painter.text(
-                Pos2::new(x + 10.0, cy),
-                Align2::CENTER_CENTER,
-                badge,
-                egui::FontId::monospace(9.0),
-                badge_color,
-            );
+            if badge.is_empty() {
+                theme::paint_file_outline_icon(&painter, Pos2::new(icon_cx, cy), badge_color);
+            } else {
+                painter.text(
+                    Pos2::new(icon_cx, cy),
+                    Align2::CENTER_CENTER,
+                    badge,
+                    egui::FontId::monospace(9.5),
+                    badge_color,
+                );
+            }
             let name_color = if is_selected {
                 theme::TEXT_BRIGHT
             } else if entry.kind == EntryKind::Symlink {
@@ -417,12 +434,21 @@ fn render_dir_children(
                 theme::TEXT_PRIMARY
             };
             painter.text(
-                Pos2::new(x + 24.0, cy),
+                Pos2::new(label_x, cy),
                 Align2::LEFT_CENTER,
                 &entry.name,
                 egui::FontId::proportional(12.5),
                 name_color,
             );
+            if is_loading_file {
+                painter.text(
+                    Pos2::new(row_rect.max.x - 6.0, cy),
+                    Align2::RIGHT_CENTER,
+                    "loading...",
+                    egui::FontId::proportional(10.5),
+                    theme::ACCENT_AMBER,
+                );
+            }
         }
 
         if resp.clicked() {
@@ -925,5 +951,15 @@ mod tests {
             (last_w - 190.0).abs() <= 4.0,
             "panel width rebounded after narrowing! expected ~190px, got {last_w}"
         );
+    }
+
+    #[test]
+    fn tree_sibling_folders_and_files_share_exact_label_column_while_children_indent() {
+        let (root_icon_cx, root_label_x) = tree_row_geometry(10.0, 0);
+        let (child_icon_cx, child_label_x) = tree_row_geometry(10.0, 1);
+        assert_eq!(root_icon_cx, 10.0 + TREE_BASE_X + TREE_ICON_SLOT_W * 0.5);
+        assert_eq!(root_label_x, 10.0 + TREE_BASE_X + TREE_ICON_SLOT_W + TREE_ICON_GAP);
+        assert_eq!(child_icon_cx - root_icon_cx, TREE_INDENT_STEP);
+        assert_eq!(child_label_x - root_label_x, TREE_INDENT_STEP);
     }
 }

@@ -21,7 +21,7 @@ use yare_remote::{
     list_online_machines, load_config, load_ssh_config_hosts, parent_remote_path,
     remote_file_name, save_config,
 };
-use yare_syntax::{LanguageId, SyntaxEngine, dark_syntax_styles};
+use yare_syntax::{LanguageId, SyntaxEngine, analyze_structure, dark_syntax_styles};
 
 use crate::dialogs::{self, DialogOutcome};
 use crate::local_fs;
@@ -556,6 +556,10 @@ impl YareApp {
             self.pending_editor_focus = true;
             return;
         }
+        if self.remote_tree.loading_files.contains(&entry.path) {
+            self.show_toast(format!("Still opening `{}`...", entry.name), false);
+            return;
+        }
         if entry.size > MAX_DIRECT_OPEN_BYTES {
             self.show_toast(
                 format!(
@@ -572,6 +576,9 @@ impl YareApp {
             return;
         };
         let path = entry.path;
+        let name = entry.name;
+        self.remote_tree.loading_files.insert(path.clone());
+        self.show_toast(format!("Opening `{name}`..."), false);
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
@@ -742,10 +749,25 @@ impl YareApp {
             thumb_hit_padding: 3.0,
             ..ScrollbarConfig::default()
         });
+        let _ = editor.set_bracket_pairs(&[('(', ')'), ('[', ']'), ('{', '}')]);
+        let _ = editor.set_auto_closing_pairs(&[
+            ('(', ')'),
+            ('[', ']'),
+            ('{', '}'),
+            ('"', '"'),
+            ('\'', '\''),
+        ]);
         let _ = editor.register_batch_text_styles(&dark_syntax_styles());
 
         let doc = Document::from_utf8(&content);
         let _ = editor.set_document(doc, &mut measurer);
+        let structure = analyze_structure(&content, usize::from(self.config.editor.tab_size));
+        if !structure.fold_regions.is_empty() {
+            let _ = editor.set_fold_regions(&structure.fold_regions);
+        }
+        if !structure.indent_guides.is_empty() {
+            let _ = editor.set_indent_guides(&structure.indent_guides);
+        }
 
         let path = source.display_path();
         let title = match &source {
@@ -931,9 +953,20 @@ impl YareApp {
                     self.show_toast(format!("Failed to list `{path}`: {error}"), true);
                 }
                 AppEvent::FileLoaded { path, content } => {
-                    self.create_editor_tab(TabSource::Remote(path), content, false);
+                    self.remote_tree.loading_files.remove(&path);
+                    if let Some(existing_idx) = self
+                        .tabs
+                        .iter()
+                        .position(|t| matches!(&t.source, TabSource::Remote(p) if p == &path))
+                    {
+                        self.active_tab = Some(existing_idx);
+                        self.pending_editor_focus = true;
+                    } else {
+                        self.create_editor_tab(TabSource::Remote(path), content, false);
+                    }
                 }
                 AppEvent::FileLoadFailed { path, error } => {
+                    self.remote_tree.loading_files.remove(&path);
                     self.show_toast(format!("Failed to open `{path}`: {error}"), true);
                 }
                 AppEvent::FileSaved { path } => {
@@ -1136,6 +1169,7 @@ impl YareApp {
     }
 
     fn refresh_debounced_syntax(&mut self) {
+        let tab_size = usize::from(self.config.editor.tab_size);
         for tab in &mut self.tabs {
             if !tab.needs_highlight {
                 continue;
@@ -1150,15 +1184,18 @@ impl YareApp {
                 continue;
             }
             tab.needs_highlight = false;
-            if let Some(lang) = tab.language
-                && let Some(doc) = tab.editor.document()
-            {
+            if let Some(doc) = tab.editor.document() {
                 let text = doc.text_utf8();
-                let spans = self.syntax.highlight(lang, &text);
-                let _ = tab.editor.clear_highlights_layer(SpanLayer::Syntax);
-                if !spans.is_empty() {
-                    let _ = tab.editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
+                if let Some(lang) = tab.language {
+                    let spans = self.syntax.highlight(lang, &text);
+                    let _ = tab.editor.clear_highlights_layer(SpanLayer::Syntax);
+                    if !spans.is_empty() {
+                        let _ = tab.editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
+                    }
                 }
+                let structure = analyze_structure(&text, tab_size);
+                let _ = tab.editor.set_fold_regions(&structure.fold_regions);
+                let _ = tab.editor.set_indent_guides(&structure.indent_guides);
                 tab.render_model = None;
             }
         }

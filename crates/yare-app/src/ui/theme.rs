@@ -1,4 +1,4 @@
-use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
+use egui::{Color32, CornerRadius, Pos2, Shape, Stroke, Style, Visuals};
 use sweeteditor::{
     EditorRangeEffectStyles, EditorRenderColors, RangeEffectStyle, RangeEffectUnderlineStyle,
 };
@@ -121,29 +121,105 @@ pub fn editor_range_effect_styles() -> EditorRangeEffectStyles {
     }
 }
 
+/// Paints a crisp VS Code-style vector chevron (`>` collapsed, `∨` expanded) centered at `center`.
+pub fn paint_chevron(
+    painter: &egui::Painter,
+    center: Pos2,
+    expanded: bool,
+    size: f32,
+    color: Color32,
+) {
+    let half = size * 0.5;
+    let pts = if expanded {
+        vec![
+            Pos2::new(center.x - half, center.y - half * 0.45),
+            Pos2::new(center.x, center.y + half * 0.55),
+            Pos2::new(center.x + half, center.y - half * 0.45),
+        ]
+    } else {
+        vec![
+            Pos2::new(center.x - half * 0.45, center.y - half),
+            Pos2::new(center.x + half * 0.55, center.y),
+            Pos2::new(center.x - half * 0.45, center.y + half),
+        ]
+    };
+    painter.add(Shape::line(pts, Stroke::new(1.45, color)));
+}
+
+/// Paints a crisp minimalist folded-corner document outline icon centered at `center`.
+pub fn paint_file_outline_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let w = 4.2;
+    let h = 5.4;
+    let fold = 2.6;
+    let left = center.x - w;
+    let right = center.x + w;
+    let top = center.y - h;
+    let bottom = center.y + h;
+    let stroke = Stroke::new(1.1, color);
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(left, top),
+            Pos2::new(right - fold, top),
+            Pos2::new(right, top + fold),
+            Pos2::new(right, bottom),
+            Pos2::new(left, bottom),
+            Pos2::new(left, top),
+        ],
+        stroke,
+    ));
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(right - fold, top),
+            Pos2::new(right - fold, top + fold),
+            Pos2::new(right, top + fold),
+        ],
+        stroke,
+    ));
+}
+
 /// Returns a short language/file-type badge tag and VS Code-style semantic accent color.
+/// Returns `("", TEXT_MUTED)` for generic files so the caller can render a clean vector file icon.
 pub fn file_badge(name: &str) -> (&'static str, Color32) {
-    let ext = name
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        ".gitignore" | ".gitmodules" | ".gitattributes" => {
+            return ("GIT", Color32::from_rgb(0xF1, 0x4C, 0x4C));
+        }
+        ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" => {
+            return ("SH", Color32::from_rgb(0x89, 0xE0, 0x51));
+        }
+        "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" => {
+            return ("LCK", Color32::from_rgb(0x8A, 0x8A, 0x8A));
+        }
+        "dockerfile" => return ("DKR", Color32::from_rgb(0x38, 0x9B, 0xED)),
+        "makefile" => return ("MK", Color32::from_rgb(0xE2, 0xC0, 0x8D)),
+        _ => {}
+    }
+
+    let ext = lower
         .rsplit('.')
         .next()
-        .filter(|_| name.contains('.'))
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
+        .filter(|_| lower.contains('.'));
+    match ext {
         Some("rs") => ("RS", Color32::from_rgb(0xDE, 0xA5, 0x84)),
         Some("py" | "pyi") => ("PY", Color32::from_rgb(0x51, 0x9A, 0xBA)),
         Some("ts" | "tsx") => ("TS", Color32::from_rgb(0x31, 0x78, 0xC6)),
         Some("js" | "jsx" | "mjs" | "cjs") => ("JS", Color32::from_rgb(0xF1, 0xE0, 0x5A)),
         Some("json" | "jsonc") => ("{}", Color32::from_rgb(0xCB, 0xCB, 0x41)),
-        Some("toml" | "yaml" | "yml" | "ini") => ("CFG", Color32::from_rgb(0x9C, 0xDC, 0xFE)),
+        Some("toml") => ("TML", Color32::from_rgb(0x9C, 0xDC, 0xFE)),
+        Some("yaml" | "yml") => ("YML", Color32::from_rgb(0xC5, 0x86, 0xC0)),
+        Some("ini" | "conf" | "cfg") => ("CFG", Color32::from_rgb(0x9C, 0xDC, 0xFE)),
         Some("md" | "markdown") => ("MD", Color32::from_rgb(0x51, 0x9A, 0xBA)),
-        Some("c" | "h") => ("C", Color32::from_rgb(0x55, 0x99, 0xFF)),
+        Some("c") => ("C", Color32::from_rgb(0x55, 0x99, 0xFF)),
+        Some("h") => ("H", Color32::from_rgb(0xA0, 0x74, 0xC4)),
         Some("cpp" | "cc" | "cxx" | "hpp") => ("C+", Color32::from_rgb(0xF3, 0x4B, 0x7D)),
         Some("go") => ("GO", Color32::from_rgb(0x00, 0xAD, 0xD8)),
         Some("sh" | "bash" | "zsh" | "ps1" | "bat") => ("SH", Color32::from_rgb(0x89, 0xE0, 0x51)),
         Some("html" | "htm") => ("<>", Color32::from_rgb(0xE3, 0x4C, 0x26)),
         Some("css" | "scss") => ("#", Color32::from_rgb(0x56, 0x3D, 0x7C)),
+        Some("lock") => ("LCK", Color32::from_rgb(0x8A, 0x8A, 0x8A)),
         Some("txt" | "log") => ("TXT", Color32::from_rgb(0x9D, 0x9D, 0x9D)),
-        _ => ("·", TEXT_MUTED),
+        _ => ("", TEXT_SECONDARY),
     }
 }
 
