@@ -1,6 +1,7 @@
 pub mod folding;
 pub mod highlighter;
 pub mod language;
+mod markdown;
 pub mod plugin_highlight;
 pub mod theme;
 
@@ -20,6 +21,8 @@ mod tests {
         assert_eq!(LanguageId::from_path("/opt/script.py"), Some(LanguageId::Python));
         assert_eq!(LanguageId::from_path("/app/index.tsx"), Some(LanguageId::Tsx));
         assert_eq!(LanguageId::from_path("/app/Cargo.toml"), Some(LanguageId::Toml));
+        assert_eq!(LanguageId::from_path("/app/README.md"), Some(LanguageId::Markdown));
+        assert_eq!(LanguageId::from_path("/app/docs/guide.markdown"), Some(LanguageId::Markdown));
         assert_eq!(LanguageId::from_path("/app/README.unknown"), None);
     }
 
@@ -140,5 +143,42 @@ jobs:
         assert!(l4.iter().any(|s| s.style_id == 2));
         assert!(l4.iter().any(|s| s.style_id == 11));
         assert!(l4.iter().any(|s| s.style_id == 1));
+    }
+
+    #[test]
+    fn highlights_markdown_elements_cjk_and_embedded_code_fences() {
+        let mut engine = SyntaxEngine::new();
+        let md = "\
+# 标题 Heading
+- [x] **粗体** 和 `code` 以及 [yare](https://example.com)
+> 引用内容
+```rust
+fn main() { let x = 42; }
+```
+";
+        let lines = engine.highlight(LanguageId::Markdown, md);
+        // Line 0: ATX heading (style 29)
+        let l0 = &lines.iter().find(|(l, _)| *l == 0).unwrap().1;
+        assert!(l0.iter().any(|s| s.column == 0 && s.style_id == 29));
+        // Line 1: list marker (35), checked box (3), bold (30), inline code (9), link label (14) + url (34)
+        let l1 = &lines.iter().find(|(l, _)| *l == 1).unwrap().1;
+        assert!(l1.iter().any(|s| s.style_id == 35));
+        assert!(l1.iter().any(|s| s.style_id == 3));
+        assert!(l1.iter().any(|s| s.style_id == 30));
+        assert!(l1.iter().any(|s| s.style_id == 9));
+        assert!(l1.iter().any(|s| s.style_id == 14));
+        assert!(l1.iter().any(|s| s.style_id == 34));
+        // Line 2: blockquote marker (35) + comment-styled quote text (1)
+        let l2 = &lines.iter().find(|(l, _)| *l == 2).unwrap().1;
+        assert!(l2.iter().any(|s| s.style_id == 1));
+        // Line 3: opening ```rust fence tag (3)
+        let l3 = &lines.iter().find(|(l, _)| *l == 3).unwrap().1;
+        assert!(l3.iter().any(|s| s.style_id == 3));
+        // Line 4: embedded Tree-sitter Rust highlight (`fn` keyword = 2, `42` number = 11)
+        let l4 = &lines.iter().find(|(l, _)| *l == 4).unwrap().1;
+        assert!(
+            l4.iter().any(|s| s.column == 0 && s.length == 2 && s.style_id == 2),
+            "expected embedded Rust `fn` keyword highlight inside fenced block, got {l4:?}"
+        );
     }
 }

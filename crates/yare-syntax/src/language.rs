@@ -11,6 +11,7 @@ pub enum LanguageId {
     Json,
     Bash,
     Toml,
+    Markdown,
 }
 
 impl LanguageId {
@@ -40,6 +41,31 @@ impl LanguageId {
             "json" | "jsonc" => Some(Self::Json),
             "sh" | "bash" | "zsh" => Some(Self::Bash),
             "toml" => Some(Self::Toml),
+            "md" | "markdown" | "mdx" | "mkd" => Some(Self::Markdown),
+            _ => None,
+        }
+    }
+
+    /// Resolves a Markdown fenced code block info tag (e.g. `rust`, `py`, `sh`, `golang`)
+    /// into a built-in language for embedded syntax highlighting.
+    pub fn from_fence_tag(tag: &str) -> Option<Self> {
+        let token = tag
+            .trim()
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | ':'))
+            .next()?
+            .to_ascii_lowercase();
+        match token.as_str() {
+            "rs" | "rust" => Some(Self::Rust),
+            "py" | "python" | "python3" => Some(Self::Python),
+            "js" | "javascript" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "ts" | "typescript" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "c" => Some(Self::C),
+            "cpp" | "c++" | "cc" | "cxx" | "hpp" => Some(Self::Cpp),
+            "go" | "golang" => Some(Self::Go),
+            "json" | "jsonc" => Some(Self::Json),
+            "sh" | "bash" | "zsh" | "shell" | "console" => Some(Self::Bash),
+            "toml" => Some(Self::Toml),
             _ => None,
         }
     }
@@ -57,6 +83,7 @@ impl LanguageId {
             Self::Json => "JSON",
             Self::Bash => "Shell",
             Self::Toml => "TOML",
+            Self::Markdown => "Markdown",
         }
     }
 }

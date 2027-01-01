@@ -28,6 +28,9 @@ impl SyntaxEngine {
     /// Highlights a full UTF-8 document and emits SweetEditor batch line spans
     /// using 0-based **UTF-16 code unit** columns and lengths.
     pub fn highlight(&mut self, lang: LanguageId, source: &str) -> Vec<(u32, Vec<StyleSpan>)> {
+        if lang == LanguageId::Markdown {
+            return crate::markdown::highlight_markdown(self, source);
+        }
         // Ensure config exists before borrowing both `highlighter` and `configs`.
         if let std::collections::hash_map::Entry::Vacant(e) = self.configs.entry(lang) {
             if let Some(mut cfg) = build_config(lang) {
@@ -164,6 +167,7 @@ fn build_config(lang: LanguageId) -> Option<HighlightConfiguration> {
             "",
             "",
         ),
+        LanguageId::Markdown => return None,
     };
     result.ok()
 }

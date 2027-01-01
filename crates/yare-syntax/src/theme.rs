@@ -66,6 +66,17 @@ pub fn dark_syntax_styles() -> Vec<(u32, TextStyle)> {
         (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_NORMAL), // 26: decorator / modifier (#C586C0)
         (argb(0xFF, 0x9D, 0x9D, 0x9D), FONT_STYLE_STRIKETHROUGH), // 27: deprecated
         (argb(0xFF, 0xD1, 0x69, 0x69), FONT_STYLE_NORMAL), // 28: regexp (#D16969)
+        // Markdown Dark+ styles
+        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_BOLD), // 29: markdown heading (#569CD6 bold)
+        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_BOLD), // 30: markdown bold (#569CD6 bold)
+        (argb(0xFF, 0xD4, 0xD4, 0xD4), FONT_STYLE_ITALIC), // 31: markdown italic
+        (
+            argb(0xFF, 0x56, 0x9C, 0xD6),
+            FONT_STYLE_BOLD | FONT_STYLE_ITALIC,
+        ), // 32: markdown bold+italic
+        (argb(0xFF, 0x9D, 0x9D, 0x9D), FONT_STYLE_STRIKETHROUGH), // 33: markdown strikethrough
+        (argb(0xFF, 0x37, 0x94, 0xFF), FONT_STYLE_NORMAL), // 34: markdown link url (#3794FF)
+        (argb(0xFF, 0x67, 0x96, 0xE6), FONT_STYLE_BOLD), // 35: markdown list bullet (#6796E6)
     ];
 
     entries
