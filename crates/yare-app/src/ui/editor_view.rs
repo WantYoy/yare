@@ -1652,6 +1652,7 @@ mod tests {
             lsp_version: 1,
             lsp_opened: false,
             lsp_dirty_sync: false,
+            lsp_folding_active: false,
             last_lsp_edit_at: None,
             diagnostics: Vec::new(),
         }

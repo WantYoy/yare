@@ -11,8 +11,9 @@ use yare_remote::StdioEvent;
 use crate::framing::{LspFrameDecoder, encode_lsp_message};
 use crate::transport::LspTransport;
 use crate::types::{
-    LspCompletionItem, LspEvent, LspHover, LspLocation, LspTextEdit, extract_markup_text,
-    parse_completion_item, parse_diagnostic, parse_locations, parse_range, parse_text_edit,
+    LspCompletionItem, LspEvent, LspFoldingRange, LspHover, LspLocation, LspTextEdit,
+    extract_markup_text, parse_completion_item, parse_diagnostic, parse_folding_range,
+    parse_locations, parse_range, parse_text_edit,
 };
 
 type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
@@ -25,6 +26,7 @@ pub struct LspClient {
     next_id: AtomicI64,
     trigger_chars: Vec<String>,
     supports_formatting: bool,
+    supports_folding_range: bool,
     _closer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -103,6 +105,7 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             trigger_chars: vec![".".to_string(), ":".to_string()],
             supports_formatting: true,
+            supports_folding_range: false,
             _closer: Mutex::new(Some(closer)),
         };
 
@@ -147,6 +150,10 @@ impl LspClient {
                     "formatting": {
                         "dynamicRegistration": false
                     },
+                    "foldingRange": {
+                        "dynamicRegistration": false,
+                        "lineFoldingOnly": true
+                    },
                     "publishDiagnostics": {
                         "relatedInformation": false
                     }
@@ -187,6 +194,10 @@ impl LspClient {
                 client.supports_formatting =
                     !fmt_cap.is_null() && fmt_cap.as_bool() != Some(false);
             }
+            if let Some(fold_cap) = caps.get("foldingRangeProvider") {
+                client.supports_folding_range =
+                    !fold_cap.is_null() && fold_cap.as_bool() != Some(false);
+            }
         }
         for ch in extra_trigger_chars {
             if !ch.is_empty() && !client.trigger_chars.contains(&ch) {
@@ -208,6 +219,10 @@ impl LspClient {
 
     pub fn supports_formatting(&self) -> bool {
         self.supports_formatting
+    }
+
+    pub fn supports_folding_range(&self) -> bool {
+        self.supports_folding_range
     }
 
     pub fn did_open(&self, uri: &str, language_id: &str, version: i32, text: &str) -> Result<()> {
@@ -368,6 +383,25 @@ impl LspClient {
                 .then_with(|| b.range.end.cmp(&a.range.end))
         });
         Ok(edits)
+    }
+
+    /// Requests semantic code folding ranges from the language plugin (`textDocument/foldingRange`).
+    pub async fn folding_ranges(&self, uri: &str) -> Result<Vec<LspFoldingRange>> {
+        if !self.supports_folding_range {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+        });
+        let val = self
+            .request_with_timeout("textDocument/foldingRange", params, Duration::from_secs(6))
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut ranges: Vec<LspFoldingRange> = arr.iter().filter_map(parse_folding_range).collect();
+        ranges.sort_by_key(|r| (r.start_line, r.end_line));
+        Ok(ranges)
     }
 
     pub async fn shutdown(&self) {

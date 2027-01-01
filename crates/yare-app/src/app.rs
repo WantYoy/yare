@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, RichText, Stroke, Vec2, Window};
 use sweeteditor::{
     AutoIndentMode, CurrentLineRenderMode, DiagnosticSeverity, DiagnosticSpan, Document, Editor,
-    EditorOptions, FoldArrowMode, ScrollbarConfig, SpanLayer, WrapMode,
+    EditorOptions, FoldArrowMode, FoldRegion, ScrollbarConfig, SpanLayer, WrapMode,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -362,6 +362,7 @@ impl YareApp {
                 tab.lsp_uri = Some(new_uri);
                 if uri_changed {
                     tab.lsp_opened = false;
+                    tab.lsp_folding_active = false;
                 }
 
                 let parent_dir = local_fs::parent_local_path(&path_str);
@@ -823,6 +824,7 @@ impl YareApp {
             lsp_version: 1,
             lsp_opened: false,
             lsp_dirty_sync: false,
+            lsp_folding_active: false,
             last_lsp_edit_at: None,
             diagnostics: initial_diags,
         };
@@ -1061,6 +1063,10 @@ impl YareApp {
                             == Some(key.clone())
                         {
                             self.tabs[i].lsp_opened = false;
+                            if self.tabs[i].lsp_folding_active {
+                                self.tabs[i].lsp_folding_active = false;
+                                self.tabs[i].needs_highlight = true;
+                            }
                         }
                     }
                 }
@@ -1164,6 +1170,34 @@ impl YareApp {
                         }
                     }
                 }
+                AppEvent::LspFoldingRanges {
+                    scope,
+                    uri,
+                    version,
+                    ranges,
+                } => {
+                    let is_remote = scope == LspScope::Remote;
+                    let path = uri_to_path(&uri, is_remote);
+                    for tab in &mut self.tabs {
+                        if tab.source.is_remote() == is_remote
+                            && tab.lsp_version == version
+                            && (tab.lsp_uri.as_deref() == Some(uri.as_str())
+                                || paths_equivalent(&tab.path, &path, is_remote))
+                        {
+                            let regions: Vec<FoldRegion> = ranges
+                                .iter()
+                                .map(|r| FoldRegion {
+                                    start_line: r.start_line,
+                                    end_line: r.end_line,
+                                    collapsed: false,
+                                })
+                                .collect();
+                            let _ = tab.editor.set_fold_regions(&regions);
+                            tab.lsp_folding_active = true;
+                            tab.render_model = None;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1194,7 +1228,10 @@ impl YareApp {
                     }
                 }
                 let structure = analyze_structure(&text, tab_size);
-                let _ = tab.editor.set_fold_regions(&structure.fold_regions);
+                // Only apply language-agnostic indentation folding when no LSP plugin owns folding
+                if !tab.lsp_folding_active {
+                    let _ = tab.editor.set_fold_regions(&structure.fold_regions);
+                }
                 let _ = tab.editor.set_indent_guides(&structure.indent_guides);
                 tab.render_model = None;
             }
@@ -1334,6 +1371,10 @@ impl YareApp {
         for i in 0..self.tabs.len() {
             if self.tab_lsp_binding(&self.tabs[i]).is_none() {
                 self.tabs[i].lsp_opened = false;
+                if self.tabs[i].lsp_folding_active {
+                    self.tabs[i].lsp_folding_active = false;
+                    self.tabs[i].needs_highlight = true;
+                }
                 if !self.tabs[i].diagnostics.is_empty() {
                     self.tabs[i].diagnostics.clear();
                     apply_diagnostics_to_tab(&mut self.tabs[i]);
@@ -1565,6 +1606,24 @@ impl YareApp {
                     {
                         tab.lsp_opened = true;
                         tab.lsp_dirty_sync = false;
+                        if client.supports_folding_range() {
+                            let scope = key.0;
+                            let version = tab.lsp_version;
+                            let tx = self.event_tx.clone();
+                            let ctx = self.egui_ctx.clone();
+                            let uri_req = uri.clone();
+                            self.rt.spawn(async move {
+                                if let Ok(ranges) = client.folding_ranges(&uri_req).await {
+                                    let _ = tx.send(AppEvent::LspFoldingRanges {
+                                        scope,
+                                        uri: uri_req,
+                                        version,
+                                        ranges,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                            });
+                        }
                     }
                 }
             } else if tab.lsp_dirty_sync {
@@ -1581,6 +1640,24 @@ impl YareApp {
                     let text = doc.text_utf8();
                     let _ = client.did_change(&uri, tab.lsp_version, &text);
                     tab.lsp_dirty_sync = false;
+                    if client.supports_folding_range() {
+                        let scope = key.0;
+                        let version = tab.lsp_version;
+                        let tx = self.event_tx.clone();
+                        let ctx = self.egui_ctx.clone();
+                        let uri_req = uri.clone();
+                        self.rt.spawn(async move {
+                            if let Ok(ranges) = client.folding_ranges(&uri_req).await {
+                                let _ = tx.send(AppEvent::LspFoldingRanges {
+                                    scope,
+                                    uri: uri_req,
+                                    version,
+                                    ranges,
+                                });
+                                ctx.request_repaint();
+                            }
+                        });
+                    }
                 }
             }
         }

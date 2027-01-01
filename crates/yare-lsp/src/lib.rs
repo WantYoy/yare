@@ -7,8 +7,9 @@ pub use client::LspClient;
 pub use framing::{LspFrameDecoder, encode_lsp_message};
 pub use transport::LspTransport;
 pub use types::{
-    LspCompletionItem, LspDiagnostic, LspEvent, LspHover, LspLocation, LspPosition, LspRange,
-    LspSeverity, LspTextEdit, path_to_uri, strip_snippet_placeholders, uri_to_path,
+    LspCompletionItem, LspDiagnostic, LspEvent, LspFoldingRange, LspHover, LspLocation,
+    LspPosition, LspRange, LspSeverity, LspTextEdit, path_to_uri, strip_snippet_placeholders,
+    uri_to_path,
 };
 
 #[cfg(test)]
@@ -100,7 +101,8 @@ mod tests {
                                             "completionProvider": { "triggerCharacters": [".", ":"] },
                                             "hoverProvider": true,
                                             "definitionProvider": true,
-                                            "documentFormattingProvider": true
+                                            "documentFormattingProvider": true,
+                                            "foldingRangeProvider": true
                                         }
                                     }
                                 }),
@@ -217,6 +219,19 @@ mod tests {
                                 }),
                             );
                         }
+                        "textDocument/foldingRange" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [
+                                        { "startLine": 0, "endLine": 4, "kind": "imports" },
+                                        { "startLine": 6, "endLine": 18 }
+                                    ]
+                                }),
+                            );
+                        }
                         "shutdown" => {
                             send(
                                 &server_out_tx,
@@ -295,6 +310,19 @@ mod tests {
             .unwrap();
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].new_text, "fn ok");
+
+        // Plugin-provided semantic folding ranges (`textDocument/foldingRange`)
+        assert!(client.supports_folding_range());
+        let folds = client
+            .folding_ranges("file:///workspace/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(folds.len(), 2);
+        assert_eq!(folds[0].start_line, 0);
+        assert_eq!(folds[0].end_line, 4);
+        assert_eq!(folds[0].kind.as_deref(), Some("imports"));
+        assert_eq!(folds[1].start_line, 6);
+        assert_eq!(folds[1].end_line, 18);
 
         client.shutdown().await;
         let _ = mock_server.await;

@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState};
 use yare_lsp::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspHover, LspLocation, LspSeverity, LspTextEdit,
+    LspClient, LspCompletionItem, LspDiagnostic, LspFoldingRange, LspHover, LspLocation, LspSeverity,
+    LspTextEdit,
 };
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
@@ -229,6 +230,12 @@ pub enum AppEvent {
         tab_path: String,
         edits: Vec<LspTextEdit>,
     },
+    LspFoldingRanges {
+        scope: LspScope,
+        uri: String,
+        version: i32,
+        ranges: Vec<LspFoldingRange>,
+    },
 }
 
 pub struct EditorTab {
@@ -251,6 +258,7 @@ pub struct EditorTab {
     pub lsp_version: i32,
     pub lsp_opened: bool,
     pub lsp_dirty_sync: bool,
+    pub lsp_folding_active: bool,
     pub last_lsp_edit_at: Option<Instant>,
     pub diagnostics: Vec<LspDiagnostic>,
 }

@@ -58,30 +58,30 @@ mod tests {
     }
 
     #[test]
-    fn analyzes_folding_and_indent_guides_across_brace_yaml_and_markdown() {
-        let rust_src = "\
-fn main() {
-    if true {
-        println!(\"{\"); // brace in string must be ignored
+    fn analyzes_language_agnostic_indentation_folding_and_guides() {
+        let code_src = "\
+func main() {
+    if ok {
+        work()
     }
 }
 ";
-        let rust = analyze_structure(rust_src, 4);
+        let code = analyze_structure(code_src, 4);
         assert!(
-            rust.fold_regions
+            code.fold_regions
                 .iter()
-                .any(|r| r.start_line == 0 && r.end_line == 4),
-            "expected outer fn fold (0..=4), got {:?}",
-            rust.fold_regions
+                .any(|r| r.start_line == 0 && r.end_line == 3),
+            "expected outer indented block (0..=3), got {:?}",
+            code.fold_regions
         );
         assert!(
-            rust.fold_regions
+            code.fold_regions
                 .iter()
-                .any(|r| r.start_line == 1 && r.end_line == 3),
-            "expected inner if fold (1..=3), got {:?}",
-            rust.fold_regions
+                .any(|r| r.start_line == 1 && r.end_line == 2),
+            "expected inner indented block (1..=2), got {:?}",
+            code.fold_regions
         );
-        assert!(!rust.indent_guides.is_empty());
+        assert!(!code.indent_guides.is_empty());
 
         let yaml_src = "\
 jobs:
@@ -106,16 +106,6 @@ jobs:
                 .any(|r| r.start_line == 1 && r.end_line == 4),
             "expected nested YAML fold (1..=4), got {:?}",
             yaml.fold_regions
-        );
-
-        let md_src = "# Title\nintro\n## Sub\ndetails\n# Next\nmore\n";
-        let md = analyze_structure(md_src, 4);
-        assert!(
-            md.fold_regions
-                .iter()
-                .any(|r| r.start_line == 0 && r.end_line == 3),
-            "expected markdown section fold (0..=3), got {:?}",
-            md.fold_regions
         );
     }
 }

@@ -107,6 +107,15 @@ pub struct LspLocation {
     pub range: LspRange,
 }
 
+/// Semantic code folding range returned by an LSP plugin (`textDocument/foldingRange`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspFoldingRange {
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Standard LSP kind: `"comment"`, `"imports"`, `"region"`, or plugin-defined.
+    pub kind: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum LspEvent {
     Diagnostics {
@@ -401,4 +410,18 @@ pub(crate) fn parse_locations(v: &Value) -> Vec<LspLocation> {
     } else {
         Vec::new()
     }
+}
+
+pub(crate) fn parse_folding_range(v: &Value) -> Option<LspFoldingRange> {
+    let start_line = v.get("startLine")?.as_u64()? as u32;
+    let end_line = v.get("endLine")?.as_u64()? as u32;
+    if end_line <= start_line {
+        return None;
+    }
+    let kind = v.get("kind").and_then(Value::as_str).map(String::from);
+    Some(LspFoldingRange {
+        start_line,
+        end_line,
+        kind,
+    })
 }

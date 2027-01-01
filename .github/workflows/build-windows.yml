@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository with SweetEditor submodule
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -76,7 +76,7 @@ jobs:
           ls -lh
 
       - name: Upload Linux Relay & Agent Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: yare-linux-relay-and-agents
           path: dist-linux/*
@@ -86,7 +86,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository with SweetEditor submodule
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -139,7 +139,7 @@ jobs:
           Get-ChildItem dist
 
       - name: Upload Windows Installer & Agent Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: yare-windows-x86_64
           path: |
@@ -161,6 +161,6 @@ jobs:
           merge-multiple: true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
