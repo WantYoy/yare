@@ -2794,7 +2794,9 @@ impl eframe::App for YareApp {
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
                 )
-                .show(ui, |ui| match self.sidebar_view {
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
+                    match self.sidebar_view {
                     SidebarView::Explorer => {
                         let mode = self.explorer_mode;
                         let remote_connected = self.connection_info.is_some();
@@ -2828,6 +2830,7 @@ impl eframe::App for YareApp {
                             self.handle_plugins_panel_action(act);
                         }
                     }
+                }
                 });
         }
 

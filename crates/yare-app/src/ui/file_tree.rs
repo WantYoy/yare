@@ -35,14 +35,12 @@ pub fn show_file_tree(
 ) -> Option<FileTreeAction> {
     let mut action = None;
 
-    // Top EXPLORER header bar
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("EXPLORER")
-                .size(11.0)
-                .color(theme::TEXT_SECONDARY),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // Top EXPLORER header bar (allocated strictly within available width so sidebar never drifts)
+    let header_w = ui.available_width().max(60.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(header_w, 20.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let has_workspace = !state.root_dir.is_empty();
             if has_workspace {
@@ -67,51 +65,78 @@ pub fn show_file_tree(
             {
                 action = Some(FileTreeAction::OpenLocalFolderDialog);
             }
-        });
-    });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("EXPLORER")
+                            .size(11.0)
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .truncate(),
+                );
+            });
+        },
+    );
 
-    // Mode switcher when remote is connected (lets user browse either Local or Remote)
+    // Mode switcher when remote is connected (fixed to available width so long host labels never widen sidebar)
     if remote_connected {
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let local_btn = egui::Button::new(
-                RichText::new("Local")
-                    .size(11.5)
-                    .color(if mode == ExplorerMode::Local {
-                        theme::TEXT_BRIGHT
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-            )
-            .fill(if mode == ExplorerMode::Local {
-                theme::BG_LIST_ACTIVE
-            } else {
-                theme::BG_ELEVATED
-            });
-            if ui.add(local_btn).clicked() && mode != ExplorerMode::Local {
-                action = Some(FileTreeAction::SwitchMode(ExplorerMode::Local));
-            }
+        let switch_w = ui.available_width().max(60.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(switch_w, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let local_w = 50.0f32.min((switch_w * 0.35).max(40.0));
+                let local_btn = egui::Button::new(
+                    RichText::new("Local")
+                        .size(11.5)
+                        .color(if mode == ExplorerMode::Local {
+                            theme::TEXT_BRIGHT
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                )
+                .fill(if mode == ExplorerMode::Local {
+                    theme::BG_LIST_ACTIVE
+                } else {
+                    theme::BG_ELEVATED
+                });
+                if ui
+                    .add_sized(Vec2::new(local_w, 20.0), local_btn)
+                    .clicked()
+                    && mode != ExplorerMode::Local
+                {
+                    action = Some(FileTreeAction::SwitchMode(ExplorerMode::Local));
+                }
 
-            let remote_title = remote_label.unwrap_or("Remote");
-            let remote_btn = egui::Button::new(
-                RichText::new(remote_title)
-                    .size(11.5)
-                    .color(if mode == ExplorerMode::Remote {
-                        theme::TEXT_BRIGHT
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-            )
-            .fill(if mode == ExplorerMode::Remote {
-                theme::ACCENT_REMOTE
-            } else {
-                theme::BG_ELEVATED
-            });
-            if ui.add(remote_btn).clicked() && mode != ExplorerMode::Remote {
-                action = Some(FileTreeAction::SwitchMode(ExplorerMode::Remote));
-            }
-        });
+                let remote_title = remote_label.unwrap_or("Remote");
+                let remote_w = (switch_w - local_w - 4.0).max(40.0);
+                let remote_btn = egui::Button::new(
+                    RichText::new(remote_title)
+                        .size(11.5)
+                        .color(if mode == ExplorerMode::Remote {
+                            theme::TEXT_BRIGHT
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                )
+                .truncate()
+                .fill(if mode == ExplorerMode::Remote {
+                    theme::ACCENT_REMOTE
+                } else {
+                    theme::BG_ELEVATED
+                });
+                if ui
+                    .add_sized(Vec2::new(remote_w, 20.0), remote_btn)
+                    .on_hover_text(remote_title)
+                    .clicked()
+                    && mode != ExplorerMode::Remote
+                {
+                    action = Some(FileTreeAction::SwitchMode(ExplorerMode::Remote));
+                }
+            },
+        );
     }
 
     ui.add_space(2.0);
@@ -139,7 +164,7 @@ pub fn show_file_tree(
         );
         ui.add_space(10.0);
 
-        let btn_w = (ui.available_width() - 4.0).max(120.0);
+        let btn_w = (ui.available_width() - 4.0).clamp(40.0, ui.available_width().max(40.0));
         if ui
             .add_sized(
                 Vec2::new(btn_w, 28.0),
@@ -203,20 +228,17 @@ pub fn show_file_tree(
         return action;
     }
 
-    // Active workspace root bar (compact, editable path input)
+    // Active workspace root bar (truncated title + fixed-width path input so sidebar never self-expands)
     let folder_title = Path::new(&state.root_dir)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| state.root_dir.clone());
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(folder_title.to_uppercase())
-                .strong()
-                .size(11.5)
-                .color(theme::TEXT_PRIMARY),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    let title_row_w = ui.available_width().max(60.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(title_row_w, 18.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
             let tag = if mode == ExplorerMode::Remote {
                 "REMOTE"
             } else {
@@ -228,22 +250,42 @@ pub fn show_file_tree(
                 theme::TEXT_MUTED
             };
             ui.label(RichText::new(tag).size(10.0).color(color));
-        });
-    });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(folder_title.to_uppercase())
+                            .strong()
+                            .size(11.5)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .truncate(),
+                );
+            });
+        },
+    );
 
-    ui.horizontal(|ui| {
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut state.root_input)
-                .desired_width((ui.available_width() - 36.0).max(80.0))
-                .font(egui::TextStyle::Monospace),
-        );
-        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (ui.small_button("Go").clicked() || enter) && !state.root_input.trim().is_empty() {
-            action = Some(FileTreeAction::ChangeRoot(
-                state.root_input.trim().to_string(),
-            ));
-        }
-    });
+    let path_row_w = ui.available_width().max(60.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(path_row_w, 22.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let go_clicked = ui.small_button("Go").clicked();
+            let input_w = ui.available_width().max(40.0);
+            let edit = ui.add_sized(
+                Vec2::new(input_w, 20.0),
+                egui::TextEdit::singleline(&mut state.root_input)
+                    .clip_text(true)
+                    .font(egui::TextStyle::Monospace),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (go_clicked || enter) && !state.root_input.trim().is_empty() {
+                action = Some(FileTreeAction::ChangeRoot(
+                    state.root_input.trim().to_string(),
+                ));
+            }
+        },
+    );
 
     ui.add_space(4.0);
 
@@ -313,7 +355,7 @@ fn render_dir_children(
         let is_selected = state.selected_path.as_deref() == Some(entry.path.as_str());
 
         let row_h = 22.0;
-        let full_w = ui.available_width().max(120.0);
+        let full_w = ui.available_width().max(40.0);
         let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, row_h), Sense::click());
 
         let painter = ui.painter_at(row_rect);
@@ -694,6 +736,194 @@ mod tests {
         assert!(
             min_y < initial_y - 20.0,
             "file tree should scroll down on mouse wheel (initial_y={initial_y}, min_y={min_y})"
+        );
+    }
+
+    #[test]
+    fn file_tree_panel_keeps_user_resized_width_without_rebounding() {
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut tree = FileTreeState {
+            root_dir: "/home/dev/very-long-remote-workspace-directory-name".to_string(),
+            root_input: "/home/dev/very-long-remote-workspace-directory-name".to_string(),
+            ..Default::default()
+        };
+        tree.children.insert(
+            tree.root_dir.clone(),
+            vec![
+                RemoteEntry {
+                    name: "extremely_long_filename_that_should_clip_cleanly_without_expanding_panel.rs"
+                        .to_string(),
+                    path: "/home/dev/very-long-remote-workspace-directory-name/a.rs".to_string(),
+                    kind: EntryKind::File,
+                    size: 128,
+                    modified_epoch_secs: None,
+                    permissions: None,
+                },
+            ],
+        );
+
+        let run_frame = |tree: &mut FileTreeState, raw_input: egui::RawInput| -> f32 {
+            let mut panel_w = 0.0f32;
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let resp = egui::Panel::left("yare_file_explorer_resize_test")
+                    .resizable(true)
+                    .default_size(256.0)
+                    .size_range(170.0..=520.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::BG_SIDEBAR)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                    )
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
+                        show_file_tree(
+                            ui,
+                            tree,
+                            ExplorerMode::Remote,
+                            true,
+                            Some("⚡ P2P: my-very-long-cloud-pc-name"),
+                            true,
+                        );
+                    });
+                panel_w = resp.response.rect.width();
+                egui::CentralPanel::default().show(ui, |_| {});
+            });
+            out.textures_delta.clear();
+            panel_w
+        };
+
+        // Initial 20 idle frames must stay strictly at default 256px (never creep toward 520px!)
+        let mut last_w = 0.0;
+        for i in 0..20 {
+            last_w = run_frame(
+                &mut tree,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(i as f64 * 0.016),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            (last_w - 256.0).abs() <= 2.0,
+            "default panel width drifted instead of staying at 256px: got {last_w}"
+        );
+
+        // Simulate user dragging the right edge from x=256 to x=340 and releasing
+        let _ = run_frame(
+            &mut tree,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.5),
+                events: vec![
+                    egui::Event::PointerMoved(Pos2::new(256.0, 200.0)),
+                    egui::Event::PointerButton {
+                        pos: Pos2::new(256.0, 200.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let _ = run_frame(
+            &mut tree,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.52),
+                events: vec![egui::Event::PointerMoved(Pos2::new(340.0, 200.0))],
+                ..Default::default()
+            },
+        );
+        let _ = run_frame(
+            &mut tree,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(0.54),
+                events: vec![egui::Event::PointerButton {
+                    pos: Pos2::new(340.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+
+        // Run 30 post-drag frames: width MUST remain locked at ~340px and NEVER rebound to 520px!
+        for i in 0..30 {
+            last_w = run_frame(
+                &mut tree,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(0.6 + i as f64 * 0.016),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            (last_w - 340.0).abs() <= 4.0,
+            "panel width rebounded after widening! expected ~340px, got {last_w}"
+        );
+
+        // Now drag the right edge NARROWER from x=340 down to x=190 and release
+        let _ = run_frame(
+            &mut tree,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(1.2),
+                events: vec![
+                    egui::Event::PointerMoved(Pos2::new(340.0, 200.0)),
+                    egui::Event::PointerButton {
+                        pos: Pos2::new(340.0, 200.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let _ = run_frame(
+            &mut tree,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(1.22),
+                events: vec![egui::Event::PointerMoved(Pos2::new(190.0, 200.0))],
+                ..Default::default()
+            },
+        );
+        let _ = run_frame(
+            &mut tree,
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                time: Some(1.24),
+                events: vec![egui::Event::PointerButton {
+                    pos: Pos2::new(190.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+        );
+
+        for i in 0..30 {
+            last_w = run_frame(
+                &mut tree,
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(1.3 + i as f64 * 0.016),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(
+            (last_w - 190.0).abs() <= 4.0,
+            "panel width rebounded after narrowing! expected ~190px, got {last_w}"
         );
     }
 }

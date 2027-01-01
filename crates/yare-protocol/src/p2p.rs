@@ -322,22 +322,45 @@ pub async fn bind_and_discover_candidates(
         }
     }
 
-    // Send authenticated probe to relay UDP rendezvous + RFC 5389 STUN probes in parallel
     let probe_nonce = random_nonce_16()?;
-    let relay_probe = encode_relay_probe(token, &probe_nonce);
+    let mut buf = [0u8; 512];
+    let mut got_external = false;
 
-    let mut stun_tx_id = [0u8; 12];
-    stun_tx_id.copy_from_slice(&probe_nonce[..12]);
-    let stun_req = encode_stun_binding_request(&stun_tx_id);
-
-    let mut sent_any_external = false;
+    // Phase 1 (Fast path, ~30ms): probe our own relay UDP rendezvous port first so we skip
+    // public STUN DNS latency whenever the relay's UDP port is reachable.
     if let Some(relay_addr) = relay_udp_addr {
+        let relay_probe = encode_relay_probe(token, &probe_nonce);
         let _ = socket.send_to(&relay_probe, relay_addr).await;
-        sent_any_external = true;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(240);
+        let mut resend_at = tokio::time::Instant::now() + Duration::from_millis(95);
+        while tokio::time::Instant::now() < deadline {
+            let now = tokio::time::Instant::now();
+            if now >= resend_at {
+                let _ = socket.send_to(&relay_probe, relay_addr).await;
+                resend_at = deadline + Duration::from_secs(1);
+            }
+            let wait = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(80));
+            if let Ok(Ok((n, _from))) =
+                tokio::time::timeout(wait, socket.recv_from(&mut buf)).await
+                && let Some(obs) = decode_relay_probe_ack(token, &buf[..n], &probe_nonce)
+            {
+                push_cand(obs);
+                got_external = true;
+                break;
+            }
+        }
     }
 
-    let mut stun_addrs = Vec::new();
-    if allow_public_stun {
+    // Phase 2 (Fallback): only query public RFC 5389 STUN servers if relay UDP was unavailable
+    if !got_external && allow_public_stun {
+        let mut stun_tx_id = [0u8; 12];
+        stun_tx_id.copy_from_slice(&probe_nonce[..12]);
+        let stun_req = encode_stun_binding_request(&stun_tx_id);
+
+        let mut stun_addrs = Vec::new();
         for &host in DEFAULT_STUN_SERVERS {
             if let Ok(Ok(resolved)) =
                 tokio::time::timeout(Duration::from_millis(160), tokio::net::lookup_host(host))
@@ -347,49 +370,32 @@ pub async fn bind_and_discover_candidates(
                     if addr.is_ipv4() {
                         stun_addrs.push(addr);
                         let _ = socket.send_to(&stun_req, addr).await;
-                        sent_any_external = true;
                         break;
                     }
                 }
             }
         }
-    }
 
-    if sent_any_external {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(420);
-        let mut resend_at = tokio::time::Instant::now() + Duration::from_millis(140);
-        let mut buf = [0u8; 512];
-        let mut got_external = false;
-
-        while tokio::time::Instant::now() < deadline {
-            let now = tokio::time::Instant::now();
-            if now >= resend_at {
-                if let Some(relay_addr) = relay_udp_addr {
-                    let _ = socket.send_to(&relay_probe, relay_addr).await;
-                }
-                for &addr in &stun_addrs {
-                    let _ = socket.send_to(&stun_req, addr).await;
-                }
-                resend_at = deadline + Duration::from_secs(1);
-            }
-            let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(80));
-            if let Ok(Ok((n, _from))) =
-                tokio::time::timeout(wait, socket.recv_from(&mut buf)).await
-            {
-                let pkt = &buf[..n];
-                if let Some(obs) = decode_relay_probe_ack(token, pkt, &probe_nonce) {
-                    push_cand(obs);
-                    // Relay probe is authoritative
-                    break;
-                }
-                if let Some(obs) = decode_stun_binding_response(pkt, &stun_tx_id) {
-                    push_cand(obs);
-                    if !got_external {
-                        got_external = true;
-                        if relay_udp_addr.is_none() {
-                            break;
-                        }
+        if !stun_addrs.is_empty() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(360);
+            let mut resend_at = tokio::time::Instant::now() + Duration::from_millis(130);
+            while tokio::time::Instant::now() < deadline {
+                let now = tokio::time::Instant::now();
+                if now >= resend_at {
+                    for &addr in &stun_addrs {
+                        let _ = socket.send_to(&stun_req, addr).await;
                     }
+                    resend_at = deadline + Duration::from_secs(1);
+                }
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(80));
+                if let Ok(Ok((n, _from))) =
+                    tokio::time::timeout(wait, socket.recv_from(&mut buf)).await
+                    && let Some(obs) = decode_stun_binding_response(&buf[..n], &stun_tx_id)
+                {
+                    push_cand(obs);
+                    break;
                 }
             }
         }

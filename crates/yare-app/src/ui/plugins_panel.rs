@@ -104,17 +104,20 @@ pub fn show_plugins_panel(
                 ui.add_space(4.0);
 
                 ui.label(RichText::new("Plugin ID").size(10.5).color(theme::TEXT_MUTED));
-                ui.add(
+                let field_w = ui.available_width().max(40.0);
+                ui.add_sized(
+                    Vec2::new(field_w, 20.0),
                     egui::TextEdit::singleline(&mut form.id)
                         .hint_text("rust-analyzer")
-                        .desired_width(f32::INFINITY),
+                        .clip_text(true),
                 );
 
                 ui.label(RichText::new("Display Name").size(10.5).color(theme::TEXT_MUTED));
-                ui.add(
+                ui.add_sized(
+                    Vec2::new(field_w, 20.0),
                     egui::TextEdit::singleline(&mut form.name)
                         .hint_text("Rust Analyzer")
-                        .desired_width(f32::INFINITY),
+                        .clip_text(true),
                 );
 
                 ui.label(
@@ -122,10 +125,11 @@ pub fn show_plugins_panel(
                         .size(10.5)
                         .color(theme::TEXT_MUTED),
                 );
-                ui.add(
+                ui.add_sized(
+                    Vec2::new(field_w, 20.0),
                     egui::TextEdit::singleline(&mut form.language_id)
                         .hint_text("rust")
-                        .desired_width(f32::INFINITY),
+                        .clip_text(true),
                 );
 
                 ui.label(
@@ -133,10 +137,11 @@ pub fn show_plugins_panel(
                         .size(10.5)
                         .color(theme::TEXT_MUTED),
                 );
-                ui.add(
+                ui.add_sized(
+                    Vec2::new(field_w, 20.0),
                     egui::TextEdit::singleline(&mut form.extensions)
                         .hint_text("rs")
-                        .desired_width(f32::INFINITY),
+                        .clip_text(true),
                 );
 
                 ui.label(
@@ -144,10 +149,11 @@ pub fn show_plugins_panel(
                         .size(10.5)
                         .color(theme::TEXT_MUTED),
                 );
-                ui.add(
+                ui.add_sized(
+                    Vec2::new(field_w, 20.0),
                     egui::TextEdit::singleline(&mut form.command)
                         .hint_text("rust-analyzer")
-                        .desired_width(f32::INFINITY),
+                        .clip_text(true),
                 );
 
                 if let Some(err) = &form.error {
@@ -374,11 +380,14 @@ pub fn show_plugins_panel(
                             );
                         }
                         if let Some(lsp) = &plugin.manifest.lsp {
-                            ui.label(
-                                RichText::new(format!("LSP: {}", lsp.full_command()))
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(theme::TEXT_SECONDARY),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("LSP: {}", lsp.full_command()))
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .truncate(),
                             );
                         }
                     });
