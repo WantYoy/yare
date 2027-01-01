@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::jsonc::parse_jsonc;
 use crate::{
     GrammarContribution, GrammarEngine, LanguageConfiguration, PluginLanguage, PluginLspConfig,
-    PluginManifest, SnippetContribution, ThemeContribution,
+    PluginManifest, SnippetContribution, ThemeContribution, dir_size_bytes, find_doc_file,
 };
 
 /// A VS Code color theme loaded dynamically from an installed `.vsix` extension.
@@ -401,6 +401,78 @@ fn parse_vsix_manifest_from_dir(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let license = pkg
+        .get("license")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let repository = pkg.get("repository").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.get("url").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("git+").unwrap_or(s).to_string())
+    });
+    let homepage = pkg
+        .get("homepage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let categories = pkg
+        .get("categories")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| resolve_nls(s, nls))
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let keywords = pkg
+        .get("keywords")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let icon_path = pkg
+        .get("icon")
+        .and_then(Value::as_str)
+        .and_then(|rel| resolve_ext_asset(root, rel));
+    let js_entrypoint = pkg
+        .get("main")
+        .or_else(|| pkg.get("browser"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut activation_languages = Vec::new();
+    if let Some(arr) = pkg.get("activationEvents").and_then(Value::as_array) {
+        for ev in arr {
+            if let Some(s) = ev.as_str()
+                && let Some(lang) = s.trim().strip_prefix("onLanguage:")
+            {
+                let clean = lang.trim();
+                if !clean.is_empty()
+                    && !activation_languages
+                        .iter()
+                        .any(|x: &String| x.eq_ignore_ascii_case(clean))
+                {
+                    activation_languages.push(clean.to_string());
+                }
+            }
+        }
+    }
+    let readme_path = find_doc_file(root, &["README.md", "readme.md", "README.txt", "README"]);
+    let changelog_path = find_doc_file(root, &["CHANGELOG.md", "changelog.md", "HISTORY.md"]);
+    let installed_size_bytes = dir_size_bytes(root);
 
     let mut languages = Vec::new();
     let mut grammars = Vec::new();
@@ -558,11 +630,22 @@ fn parse_vsix_manifest_from_dir(
         version,
         description,
         author,
+        license,
+        repository,
+        homepage,
+        categories,
+        keywords,
         languages,
         lsp,
         grammars,
         themes,
         snippets,
+        readme_path,
+        changelog_path,
+        icon_path,
+        activation_languages,
+        js_entrypoint,
+        installed_size_bytes,
     })
 }
 

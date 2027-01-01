@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use openvsx::{
-    DEFAULT_OPENVSX_URL, OpenVsxExtension, OpenVsxSearchResponse, download_vsix, search_openvsx,
+    DEFAULT_OPENVSX_URL, OpenVsxExtension, OpenVsxExtensionDetails, OpenVsxSearchResponse,
+    download_vsix, fetch_openvsx_details, search_openvsx,
 };
 pub use vsix::{
     LoadedSnippet, LoadedVscodeTheme, VscodeTokenColor, install_vsix_bytes, install_vsix_file,
@@ -102,6 +103,16 @@ pub struct PluginManifest {
     #[serde(default)]
     pub author: String,
     #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
     pub languages: Vec<PluginLanguage>,
     #[serde(default)]
     pub lsp: Option<PluginLspConfig>,
@@ -111,6 +122,21 @@ pub struct PluginManifest {
     pub themes: Vec<ThemeContribution>,
     #[serde(skip)]
     pub snippets: Vec<SnippetContribution>,
+    #[serde(skip)]
+    pub readme_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub changelog_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub icon_path: Option<PathBuf>,
+    /// Languages declared via VS Code `activationEvents` (`onLanguage:<id>`).
+    #[serde(skip)]
+    pub activation_languages: Vec<String>,
+    /// Non-empty when a VS Code `.vsix` declares a JS Extension Host entrypoint (`main`/`browser`).
+    #[serde(skip)]
+    pub js_entrypoint: Option<String>,
+    /// Approximate unpacked size on disk in bytes (0 for single-file manifests).
+    #[serde(skip)]
+    pub installed_size_bytes: u64,
 }
 
 fn default_version() -> String {
@@ -152,6 +178,10 @@ pub struct PluginLspConfig {
     /// Optional arguments appended to `command`.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Optional explicit language IDs (e.g. `["rust"]`) when binding LSP to a language defined by
+    /// another plugin or a VS Code `.vsix` without `contributes.languages`.
+    #[serde(default)]
+    pub languages: Vec<String>,
     /// Optional fallback full commands declared by this external plugin.
     #[serde(default)]
     pub fallback_commands: Vec<String>,
@@ -639,10 +669,13 @@ impl PluginRegistry {
         out
     }
 
-    /// Resolves the enabled LSP plugin (if any) matching a file path's filename or extension.
+    /// Resolves the enabled LSP plugin (if any) matching a file path's filename, extension,
+    /// or cross-plugin language ID (including VS Code `.vsix` `onLanguage:<id>` activation events
+    /// and companion `yare-lsp.toml` language bindings).
     pub fn resolve_lsp_for_path(&self, path: &str) -> Option<ResolvedLspPlugin> {
         let (filename_lower, ext_lower) = split_filename_ext(path);
 
+        // Pass 1: direct match against this plugin's own `[[languages]]`
         for plugin in &self.plugins {
             if !plugin.enabled {
                 continue;
@@ -655,21 +688,111 @@ impl PluginRegistry {
             }
             for lang in &plugin.manifest.languages {
                 if language_matches(lang, &filename_lower, ext_lower.as_deref()) {
-                    return Some(ResolvedLspPlugin {
-                        plugin_id: plugin.manifest.id.clone(),
-                        plugin_name: plugin.manifest.name.clone(),
-                        language_id: lang.id.clone(),
-                        command: lsp.full_command(),
-                        unix_launch_command: lsp.unix_launch_command(),
-                        initialization_options: lsp.initialization_options_json(),
-                        trigger_characters: lsp.trigger_characters.clone(),
-                        install_command: lsp.install_command.clone(),
-                    });
+                    return Some(build_resolved_lsp(plugin, lsp, &lang.id));
                 }
             }
         }
+
+        // Pass 2: cross-plugin match by resolved language ID (e.g. `rust-lang.rust-analyzer`
+        // declaring `activationEvents: ["onLanguage:rust"]` + companion `yare-lsp.toml` while
+        // `yare.sweetline-rust` or `vscode.rust` supplies the `.rs` -> `rust` mapping).
+        if let Some(resolved_lang) = self.resolve_language_for_path(path) {
+            let lang_id = resolved_lang.id.as_str();
+            for plugin in &self.plugins {
+                if !plugin.enabled {
+                    continue;
+                }
+                let Some(lsp) = &plugin.manifest.lsp else {
+                    continue;
+                };
+                if lsp.command.trim().is_empty() {
+                    continue;
+                }
+                let matches_lang = lsp
+                    .languages
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(lang_id))
+                    || plugin
+                        .manifest
+                        .activation_languages
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case(lang_id))
+                    || plugin
+                        .manifest
+                        .languages
+                        .iter()
+                        .any(|l| l.id.eq_ignore_ascii_case(lang_id));
+                if matches_lang {
+                    return Some(build_resolved_lsp(plugin, lsp, lang_id));
+                }
+            }
+        }
+
         None
     }
+}
+
+fn build_resolved_lsp(
+    plugin: &InstalledPlugin,
+    lsp: &PluginLspConfig,
+    lang_id: &str,
+) -> ResolvedLspPlugin {
+    ResolvedLspPlugin {
+        plugin_id: plugin.manifest.id.clone(),
+        plugin_name: plugin.manifest.name.clone(),
+        language_id: lang_id.to_string(),
+        command: lsp.full_command(),
+        unix_launch_command: lsp.unix_launch_command(),
+        initialization_options: lsp.initialization_options_json(),
+        trigger_characters: lsp.trigger_characters.clone(),
+        install_command: lsp.install_command.clone(),
+    }
+}
+
+pub(crate) fn find_doc_file(root: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            files.push((name.to_string(), p));
+        }
+    }
+    for wanted in candidates {
+        if let Some((_, path)) = files
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+        {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
+pub(crate) fn dir_size_bytes(root: &Path) -> u64 {
+    fn walk(dir: &Path, depth: usize, total: &mut u64) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                *total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                walk(&entry.path(), depth + 1, total);
+            }
+        }
+    }
+    let mut total = 0u64;
+    walk(root, 0, &mut total);
+    total
 }
 
 fn push_unique_ci(dst: &mut Vec<String>, src: &[String]) {
@@ -947,6 +1070,116 @@ path = "./snippets/demo.json"
             reg.file_grammar_preference_key("/ws/Dockerfile"),
             "file:dockerfile"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vsix_activation_language_and_companion_lsp_resolves_across_plugins_with_readme() {
+        use std::io::Write;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "yare-vsix-lsp-detail-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Native `.yare` plugin defining `rust` language (`.rs`) + README.md
+        let mut yare_zip = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut yare_zip);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("plugin.toml", opts).unwrap();
+            zw.write_all(
+                br#"
+id = "yare.demo-rust-lang"
+name = "Rust Lang (.yare)"
+version = "1.0.0"
+license = "MIT"
+categories = ["Programming Languages"]
+repository = "https://example.com/yare"
+
+[[languages]]
+id = "rust"
+extensions = ["rs"]
+"#,
+            )
+            .unwrap();
+            zw.start_file("README.md", opts).unwrap();
+            zw.write_all(b"# Rust Lang\n\nNative yare plugin.\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let (yare_m, _) = install_yare_bytes(&tmp, yare_zip.get_ref()).unwrap();
+        assert!(yare_m.readme_path.as_deref().is_some_and(Path::is_file));
+        assert_eq!(yare_m.license.as_deref(), Some("MIT"));
+        assert!(yare_m.installed_size_bytes > 0);
+
+        // 2. VS Code `.vsix` mirroring `rust-lang.rust-analyzer`: JS entrypoint +
+        //    `activationEvents: ["onLanguage:rust"]` + README.md, with ZERO `contributes.languages`!
+        let mut vsix_zip = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut vsix_zip);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("extension/package.json", opts).unwrap();
+            zw.write_all(
+                br#"{
+                    "publisher": "rust-lang",
+                    "name": "rust-analyzer",
+                    "displayName": "rust-analyzer",
+                    "version": "0.3.3170",
+                    "description": "Rust language support for Visual Studio Code",
+                    "license": "MIT OR Apache-2.0",
+                    "main": "./out/main.js",
+                    "categories": ["Programming Languages", "Formatters"],
+                    "repository": { "type": "git", "url": "https://github.com/rust-lang/rust-analyzer" },
+                    "activationEvents": ["onLanguage:rust"],
+                    "contributes": {}
+                }"#,
+            )
+            .unwrap();
+            zw.start_file("extension/README.md", opts).unwrap();
+            zw.write_all(b"# rust-analyzer\n\nFast Rust IDE support.\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let (vsix_m, vsix_pkg_path) = install_vsix_bytes(&tmp, vsix_zip.get_ref()).unwrap();
+        assert_eq!(vsix_m.js_entrypoint.as_deref(), Some("./out/main.js"));
+        assert_eq!(vsix_m.activation_languages, vec!["rust".to_string()]);
+        assert!(vsix_m.readme_path.as_deref().is_some_and(Path::is_file));
+        assert_eq!(
+            vsix_m.repository.as_deref(),
+            Some("https://github.com/rust-lang/rust-analyzer")
+        );
+
+        // Before binding `yare-lsp.toml`, no LSP spawns (zero built-in probing)
+        let reg_before = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
+        assert!(reg_before.resolve_lsp_for_path("/cloud/src/main.rs").is_none());
+
+        // After saving companion `yare-lsp.toml` on the `.vsix`, `resolve_lsp_for_path` resolves
+        // `rust-analyzer` via cross-plugin `onLanguage:rust` + `yare.demo-rust-lang`'s `.rs` mapping!
+        let vsix_root = vsix_pkg_path.parent().unwrap();
+        save_extension_lsp_config(
+            vsix_root,
+            Some(&PluginLspConfig {
+                command: "rust-analyzer".into(),
+                args: Vec::new(),
+                languages: Vec::new(),
+                fallback_commands: Vec::new(),
+                initialization_options: None,
+                trigger_characters: vec![".".into(), ":".into()],
+                install_command: Some("rustup component add rust-analyzer".into()),
+                install_hint: None,
+            }),
+        )
+        .unwrap();
+
+        let reg_after = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
+        let resolved = reg_after
+            .resolve_lsp_for_path("/cloud/src/main.rs")
+            .expect("expected cross-plugin LSP resolution for .rs");
+        assert_eq!(resolved.plugin_id, "rust-lang.rust-analyzer");
+        assert_eq!(resolved.language_id, "rust");
+        assert_eq!(resolved.command, "rust-analyzer");
 
         let _ = fs::remove_dir_all(&tmp);
     }

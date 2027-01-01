@@ -24,6 +24,10 @@ name = "Yare Themes"
 version = "1.0.0"
 description = "Official Yare Dark (pure black) and Yare Light color themes for workbench UI, SweetLine, TextMate, and LSP semantic tokens."
 author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+categories = ["Themes"]
+readme = "./README.md"
 
 [[themes]]
 label = "Yare Dark"
@@ -34,6 +38,24 @@ path = "./themes/yare-dark.json"
 label = "Yare Light"
 ui_theme = "vs"
 path = "./themes/yare-light.json"
+"""
+
+README_MD = """\
+# Yare Themes
+
+Official external color theme package for **yare**, containing both a true pure-black dark theme and a crisp daylight theme.
+
+## Included Themes
+
+- **Yare Dark** — True zero-luminance `#000000` pure black workbench, editor, sidebar, and terminal with crisp hairline borders and WCAG AA+ syntax & UI text contrast.
+- **Yare Light** — Pure `#FFFFFF` editor canvas with cool `#F6F8FA` chrome and deep high-contrast ink syntax colors.
+
+## Switching Themes
+
+- Click the theme indicator (`◑ Yare Dark` / `☀ Yare Light`) in the bottom-right **Status Bar** for instant 1-click switching.
+- Or switch from **Editor Settings** or the **Features & Contributions** tab of this extension page.
+
+Because this package is loaded strictly as an external `.yare` plugin, you can disable it, uninstall it, or override it with any VS Code `.vsix` theme from OpenVSX at any time.
 """
 
 # Yare Dark: true pure-black (#000000) surface hierarchy separated by crisp hairline borders,
@@ -452,6 +474,7 @@ def main() -> None:
 
     with zipfile.ZipFile(out_path, "w") as zf:
         add_zip_bytes(zf, "plugin.toml", PLUGIN_TOML.encode("utf-8"))
+        add_zip_bytes(zf, "README.md", README_MD.encode("utf-8"))
         add_zip_bytes(zf, "themes/yare-dark.json", dark_bytes)
         add_zip_bytes(zf, "themes/yare-light.json", light_bytes)
 

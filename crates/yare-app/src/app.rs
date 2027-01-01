@@ -17,8 +17,8 @@ use yare_lsp::{
 };
 use yare_plugin::{
     GrammarEngine, LoadedSnippet, OpenVsxExtension, PluginRegistry, ResolvedLspPlugin,
-    download_vsix, install_extension_file, install_vsix_bytes, remove_plugin_at,
-    save_extension_lsp_config, save_plugin_manifest, search_openvsx,
+    download_vsix, fetch_openvsx_details, install_extension_file, install_vsix_bytes,
+    remove_plugin_at, save_extension_lsp_config, save_plugin_manifest, search_openvsx,
 };
 use yare_remote::{
     ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
@@ -35,13 +35,15 @@ use crate::dialogs::{self, DialogOutcome};
 use crate::local_fs;
 use crate::state::{
     AppEvent, BottomPanelTab, CompletionPopupState, ConnectModalState, DialogKind, EditorTab,
-    ExplorerMode, FileTreeState, FindBarState, GrammarChoice, HoverPopupState, LspKey, LspScope,
-    LspServerSlot, MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState,
-    QuickRunState, SidebarView, TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt,
+    ExplorerMode, ExtensionDetailState, ExtensionDetailTab, FileTreeState, FindBarState,
+    GrammarChoice, HoverPopupState, LspKey, LspScope, LspServerSlot, MAX_DIRECT_OPEN_BYTES,
+    PathPromptState, PendingGoto, PluginFormState, QuickRunState, SidebarView, TabSource,
+    TerminalTab, ToastMessage, UnsavedClosePrompt,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
 use crate::ui::editor_view::{EguiTextMeasurer, extract_identifier_prefix, show_editor_view};
+use crate::ui::extension_detail::{ExtensionDetailAction, show_extension_detail};
 use crate::ui::file_tree::{FileTreeAction, show_file_tree};
 use crate::ui::plugins_panel::{
     PluginRuntimeStatus, PluginsPanelAction, show_plugins_panel,
@@ -92,6 +94,7 @@ pub struct YareApp {
     plugins_dir: Option<PathBuf>,
     plugins: PluginRegistry,
     plugin_form: PluginFormState,
+    extension_detail: Option<ExtensionDetailState>,
     lsp_servers: HashMap<LspKey, LspServerSlot>,
     workspace_diagnostics: HashMap<(LspScope, String), Vec<LspDiagnostic>>,
     completion: CompletionPopupState,
@@ -180,6 +183,7 @@ impl YareApp {
             plugins_dir,
             plugins,
             plugin_form: PluginFormState::default(),
+            extension_detail: None,
             lsp_servers: HashMap::new(),
             workspace_diagnostics: HashMap::new(),
             completion: CompletionPopupState::default(),
@@ -381,6 +385,7 @@ impl YareApp {
             .iter()
             .position(|t| matches!(&t.source, TabSource::Local(p) if p == &canonical))
         {
+            self.extension_detail = None;
             self.active_tab = Some(existing_idx);
             self.pending_editor_focus = true;
             return;
@@ -840,6 +845,7 @@ impl YareApp {
     }
 
     fn create_editor_tab(&mut self, source: TabSource, content: String, initial_dirty: bool) {
+        self.extension_detail = None;
         let egui_ctx = self.egui_ctx.clone();
         let mut measurer = EguiTextMeasurer::new(&egui_ctx, self.config.editor.font_size);
         let mut editor = Editor::new(&EditorOptions::default(), &mut measurer);
@@ -1400,6 +1406,29 @@ impl YareApp {
                     self.plugin_form.openvsx_loading = false;
                     self.plugin_form.openvsx_error = Some(err);
                 }
+                AppEvent::OpenVsxDetailsLoaded {
+                    extension_id,
+                    details,
+                } => {
+                    if let Some(st) = &mut self.extension_detail
+                        && st.extension_id.eq_ignore_ascii_case(&extension_id)
+                    {
+                        st.loading_openvsx = false;
+                        st.openvsx_error = None;
+                        st.openvsx_details = Some(*details);
+                    }
+                }
+                AppEvent::OpenVsxDetailsFailed {
+                    extension_id,
+                    error,
+                } => {
+                    if let Some(st) = &mut self.extension_detail
+                        && st.extension_id.eq_ignore_ascii_case(&extension_id)
+                    {
+                        st.loading_openvsx = false;
+                        st.openvsx_error = Some(error);
+                    }
+                }
                 AppEvent::VsixInstallFinished {
                     id,
                     name,
@@ -1419,6 +1448,13 @@ impl YareApp {
                     };
                     let _ = save_config(&self.config);
                     self.reload_plugins();
+                    if self
+                        .extension_detail
+                        .as_ref()
+                        .is_some_and(|st| st.extension_id.eq_ignore_ascii_case(&id))
+                    {
+                        self.sync_extension_detail_from_installed(&id);
+                    }
                     let note = if auto_applied { " — theme applied" } else { "" };
                     self.show_toast(format!("Installed `{name}` (.vsix){note}"), false);
                 }
@@ -2121,6 +2157,12 @@ impl YareApp {
             PluginsPanelAction::ImportExtensionDialog => {
                 self.spawn_file_dialog(DialogKind::ImportExtension);
             }
+            PluginsPanelAction::OpenInstalledDetail(id) => {
+                self.open_installed_extension_detail(&id);
+            }
+            PluginsPanelAction::OpenOpenVsxDetail(ext) => {
+                self.open_openvsx_extension_detail(*ext);
+            }
             PluginsPanelAction::ToggleEnabled { id, enabled } => {
                 if enabled {
                     self.config.disabled_plugins.retain(|d| d != &id);
@@ -2254,6 +2296,147 @@ impl YareApp {
             }
             PluginsPanelAction::InstallOpenVsx(ext) => {
                 self.start_openvsx_install(*ext);
+            }
+        }
+    }
+
+    fn open_installed_extension_detail(&mut self, plugin_id: &str) {
+        let mut st = ExtensionDetailState {
+            extension_id: plugin_id.to_string(),
+            active_tab: ExtensionDetailTab::Details,
+            local_readme: None,
+            openvsx_stub: None,
+            openvsx_details: None,
+            loading_openvsx: false,
+            openvsx_error: None,
+            lsp_command: String::new(),
+            lsp_args: String::new(),
+            lsp_languages: String::new(),
+            lsp_triggers: ".".to_string(),
+            lsp_install_cmd: String::new(),
+        };
+        populate_detail_from_installed(&mut st, self.plugins.get_plugin(plugin_id));
+        self.extension_detail = Some(st);
+    }
+
+    fn open_openvsx_extension_detail(&mut self, ext: OpenVsxExtension) {
+        let ext_id = ext.id.clone();
+        let ns = ext.namespace.clone();
+        let name = ext.name.clone();
+        let mut st = ExtensionDetailState {
+            extension_id: ext_id.clone(),
+            active_tab: ExtensionDetailTab::Details,
+            local_readme: None,
+            openvsx_stub: Some(ext),
+            openvsx_details: None,
+            loading_openvsx: true,
+            openvsx_error: None,
+            lsp_command: String::new(),
+            lsp_args: String::new(),
+            lsp_languages: String::new(),
+            lsp_triggers: ".".to_string(),
+            lsp_install_cmd: String::new(),
+        };
+        let installed = self
+            .plugins
+            .plugins()
+            .iter()
+            .find(|p| p.manifest.id.eq_ignore_ascii_case(&ext_id));
+        populate_detail_from_installed(&mut st, installed);
+        self.extension_detail = Some(st);
+
+        let base_url = self.config.openvsx_url.clone();
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            match fetch_openvsx_details(&base_url, &ns, &name).await {
+                Ok(details) => {
+                    let _ = tx.send(AppEvent::OpenVsxDetailsLoaded {
+                        extension_id: ext_id,
+                        details: Box::new(details),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::OpenVsxDetailsFailed {
+                        extension_id: ext_id,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn sync_extension_detail_from_installed(&mut self, plugin_id: &str) {
+        let found = self
+            .plugins
+            .plugins()
+            .iter()
+            .find(|p| p.manifest.id.eq_ignore_ascii_case(plugin_id));
+        if let Some(st) = &mut self.extension_detail {
+            populate_detail_from_installed(st, found);
+        }
+    }
+
+    fn handle_extension_detail_action(&mut self, act: ExtensionDetailAction) {
+        match act {
+            ExtensionDetailAction::Close => {
+                self.extension_detail = None;
+                self.pending_editor_focus = true;
+            }
+            ExtensionDetailAction::InstallOpenVsx(ext) => {
+                self.start_openvsx_install(*ext);
+            }
+            ExtensionDetailAction::ToggleEnabled { id, enabled } => {
+                self.handle_plugins_panel_action(PluginsPanelAction::ToggleEnabled { id, enabled });
+            }
+            ExtensionDetailAction::RemovePlugin { id, manifest_path } => {
+                let was_openvsx = self
+                    .extension_detail
+                    .as_ref()
+                    .is_some_and(|st| st.openvsx_stub.is_some() || st.openvsx_details.is_some());
+                self.handle_plugins_panel_action(PluginsPanelAction::RemovePlugin {
+                    id,
+                    manifest_path,
+                });
+                if !was_openvsx {
+                    self.extension_detail = None;
+                }
+            }
+            ExtensionDetailAction::OpenManifest(path) => {
+                self.extension_detail = None;
+                self.open_local_file(path);
+            }
+            ExtensionDetailAction::OpenDirectory(dir) => {
+                open_directory_in_os(&dir);
+                self.show_toast(format!("Opened {}", dir.display()), false);
+            }
+            ExtensionDetailAction::ApplyTheme(theme_id) => {
+                self.handle_plugins_panel_action(PluginsPanelAction::ApplyTheme(theme_id));
+            }
+            ExtensionDetailAction::SaveLspConfig {
+                ext_root,
+                plugin_id,
+                lsp,
+            } => {
+                self.handle_plugins_panel_action(PluginsPanelAction::SaveExtensionLsp {
+                    ext_root,
+                    plugin_id: plugin_id.clone(),
+                    lsp,
+                });
+                self.sync_extension_detail_from_installed(&plugin_id);
+            }
+            ExtensionDetailAction::RestartLsp(id) => {
+                self.handle_plugins_panel_action(PluginsPanelAction::RestartLsp(id));
+            }
+            ExtensionDetailAction::RunInstallServer {
+                plugin_name,
+                command,
+            } => {
+                self.handle_plugins_panel_action(PluginsPanelAction::RunInstallServer {
+                    plugin_name,
+                    command,
+                });
             }
         }
     }
@@ -2873,8 +3056,12 @@ impl YareApp {
                 LspScope::Local => "Local",
             };
             let status = match slot {
-                LspServerSlot::Ready { client, .. } => PluginRuntimeStatus::Running {
+                LspServerSlot::Ready {
+                    client,
+                    server_name,
+                } => PluginRuntimeStatus::Running {
                     scope: scope_label,
+                    server_name: server_name.clone(),
                     semantic_tokens: client.supports_semantic_tokens(),
                     folding: client.supports_folding_range(),
                     formatting: client.supports_formatting(),
@@ -4277,6 +4464,7 @@ impl eframe::App for YareApp {
                 if let Some(tab_action) = show_tab_bar(ui, &self.tabs, self.active_tab) {
                     match tab_action {
                         TabBarAction::Select(idx) => {
+                            self.extension_detail = None;
                             self.active_tab = Some(idx);
                             self.pending_editor_focus = true;
                         }
@@ -4284,12 +4472,46 @@ impl eframe::App for YareApp {
                             self.request_close_tab(idx);
                         }
                         TabBarAction::NewUntitled => {
+                            self.extension_detail = None;
                             self.create_untitled_tab();
                         }
                     }
                 }
 
-                if let Some(active_idx) = self.active_tab.filter(|&i| i < self.tabs.len()) {
+                if self.extension_detail.is_some() {
+                    let runtime_map = self.collect_plugin_runtime_status();
+                    let active_theme_id = self.resolved_active_theme_id();
+                    let remote_label = self.connection_info.as_ref().map(|i| i.label.clone());
+                    let detail_action = if let Some(mut st) = self.extension_detail.take() {
+                        let installed = self
+                            .plugins
+                            .plugins()
+                            .iter()
+                            .find(|p| p.manifest.id.eq_ignore_ascii_case(&st.extension_id));
+                        let rt_status = installed
+                            .and_then(|p| runtime_map.get(&p.manifest.id));
+                        let is_installing = self
+                            .plugin_form
+                            .installing_ids
+                            .contains(&st.extension_id.to_ascii_lowercase());
+                        let act = show_extension_detail(
+                            ui,
+                            &mut st,
+                            installed,
+                            rt_status,
+                            active_theme_id.as_deref(),
+                            remote_label.as_deref(),
+                            is_installing,
+                        );
+                        self.extension_detail = Some(st);
+                        act
+                    } else {
+                        None
+                    };
+                    if let Some(act) = detail_action {
+                        self.handle_extension_detail_action(act);
+                    }
+                } else if let Some(active_idx) = self.active_tab.filter(|&i| i < self.tabs.len()) {
                     let font_size = self.config.editor.font_size;
                     let wrap_lines = self.config.editor.wrap_lines;
                     let remote_label = self
@@ -4722,6 +4944,59 @@ fn handle_frameless_window_frame(ctx: &egui::Context) {
         if primary_pressed {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
         }
+    }
+}
+
+fn populate_detail_from_installed(
+    st: &mut ExtensionDetailState,
+    installed: Option<&yare_plugin::InstalledPlugin>,
+) {
+    let Some(plugin) = installed else {
+        return;
+    };
+    if let Some(readme_path) = &plugin.manifest.readme_path
+        && let Ok(raw) = std::fs::read_to_string(readme_path)
+    {
+        st.local_readme = Some(if raw.len() > 512 * 1024 {
+            raw.chars().take(128 * 1024).collect()
+        } else {
+            raw
+        });
+    }
+    if let Some(lsp) = &plugin.manifest.lsp {
+        st.lsp_command = lsp.command.clone();
+        st.lsp_args = lsp.args.join(" ");
+        let langs = if !lsp.languages.is_empty() {
+            lsp.languages.clone()
+        } else if !plugin.manifest.languages.is_empty() {
+            plugin
+                .manifest
+                .languages
+                .iter()
+                .map(|l| l.id.clone())
+                .collect()
+        } else {
+            plugin.manifest.activation_languages.clone()
+        };
+        st.lsp_languages = langs.join(", ");
+        st.lsp_triggers = lsp.trigger_characters.join(" ");
+        st.lsp_install_cmd = lsp.install_command.clone().unwrap_or_default();
+    } else {
+        st.lsp_command.clear();
+        st.lsp_args.clear();
+        let default_langs: Vec<String> = if !plugin.manifest.languages.is_empty() {
+            plugin
+                .manifest
+                .languages
+                .iter()
+                .map(|l| l.id.clone())
+                .collect()
+        } else {
+            plugin.manifest.activation_languages.clone()
+        };
+        st.lsp_languages = default_langs.join(", ");
+        st.lsp_triggers = ".".to_string();
+        st.lsp_install_cmd.clear();
     }
 }
 

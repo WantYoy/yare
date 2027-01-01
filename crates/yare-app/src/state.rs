@@ -9,7 +9,7 @@ use yare_lsp::{
     LspClient, LspCompletionItem, LspDiagnostic, LspFoldingRange, LspHover, LspLocation,
     LspSemanticToken, LspSeverity, LspTextEdit,
 };
-use yare_plugin::OpenVsxExtension;
+use yare_plugin::{OpenVsxExtension, OpenVsxExtensionDetails};
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
 };
@@ -82,6 +82,30 @@ pub enum PluginsPanelTab {
     #[default]
     Installed,
     OpenVsx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExtensionDetailTab {
+    #[default]
+    Details,
+    Features,
+    LspRemote,
+}
+
+pub struct ExtensionDetailState {
+    pub extension_id: String,
+    pub active_tab: ExtensionDetailTab,
+    pub local_readme: Option<String>,
+    pub openvsx_stub: Option<OpenVsxExtension>,
+    pub openvsx_details: Option<OpenVsxExtensionDetails>,
+    pub loading_openvsx: bool,
+    pub openvsx_error: Option<String>,
+    // Editable `yare-lsp.toml` form fields inside the `LSP & Remote` sub-tab
+    pub lsp_command: String,
+    pub lsp_args: String,
+    pub lsp_languages: String,
+    pub lsp_triggers: String,
+    pub lsp_install_cmd: String,
 }
 
 #[derive(Default)]
@@ -296,6 +320,14 @@ pub enum AppEvent {
         extensions: Vec<OpenVsxExtension>,
     },
     OpenVsxSearchFailed(String),
+    OpenVsxDetailsLoaded {
+        extension_id: String,
+        details: Box<OpenVsxExtensionDetails>,
+    },
+    OpenVsxDetailsFailed {
+        extension_id: String,
+        error: String,
+    },
     VsixInstallFinished {
         id: String,
         name: String,

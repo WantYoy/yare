@@ -241,6 +241,10 @@ def render_plugin_toml(spec: YarePluginSpec) -> str:
         f"version = {toml_str(spec.version)}",
         f"description = {toml_str(spec.description)}",
         'author = "yare / SweetLine"',
+        'license = "MIT"',
+        'repository = "https://github.com/WantYoy/yare"',
+        'categories = ["Programming Languages", "Syntax Highlighting"]',
+        'readme = "./README.md"',
         "",
     ]
 
@@ -276,17 +280,48 @@ def add_zip_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
     zf.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
 
 
+def render_readme(spec: YarePluginSpec) -> str:
+    lang_rows = []
+    for lang in spec.languages:
+        patterns = [f"`.{e}`" for e in lang.extensions] + [f"`{f}`" for f in lang.filenames]
+        lang_rows.append(f"- **{lang.id}**: {', '.join(patterns)}")
+    grammars_list = "\n".join(
+        f"- `syntaxes/{g.source_json}` (`sweetline` / `{g.name}`)" for g in spec.grammars
+    )
+    return (
+        f"# {spec.name}\n\n"
+        f"{spec.description}\n\n"
+        "## Features\n\n"
+        "- Incremental UTF-16 syntax highlighting powered by **SweetLine** (C++17)\n"
+        "- Automatic color bridging with any active `.yare` or VS Code `.vsix` theme\n"
+        "- Language configuration (comment toggling, bracket matching, auto-closing pairs)\n"
+        "- Zero local disk cache — works identically on local files and remote SSH / Relay hosts\n\n"
+        "## Supported Files\n\n"
+        + "\n".join(lang_rows)
+        + "\n\n## Bundled Grammars\n\n"
+        + grammars_list
+        + "\n\n## Connecting a Language Server (LSP)\n\n"
+        "This package focuses on fast syntax highlighting and editor rules without forcing an LSP binary. "
+        "To enable code completion, go-to-definition, hover, and diagnostics (running directly on your "
+        "remote cloud host when connected), open the **LSP & Remote** tab on this page and bind your "
+        "preferred language server command (for example `rust-analyzer`, `clangd`, `gopls`, "
+        "`basedpyright-langserver --stdio`, or `marksman server`).\n"
+    )
+
+
 def build_plugin(spec: YarePluginSpec) -> pathlib.Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     out_path = DIST_DIR / spec.filename
     license_bytes = LICENSE_FILE.read_bytes()
     manifest_bytes = render_plugin_toml(spec).encode("utf-8")
+    readme_bytes = render_readme(spec).encode("utf-8")
     lang_cfg_bytes = (
         json.dumps(spec.language_config, indent=2, ensure_ascii=False) + "\n"
     ).encode("utf-8")
 
     with zipfile.ZipFile(out_path, "w") as zf:
         add_zip_bytes(zf, "plugin.toml", manifest_bytes)
+        add_zip_bytes(zf, "README.md", readme_bytes)
         add_zip_bytes(zf, "language-configuration.json", lang_cfg_bytes)
         add_zip_bytes(zf, "LICENSE", license_bytes)
         for grammar in spec.grammars:

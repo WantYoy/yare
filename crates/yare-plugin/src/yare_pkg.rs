@@ -10,7 +10,7 @@ use crate::jsonc::parse_jsonc;
 use crate::vsix::load_language_configuration;
 use crate::{
     GrammarContribution, GrammarEngine, PluginLanguage, PluginLspConfig, PluginManifest,
-    SnippetContribution, ThemeContribution, validate_manifest,
+    SnippetContribution, ThemeContribution, dir_size_bytes, find_doc_file, validate_manifest,
 };
 
 /// Unpacks a native `.yare` extension package (ZIP archive containing `plugin.toml` + assets)
@@ -253,17 +253,64 @@ pub fn load_yare_manifest(manifest_path: &Path) -> Result<PluginManifest> {
         }
     }
 
+    let readme_path = parsed
+        .readme
+        .as_deref()
+        .and_then(|rel| resolve_asset(root, rel))
+        .or_else(|| find_doc_file(root, &["README.md", "readme.md", "README.txt", "README"]));
+    let changelog_path = parsed
+        .changelog
+        .as_deref()
+        .and_then(|rel| resolve_asset(root, rel))
+        .or_else(|| find_doc_file(root, &["CHANGELOG.md", "changelog.md"]));
+    let icon_path = parsed
+        .icon
+        .as_deref()
+        .and_then(|rel| resolve_asset(root, rel));
+
+    // Allow a companion `yare-lsp.toml` saved next to `plugin.toml` to bind or override LSP
+    // settings from the UI without modifying the original `plugin.toml`.
+    let mut lsp = parsed.lsp;
+    let companion_lsp = root.join("yare-lsp.toml");
+    if companion_lsp.is_file()
+        && let Ok(raw_lsp) = fs::read_to_string(&companion_lsp)
+        && let Ok(parsed_lsp) = toml::from_str::<PluginLspConfig>(&raw_lsp)
+    {
+        lsp = Some(parsed_lsp);
+    }
+
+    let is_dir_plugin = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("plugin.toml"));
+    let installed_size_bytes = if is_dir_plugin {
+        dir_size_bytes(root)
+    } else {
+        fs::metadata(manifest_path).map(|m| m.len()).unwrap_or(0)
+    };
+
     let manifest = PluginManifest {
         id: parsed.id,
         name: parsed.name,
         version: parsed.version,
         description: parsed.description,
         author: parsed.author,
+        license: parsed.license,
+        repository: parsed.repository,
+        homepage: parsed.homepage,
+        categories: parsed.categories,
+        keywords: parsed.keywords,
         languages,
-        lsp: parsed.lsp,
+        lsp,
         grammars,
         themes,
         snippets,
+        readme_path,
+        changelog_path,
+        icon_path,
+        activation_languages: Vec::new(),
+        js_entrypoint: None,
+        installed_size_bytes,
     };
     validate_manifest(&manifest)?;
     Ok(manifest)
@@ -279,6 +326,22 @@ struct RawYareManifest {
     description: String,
     #[serde(default)]
     author: String,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    homepage: Option<String>,
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    readme: Option<String>,
+    #[serde(default)]
+    changelog: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
     #[serde(default)]
     languages: Vec<RawYareLanguage>,
     #[serde(default)]

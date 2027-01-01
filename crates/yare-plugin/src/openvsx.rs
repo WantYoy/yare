@@ -9,6 +9,9 @@ pub const DEFAULT_OPENVSX_URL: &str = "https://open-vsx.org/api";
 /// Maximum `.vsix` download size (100 MiB safety cap).
 const MAX_VSIX_DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
 
+/// Maximum README text size fetched from OpenVSX (512 KiB safety cap).
+const MAX_README_BYTES: usize = 512 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenVsxExtension {
     pub id: String,
@@ -20,6 +23,30 @@ pub struct OpenVsxExtension {
     pub download_count: u64,
     pub verified: bool,
     pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenVsxExtensionDetails {
+    pub id: String,
+    pub namespace: String,
+    pub name: String,
+    pub display_name: String,
+    pub version: String,
+    pub description: String,
+    pub publisher: String,
+    pub verified: bool,
+    pub download_count: u64,
+    pub average_rating: Option<f64>,
+    pub review_count: u64,
+    pub timestamp: Option<String>,
+    pub license: Option<String>,
+    pub repository: Option<String>,
+    pub homepage: Option<String>,
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+    pub download_url: String,
+    pub openvsx_url: String,
+    pub readme_markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,6 +141,90 @@ pub async fn search_openvsx(
     })
 }
 
+/// Downloads full metadata and README markdown for a specific OpenVSX extension.
+pub async fn fetch_openvsx_details(
+    base_url: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<OpenVsxExtensionDetails> {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() {
+        DEFAULT_OPENVSX_URL
+    } else {
+        base
+    };
+    let client = build_http_client(20)?;
+    let url = format!("{base}/{namespace}/{name}");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("OpenVSX details request failed (`{url}`)"))?;
+    if !resp.status().is_success() {
+        bail!("OpenVSX details returned HTTP {}", resp.status());
+    }
+    let raw: RawDetailResponse = resp
+        .json()
+        .await
+        .context("failed to decode OpenVSX details JSON")?;
+
+    let readme_url = raw.files.as_ref().and_then(|f| f.readme.clone());
+    let download_url = raw
+        .files
+        .as_ref()
+        .and_then(|f| f.download.clone())
+        .unwrap_or_default();
+
+    let mut readme_markdown = None;
+    if let Some(r_url) = readme_url.filter(|u| !u.trim().is_empty())
+        && let Ok(r_resp) = client.get(&r_url).send().await
+        && r_resp.status().is_success()
+        && let Ok(bytes) = r_resp.bytes().await
+    {
+        let slice = if bytes.len() > MAX_README_BYTES {
+            &bytes[..MAX_README_BYTES]
+        } else {
+            &bytes
+        };
+        readme_markdown = Some(String::from_utf8_lossy(slice).into_owned());
+    }
+
+    let id = format!("{}.{}", raw.namespace, raw.name);
+    let display_name = raw
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| raw.name.clone());
+    let publisher = raw
+        .published_by
+        .and_then(|p| p.full_name.or(p.login_name))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| raw.namespace.clone());
+    let openvsx_url = format!("https://open-vsx.org/extension/{}/{}", raw.namespace, raw.name);
+
+    Ok(OpenVsxExtensionDetails {
+        id,
+        namespace: raw.namespace,
+        name: raw.name,
+        display_name,
+        version: raw.version.unwrap_or_default(),
+        description: raw.description.unwrap_or_default(),
+        publisher,
+        verified: raw.verified.unwrap_or(false),
+        download_count: raw.download_count.unwrap_or(0),
+        average_rating: raw.average_rating,
+        review_count: raw.review_count.unwrap_or(0),
+        timestamp: raw.timestamp,
+        license: raw.license.filter(|s| !s.trim().is_empty()),
+        repository: raw.repository.filter(|s| !s.trim().is_empty()),
+        homepage: raw.homepage.filter(|s| !s.trim().is_empty()),
+        categories: raw.categories,
+        tags: raw.tags,
+        download_url,
+        openvsx_url,
+        readme_markdown,
+    })
+}
+
 /// Downloads a `.vsix` package binary directly from OpenVSX (or any HTTPS URL).
 pub async fn download_vsix(download_url: &str) -> Result<Vec<u8>> {
     let client = build_http_client(120)?;
@@ -168,4 +279,41 @@ struct RawExtension {
 #[derive(Deserialize)]
 struct RawFiles {
     download: Option<String>,
+    readme: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawPublisher {
+    #[serde(rename = "loginName")]
+    login_name: Option<String>,
+    #[serde(rename = "fullName")]
+    full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawDetailResponse {
+    namespace: String,
+    name: String,
+    version: Option<String>,
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    description: Option<String>,
+    #[serde(rename = "publishedBy")]
+    published_by: Option<RawPublisher>,
+    #[serde(rename = "downloadCount")]
+    download_count: Option<u64>,
+    #[serde(rename = "averageRating")]
+    average_rating: Option<f64>,
+    #[serde(rename = "reviewCount")]
+    review_count: Option<u64>,
+    verified: Option<bool>,
+    timestamp: Option<String>,
+    license: Option<String>,
+    repository: Option<String>,
+    homepage: Option<String>,
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    files: Option<RawFiles>,
 }

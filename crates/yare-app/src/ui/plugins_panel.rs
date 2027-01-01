@@ -14,6 +14,7 @@ use crate::ui::theme;
 pub enum PluginRuntimeStatus {
     Running {
         scope: &'static str,
+        server_name: String,
         semantic_tokens: bool,
         folding: bool,
         formatting: bool,
@@ -30,6 +31,8 @@ pub enum PluginRuntimeStatus {
 pub enum PluginsPanelAction {
     Reload,
     ImportExtensionDialog,
+    OpenInstalledDetail(String),
+    OpenOpenVsxDetail(Box<OpenVsxExtension>),
     ToggleEnabled {
         id: String,
         enabled: bool,
@@ -610,15 +613,28 @@ fn show_openvsx_tab(
                                 ui.with_layout(
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&ext.display_name)
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(t.text_bright),
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(&ext.display_name)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(t.text_bright),
+                                                )
+                                                .truncate()
+                                                .frame(false),
                                             )
-                                            .truncate(),
-                                        );
+                                            .on_hover_text(
+                                                "Click to open Extension Details & README",
+                                            )
+                                            .clicked()
+                                        {
+                                            *action = Some(
+                                                PluginsPanelAction::OpenOpenVsxDetail(Box::new(
+                                                    ext.clone(),
+                                                )),
+                                            );
+                                        }
                                     },
                                 );
                             },
@@ -781,6 +797,11 @@ fn show_custom_plugin_form(
                             version: "0.1.0".to_string(),
                             description: format!("External LSP plugin for {lang_id}"),
                             author: String::new(),
+                            license: None,
+                            repository: None,
+                            homepage: None,
+                            categories: vec!["Programming Languages".to_string()],
+                            keywords: Vec::new(),
                             languages: vec![PluginLanguage {
                                 id: lang_id,
                                 aliases: Vec::new(),
@@ -791,6 +812,7 @@ fn show_custom_plugin_form(
                             lsp: Some(PluginLspConfig {
                                 command: cmd,
                                 args,
+                                languages: Vec::new(),
                                 fallback_commands: Vec::new(),
                                 initialization_options: None,
                                 trigger_characters: Vec::new(),
@@ -800,6 +822,12 @@ fn show_custom_plugin_form(
                             grammars: Vec::new(),
                             themes: Vec::new(),
                             snippets: Vec::new(),
+                            readme_path: None,
+                            changelog_path: None,
+                            icon_path: None,
+                            activation_languages: Vec::new(),
+                            js_entrypoint: None,
+                            installed_size_bytes: 0,
                         })));
                     }
                 }
@@ -884,19 +912,28 @@ fn show_installed_plugin_card(
                         });
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&plugin.manifest.name)
-                                    .size(12.0)
-                                    .strong()
-                                    .color(if plugin.enabled {
-                                        t.text_bright
-                                    } else {
-                                        t.text_muted
-                                    }),
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(&plugin.manifest.name)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if plugin.enabled {
+                                            t.text_bright
+                                        } else {
+                                            t.text_muted
+                                        }),
+                                )
+                                .truncate()
+                                .frame(false),
                             )
-                            .truncate(),
-                        );
+                            .on_hover_text("Click to open Extension Details, README & LSP settings")
+                            .clicked()
+                        {
+                            *action = Some(PluginsPanelAction::OpenInstalledDetail(
+                                plugin.manifest.id.clone(),
+                            ));
+                        }
                     });
                 },
             );
@@ -965,6 +1002,7 @@ fn show_installed_plugin_card(
                             semantic_tokens,
                             folding,
                             formatting,
+                            ..
                         }) => {
                             ui.label(
                                 RichText::new(format!("● {scope}"))
@@ -1107,8 +1145,31 @@ fn show_installed_plugin_card(
                     ));
                 }
 
-                // Allow attaching/editing an external companion `yare-lsp.toml` on any .vsix with languages
-                if plugin.format == PluginFormat::Vsix && !plugin.manifest.languages.is_empty() {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Details")
+                                .size(10.5)
+                                .color(t.text_secondary),
+                        )
+                        .fill(t.bg_chrome),
+                    )
+                    .on_hover_text("Open Extension Details, README, Features & Remote LSP config")
+                    .clicked()
+                {
+                    *action = Some(PluginsPanelAction::OpenInstalledDetail(
+                        plugin.manifest.id.clone(),
+                    ));
+                }
+
+                // Allow attaching/editing an external companion `yare-lsp.toml` on any .vsix or .yare
+                // extension (including JS-hosted .vsix plugins using `activationEvents: onLanguage:*`).
+                if plugin.manifest.themes.is_empty()
+                    || !plugin.manifest.languages.is_empty()
+                    || !plugin.manifest.activation_languages.is_empty()
+                    || plugin.manifest.js_entrypoint.is_some()
+                    || plugin.manifest.lsp.is_some()
+                {
                     let editing_this =
                         form.lsp_edit_plugin_id.as_deref() == Some(plugin.manifest.id.as_str());
                     if ui
@@ -1251,6 +1312,7 @@ fn show_installed_plugin_card(
                                     .split_whitespace()
                                     .map(String::from)
                                     .collect(),
+                                languages: plugin.manifest.activation_languages.clone(),
                                 fallback_commands: Vec::new(),
                                 initialization_options: None,
                                 trigger_characters: form
