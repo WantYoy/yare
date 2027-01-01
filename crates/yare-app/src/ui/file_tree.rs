@@ -70,7 +70,7 @@ pub fn show_file_tree(
                     egui::Label::new(
                         RichText::new("EXPLORER")
                             .size(11.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     )
                     .truncate(),
                 );
@@ -92,15 +92,15 @@ pub fn show_file_tree(
                     RichText::new("Local")
                         .size(11.5)
                         .color(if mode == ExplorerMode::Local {
-                            theme::TEXT_BRIGHT
+                            theme::text_bright()
                         } else {
-                            theme::TEXT_SECONDARY
+                            theme::text_secondary()
                         }),
                 )
                 .fill(if mode == ExplorerMode::Local {
-                    theme::BG_LIST_ACTIVE
+                    theme::bg_list_active()
                 } else {
-                    theme::BG_ELEVATED
+                    theme::bg_elevated()
                 });
                 if ui
                     .add_sized(Vec2::new(local_w, 20.0), local_btn)
@@ -116,16 +116,16 @@ pub fn show_file_tree(
                     RichText::new(remote_title)
                         .size(11.5)
                         .color(if mode == ExplorerMode::Remote {
-                            theme::TEXT_BRIGHT
+                            theme::text_bright()
                         } else {
-                            theme::TEXT_SECONDARY
+                            theme::text_secondary()
                         }),
                 )
                 .truncate()
                 .fill(if mode == ExplorerMode::Remote {
-                    theme::ACCENT_REMOTE
+                    theme::accent_remote()
                 } else {
-                    theme::BG_ELEVATED
+                    theme::bg_elevated()
                 });
                 if ui
                     .add_sized(Vec2::new(remote_w, 20.0), remote_btn)
@@ -146,7 +146,7 @@ pub fn show_file_tree(
             Pos2::new(divider.min.x, divider.min.y),
             Pos2::new(divider.max.x, divider.min.y),
         ],
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        Stroke::new(1.0, theme::border_subtle()),
     );
     ui.add_space(4.0);
 
@@ -160,7 +160,7 @@ pub fn show_file_tree(
                 "No remote directory loaded."
             })
             .size(12.5)
-            .color(theme::TEXT_PRIMARY),
+            .color(theme::text_primary()),
         );
         ui.add_space(10.0);
 
@@ -168,8 +168,8 @@ pub fn show_file_tree(
         if ui
             .add_sized(
                 Vec2::new(btn_w, 28.0),
-                egui::Button::new(RichText::new("Open Folder").color(theme::TEXT_BRIGHT))
-                    .fill(theme::ACCENT_BLUE),
+                egui::Button::new(RichText::new("Open Folder").color(theme::text_bright()))
+                    .fill(theme::accent_blue()),
             )
             .clicked()
         {
@@ -179,7 +179,7 @@ pub fn show_file_tree(
         if ui
             .add_sized(
                 Vec2::new(btn_w, 26.0),
-                egui::Button::new(RichText::new("Open File...").color(theme::TEXT_PRIMARY)),
+                egui::Button::new(RichText::new("Open File...").color(theme::text_primary())),
             )
             .clicked()
         {
@@ -189,7 +189,7 @@ pub fn show_file_tree(
         if ui
             .add_sized(
                 Vec2::new(btn_w, 26.0),
-                egui::Button::new(RichText::new("New Text File").color(theme::TEXT_PRIMARY)),
+                egui::Button::new(RichText::new("New Text File").color(theme::text_primary())),
             )
             .clicked()
         {
@@ -203,16 +203,16 @@ pub fn show_file_tree(
             ui.label(
                 RichText::new("Or edit directly on a remote Linux host with zero local cache:")
                     .size(11.5)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(theme::text_secondary()),
             );
             ui.add_space(8.0);
             if ui
                 .add_sized(
                     Vec2::new(btn_w, 28.0),
                     egui::Button::new(
-                        RichText::new("Connect Remote Host").color(theme::TEXT_BRIGHT),
+                        RichText::new("Connect Remote Host").color(theme::text_bright()),
                     )
-                    .fill(theme::ACCENT_REMOTE),
+                    .fill(theme::accent_remote()),
                 )
                 .clicked()
             {
@@ -245,9 +245,9 @@ pub fn show_file_tree(
                 "LOCAL"
             };
             let color = if mode == ExplorerMode::Remote {
-                theme::ACCENT_CYAN
+                theme::accent_cyan()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             };
             ui.label(RichText::new(tag).size(10.0).color(color));
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -256,7 +256,7 @@ pub fn show_file_tree(
                         RichText::new(folder_title.to_uppercase())
                             .strong()
                             .size(11.5)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     )
                     .truncate(),
                 );
@@ -308,7 +308,7 @@ pub fn show_file_tree(
 
 fn small_icon_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> bool {
     ui.add(
-        egui::Button::new(RichText::new(label).size(11.0).color(theme::TEXT_SECONDARY))
+        egui::Button::new(RichText::new(label).size(11.0).color(theme::text_secondary()))
             .frame(false),
     )
     .on_hover_text(tooltip)
@@ -342,7 +342,7 @@ fn render_dir_children(
             ui.label(
                 RichText::new("Loading...")
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
         });
         return;
@@ -357,7 +357,7 @@ fn render_dir_children(
         ui.label(
             RichText::new("(empty folder)")
                 .size(12.0)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         );
         return;
     }
@@ -374,9 +374,9 @@ fn render_dir_children(
 
         let painter = ui.painter_at(row_rect);
         if is_selected {
-            painter.rect_filled(row_rect, 2.0, theme::BG_LIST_ACTIVE);
+            painter.rect_filled(row_rect, 2.0, theme::bg_list_active());
         } else if resp.hovered() {
-            painter.rect_filled(row_rect, 2.0, theme::BG_HOVER);
+            painter.rect_filled(row_rect, 2.0, theme::bg_hover());
         }
 
         // VS Code vertical indent guides: strictly for ancestor levels `0..depth`, aligned directly
@@ -386,7 +386,7 @@ fn render_dir_children(
             let gx = ancestor_cx.round() + 0.5;
             painter.line_segment(
                 [Pos2::new(gx, row_rect.min.y), Pos2::new(gx, row_rect.max.y)],
-                Stroke::new(1.0, theme::BORDER_SUBTLE),
+                Stroke::new(1.0, theme::border_subtle()),
             );
         }
 
@@ -397,9 +397,9 @@ fn render_dir_children(
 
         if is_dir {
             let chevron_color = if is_selected || resp.hovered() {
-                theme::TEXT_BRIGHT
+                theme::text_bright()
             } else {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             };
             theme::paint_chevron(&painter, Pos2::new(icon_cx, cy), is_expanded, 7.5, chevron_color);
             painter.text(
@@ -408,30 +408,26 @@ fn render_dir_children(
                 &entry.name,
                 egui::FontId::proportional(12.5),
                 if is_selected {
-                    theme::TEXT_BRIGHT
+                    theme::text_bright()
                 } else {
-                    theme::TEXT_PRIMARY
+                    theme::text_primary()
                 },
             );
         } else {
-            let (badge, badge_color) = theme::file_badge(&entry.name);
-            if badge.is_empty() {
-                theme::paint_file_outline_icon(&painter, Pos2::new(icon_cx, cy), badge_color);
-            } else {
-                painter.text(
-                    Pos2::new(icon_cx, cy),
-                    Align2::CENTER_CENTER,
-                    badge,
-                    egui::FontId::monospace(9.5),
-                    badge_color,
-                );
-            }
-            let name_color = if is_selected {
-                theme::TEXT_BRIGHT
+            let icon_color = if is_selected {
+                theme::text_bright()
             } else if entry.kind == EntryKind::Symlink {
-                theme::ACCENT_CYAN
+                theme::accent_cyan()
             } else {
-                theme::TEXT_PRIMARY
+                theme::text_secondary()
+            };
+            theme::paint_file_outline_icon(&painter, Pos2::new(icon_cx, cy), icon_color);
+            let name_color = if is_selected {
+                theme::text_bright()
+            } else if entry.kind == EntryKind::Symlink {
+                theme::accent_cyan()
+            } else {
+                theme::text_primary()
             };
             painter.text(
                 Pos2::new(label_x, cy),
@@ -446,7 +442,7 @@ fn render_dir_children(
                     Align2::RIGHT_CENTER,
                     "loading...",
                     egui::FontId::proportional(10.5),
-                    theme::ACCENT_AMBER,
+                    theme::accent_amber(),
                 );
             }
         }
@@ -508,7 +504,7 @@ fn render_dir_children(
                 ui.close();
             }
             if ui
-                .button(RichText::new("Delete...").color(theme::ACCENT_RED))
+                .button(RichText::new("Delete...").color(theme::accent_red()))
                 .clicked()
             {
                 state.pending_dialog = Some(FsDialogState::ConfirmDelete {
@@ -562,7 +558,7 @@ fn show_fs_dialog(
                     ui.label(
                         RichText::new(format!("Directory: {parent_dir}"))
                             .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     let edit = ui.text_edit_singleline(name);
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -590,7 +586,7 @@ fn show_fs_dialog(
                     ui.label(
                         RichText::new(format!("Parent: {parent_dir}"))
                             .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     let edit = ui.text_edit_singleline(name);
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -618,7 +614,7 @@ fn show_fs_dialog(
                     ui.label(
                         RichText::new(format!("Current: {old_path}"))
                             .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     let edit = ui.text_edit_singleline(new_name);
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -647,7 +643,7 @@ fn show_fs_dialog(
                     ui.label(format!("Delete `{}`?", entry.path));
                     ui.horizontal(|ui| {
                         if ui
-                            .button(RichText::new("Delete").color(theme::ACCENT_RED))
+                            .button(RichText::new("Delete").color(theme::accent_red()))
                             .clicked()
                         {
                             action = Some(FileTreeAction::Delete(entry.clone()));
@@ -798,9 +794,9 @@ mod tests {
                     .size_range(170.0..=520.0)
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::BG_SIDEBAR)
+                            .fill(theme::bg_sidebar())
                             .inner_margin(egui::Margin::symmetric(8, 6))
-                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                            .stroke(Stroke::new(1.0, theme::border_subtle())),
                     )
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width());

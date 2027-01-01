@@ -1,42 +1,38 @@
-# yare Plugins
+# yare Extensions & Plugins
 
-`yare` core does **not** auto-probe or auto-start language servers. Language intelligence (LSP completion, hover, go-to-definition, diagnostics, formatting, semantic highlighting, and semantic code folding) is provided strictly by user-installed plugins.
+`yare` enforces a strict **zero-built-in kernel**: no concrete themes, code snippets, language grammars, or language servers are hardcoded inside the binary. All language & appearance capabilities are loaded dynamically from external VS Code `.vsix` packages or external manifests.
 
-## Ready-to-Use Official Plugins
+## 1. Install Directly from OpenVSX Store
 
-Open the **Extensions** panel (`Ctrl+Shift+X`) inside `yare` to 1-click install any of the official plugins (or copy a folder from `plugins/examples/`):
+Open the **Extensions** panel (`Ctrl+Shift+X`) inside `yare` and switch to the **OpenVSX** tab:
 
-| Plugin ID | Languages | Language Server | Features |
-| :--- | :--- | :--- | :--- |
-| `rust-analyzer` | Rust (`.rs`) | `rust-analyzer` | Completion, Diagnostics, Hover, Goto, Format, Semantic Tokens, Folding |
-| `clangd` | C / C++ (`.c`, `.h`, `.cpp`, `.hpp`, ...) | `clangd --background-index --clang-tidy` | Completion, clang-tidy Diagnostics, Hover, Goto, Format, Semantic Tokens, Folding |
-| `gopls` | Go (`.go`) | `gopls` (`semanticTokens = true`, `staticcheck = true`) | Completion, Diagnostics, Hover, Goto, gofmt, Semantic Tokens, Go Folding |
-| `python-basedpyright` | Python (`.py`, `.pyi`, `.pyw`) | `basedpyright-langserver --stdio` (fallback: `pyright-langserver`, `pylsp`) | Type Diagnostics, Completion, Hover, Goto, Semantic Tokens, Folding |
-| `markdown-marksman` | Markdown (`.md`, `.markdown`, `.mdx`, `.mkd`) | `marksman server` | Heading/Wiki-link Completion, Cross-doc Goto, Broken-link Diagnostics, Folding |
-| `typescript` | TS / JS / TSX / JSX | `typescript-language-server --stdio` | Completion, Type Diagnostics, Hover, Goto, Format, Semantic Tokens |
+- Search any VS Code color theme (dark or light), language grammar (including obscure/cold languages), or snippet pack from [OpenVSX](https://open-vsx.org/) (or configure a custom mirror in **Settings → OpenVSX API**).
+- Click **Install** to download, unpack, and hot-load the `.vsix` immediately — no restart required.
 
-## Plugin Directories
+## 2. Import Local `.vsix` Packages (Zero-Porting)
 
-- **Windows**: `%APPDATA%\yare\plugins\<plugin-id>\plugin.toml`
-- **Linux**: `~/.config/yare/plugins/<plugin-id>/plugin.toml`
-- **Per-workspace**: `<workspace>\.yare\plugins\<plugin-id>\plugin.toml`
+You can import any standard VS Code `.vsix` archive directly:
 
-Editing and saving any `plugin.toml` inside `yare` automatically hot-reloads plugins and refreshes open tabs.
+- Click **`.vsix`** in the Extensions sidebar header (`Ctrl+Shift+X`), **or**
+- **Drag & drop** a `.vsix` file straight onto the `yare` window, **or**
+- Pass a `.vsix` path on the command line: `yare my-extension.vsix`.
 
-## Custom Declarative Highlighting (`[highlight]`)
+`yare` dynamically reads standard VS Code `extension/package.json` + `package.nls.json` contributions:
 
-Plugins can also declare optional lexical highlighting rules in `plugin.toml` that take priority over `yare`'s built-in syntax layer (in addition to LSP `textDocument/semanticTokens/full`, which always takes highest priority):
+| VS Code `contributes` Field | Dynamic Runtime Support in `yare` |
+| :--- | :--- |
+| `themes` (JSONC + `include` inheritance) | Full workbench UI theme (dark & light) + editor `tokenColors` + LSP semantic token styling |
+| `grammars` (`.tmLanguage.json`, `.tmLanguage` XML plist, `.sublime-syntax`) | Dynamic TextMate lexical syntax highlighting (UTF-16 accurate for CJK & emoji) |
+| `languages` + `language-configuration.json` | File extension / filename language detection, bracket matching & auto-closing pairs |
+| `snippets` (JSONC) | Merged into the `Ctrl+Space` completion popup (works with or without LSP) |
+| Optional `yare-lsp.toml` / `contributes.yareLsp` | Attaches any Local or Remote stdio LSP server (completions, diagnostics, hover, goto-definition, formatting, semantic tokens, code folding) |
 
-```toml
-[highlight]
-line_comments = ["//"]
-block_comment = ["/*", "*/"]
-string_delimiters = ["\"", "`"]
-keywords = ["func", "return", "defer", "go"]
-types = ["int", "string", "error"]
-constants = ["true", "false", "nil"]
+## 3. Attach an External LSP Server
 
-[[highlight.prefix_rules]]
-prefix = "@"
-scope = "attribute"
-```
+- **On any installed `.vsix` language extension**: click **`LSP Cmd`** on its card in the Extensions panel to save a companion `<extension-dir>/yare-lsp.toml`.
+- **Standalone external `plugin.toml`**: click **`+`** in the Extensions panel, or copy any external example from `plugins/examples/` into your plugins directory:
+  - **Windows**: `%APPDATA%\yare\plugins\<plugin-id>\`
+  - **Linux**: `~/.config/yare/plugins/<plugin-id>/`
+  - **Per-workspace**: `<workspace>\.yare\plugins\<plugin-id>\`
+
+Editing and saving any `plugin.toml`, `package.json`, or `yare-lsp.toml` inside `yare` hot-reloads extensions automatically.

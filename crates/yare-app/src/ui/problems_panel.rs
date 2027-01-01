@@ -24,7 +24,7 @@ pub fn show_problems_panel(ui: &mut egui::Ui, problems: &[ProblemEntry]) -> Opti
             ui.label(
                 RichText::new("No problems have been detected in the workspace.")
                     .size(12.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
         });
         return None;
@@ -38,10 +38,10 @@ pub fn show_problems_panel(ui: &mut egui::Ui, problems: &[ProblemEntry]) -> Opti
             for item in problems {
                 let d = &item.diagnostic;
                 let (icon, icon_color) = match d.severity {
-                    LspSeverity::Error => ("✕", theme::ACCENT_RED),
-                    LspSeverity::Warning => ("▲", theme::ACCENT_AMBER),
-                    LspSeverity::Information => ("ℹ", theme::ACCENT_BLUE),
-                    LspSeverity::Hint => ("·", theme::TEXT_MUTED),
+                    LspSeverity::Error => ("✕", theme::accent_red()),
+                    LspSeverity::Warning => ("▲", theme::accent_amber()),
+                    LspSeverity::Information => ("ℹ", theme::accent_blue()),
+                    LspSeverity::Hint => ("·", theme::text_muted()),
                 };
                 let file_name = item
                     .path
@@ -64,7 +64,7 @@ pub fn show_problems_panel(ui: &mut egui::Ui, problems: &[ProblemEntry]) -> Opti
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
                 if resp.hovered() {
-                    ui.painter().rect_filled(rect, 2.0, theme::BG_HOVER);
+                    ui.painter().rect_filled(rect, 2.0, theme::bg_hover());
                 }
 
                 let cy = rect.center().y;
@@ -82,14 +82,14 @@ pub fn show_problems_panel(ui: &mut egui::Ui, problems: &[ProblemEntry]) -> Opti
                     Align2::LEFT_CENTER,
                     &text,
                     egui::FontId::proportional(12.0),
-                    theme::TEXT_PRIMARY,
+                    theme::text_primary(),
                 );
                 painter.text(
                     Pos2::new(rect.max.x - 10.0, cy),
                     Align2::RIGHT_CENTER,
                     &loc,
                     egui::FontId::monospace(11.0),
-                    theme::TEXT_SECONDARY,
+                    theme::text_secondary(),
                 );
 
                 if resp.on_hover_text(&d.message).clicked() {

@@ -35,7 +35,7 @@ pub fn show_terminal_panel(
         let tab_resp = ui.label(
             RichText::new("TERMINAL")
                 .size(11.0)
-                .color(theme::TEXT_BRIGHT),
+                .color(theme::text_bright()),
         );
         // Active bottom panel underline
         ui.painter().line_segment(
@@ -43,7 +43,7 @@ pub fn show_terminal_panel(
                 Pos2::new(tab_resp.rect.min.x, tab_resp.rect.max.y + 3.0),
                 Pos2::new(tab_resp.rect.max.x, tab_resp.rect.max.y + 3.0),
             ],
-            egui::Stroke::new(1.5, theme::ACCENT_BLUE),
+            egui::Stroke::new(1.5, theme::accent_blue()),
         );
 
         ui.separator();
@@ -59,9 +59,9 @@ pub fn show_terminal_panel(
                 .selectable_label(
                     is_active,
                     RichText::new(label).size(11.5).color(if is_active {
-                        theme::TEXT_BRIGHT
+                        theme::text_bright()
                     } else {
-                        theme::TEXT_SECONDARY
+                        theme::text_secondary()
                     }),
                 )
                 .clicked()
@@ -70,7 +70,7 @@ pub fn show_terminal_panel(
             }
             if ui
                 .add(
-                    egui::Button::new(RichText::new("×").size(12.0).color(theme::TEXT_MUTED))
+                    egui::Button::new(RichText::new("×").size(12.0).color(theme::text_muted()))
                         .frame(false),
                 )
                 .on_hover_text("Close terminal session")
@@ -84,7 +84,7 @@ pub fn show_terminal_panel(
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui
                 .add(
-                    egui::Button::new(RichText::new("×").size(14.0).color(theme::TEXT_SECONDARY))
+                    egui::Button::new(RichText::new("×").size(14.0).color(theme::text_secondary()))
                         .frame(false),
                 )
                 .on_hover_text("Hide Panel (Ctrl+`)")
@@ -98,7 +98,7 @@ pub fn show_terminal_panel(
                         egui::Button::new(
                             RichText::new("+ New Shell")
                                 .size(11.5)
-                                .color(theme::TEXT_PRIMARY),
+                                .color(theme::text_primary()),
                         )
                         .frame(false),
                     )
@@ -116,7 +116,7 @@ pub fn show_terminal_panel(
                             egui::Button::new(
                                 RichText::new("Copy")
                                     .size(11.5)
-                                    .color(theme::ACCENT_CYAN),
+                                    .color(theme::accent_cyan()),
                             )
                             .frame(false),
                         )
@@ -138,7 +138,7 @@ pub fn show_terminal_panel(
                             egui::Button::new(
                                 RichText::new(format!("↑ {sb_off} · Bottom"))
                                     .size(11.0)
-                                    .color(theme::ACCENT_AMBER),
+                                    .color(theme::accent_amber()),
                             )
                             .frame(false),
                         )
@@ -157,7 +157,7 @@ pub fn show_terminal_panel(
     let sep = ui.available_rect_before_wrap();
     ui.painter().line_segment(
         [Pos2::new(sep.min.x, sep.min.y), Pos2::new(sep.max.x, sep.min.y)],
-        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+        egui::Stroke::new(1.0, theme::border_subtle()),
     );
     ui.add_space(2.0);
 
@@ -170,7 +170,7 @@ pub fn show_terminal_panel(
             } else {
                 ui.label(
                     RichText::new("Connect to a remote host to launch an interactive PTY shell.")
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             }
         });
@@ -467,7 +467,7 @@ pub fn show_terminal_panel(
 
     // Paint terminal background & cached run-batched VT100 grid
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::BG_TERMINAL);
+    painter.rect_filled(rect, 0.0, theme::bg_terminal());
 
     let (rows, cols, cur_row, cur_col, show_cursor, sb_len) = {
         let screen = term.parser.screen();
@@ -539,7 +539,7 @@ pub fn show_terminal_panel(
                         Vec2::new(f32::from(c_end - c_start) * cell_w, cell_h),
                     ),
                     0.0,
-                    theme::TERMINAL_SELECTION_BG,
+                    theme::terminal_selection_bg(),
                 );
             }
         }
@@ -573,9 +573,9 @@ pub fn show_terminal_panel(
         let cx = origin.x + f32::from(cur_col) * cell_w;
         let cy = origin.y + f32::from(cur_row) * cell_h;
         let cursor_fill = if has_focus {
-            theme::ACCENT_BLUE
+            theme::accent_blue()
         } else {
-            theme::BORDER_STRONG
+            theme::border_strong()
         };
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w * width_cells, cell_h)),
@@ -586,9 +586,9 @@ pub fn show_terminal_panel(
             let text = cell.contents();
             if !text.is_empty() && text != " " {
                 let galley = ui.ctx().fonts_mut(|f| {
-                    f.layout_no_wrap(text.to_string(), font_id.clone(), theme::BG_TERMINAL)
+                    f.layout_no_wrap(text.to_string(), font_id.clone(), theme::bg_terminal())
                 });
-                painter.galley(Pos2::new(cx, cy), galley, theme::BG_TERMINAL);
+                painter.galley(Pos2::new(cx, cy), galley, theme::bg_terminal());
             }
         }
     }
@@ -1161,7 +1161,7 @@ fn rebuild_terminal_cache(
             let underline = cell.underline();
 
             // Merge adjacent non-default background fills on the same row
-            if bg != theme::BG_TERMINAL {
+            if bg != theme::bg_terminal() {
                 match &mut active_bg {
                     Some((start, span, prev_color))
                         if *prev_color == bg && *start + *span == col =>
@@ -1349,9 +1349,9 @@ pub fn vt100_color_to_color32(color: vt100::Color, is_fg: bool) -> Color32 {
     match color {
         vt100::Color::Default => {
             if is_fg {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             } else {
-                theme::BG_TERMINAL
+                theme::bg_terminal()
             }
         }
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
@@ -1432,7 +1432,7 @@ mod tests {
         assert_eq!(cell.fgcolor(), vt100::Color::Idx(2));
         assert_eq!(
             vt100_color_to_color32(cell.fgcolor(), true),
-            theme::ACCENT_GREEN
+            theme::accent_green()
         );
     }
 

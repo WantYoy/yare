@@ -49,6 +49,20 @@ pub fn pick_save_file(start_dir: Option<&Path>, suggested_name: &str) -> DialogO
     }
 }
 
+#[cfg(windows)]
+pub fn pick_vsix_file(start_dir: Option<&Path>) -> DialogOutcome {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("Import VS Code Extension (.vsix)")
+        .add_filter("VS Code Extension (*.vsix)", &["vsix"]);
+    if let Some(dir) = start_dir.filter(|p| p.is_dir()) {
+        dlg = dlg.set_directory(dir);
+    }
+    match dlg.pick_file() {
+        Some(p) => DialogOutcome::Selected(p),
+        None => DialogOutcome::Cancelled,
+    }
+}
+
 #[cfg(not(windows))]
 fn run_linux_dialog(program: &str, args: &[String]) -> Option<DialogOutcome> {
     let output = std::process::Command::new(program).args(args).output().ok()?;
@@ -136,6 +150,38 @@ pub fn pick_save_file(start_dir: Option<&Path>, suggested_name: &str) -> DialogO
     if let Some(res) = run_linux_dialog(
         "kdialog",
         &["--getsavefilename".to_string(), initial],
+    ) {
+        return res;
+    }
+
+    DialogOutcome::Unavailable
+}
+
+#[cfg(not(windows))]
+pub fn pick_vsix_file(start_dir: Option<&Path>) -> DialogOutcome {
+    let mut z_args = vec![
+        "--file-selection".to_string(),
+        "--title=Import VS Code Extension (.vsix)".to_string(),
+        "--file-filter=VS Code Extension (*.vsix) | *.vsix".to_string(),
+    ];
+    if let Some(dir) = start_dir.filter(|p| p.is_dir()) {
+        z_args.push(format!("--filename={}/", dir.display()));
+    }
+    if let Some(res) = run_linux_dialog("zenity", &z_args) {
+        return res;
+    }
+
+    let k_start = start_dir
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".to_string());
+    if let Some(res) = run_linux_dialog(
+        "kdialog",
+        &[
+            "--getopenfilename".to_string(),
+            k_start,
+            "*.vsix|VS Code Extension".to_string(),
+        ],
     ) {
         return res;
     }

@@ -1,4 +1,6 @@
-pub mod catalog;
+pub mod jsonc;
+pub mod openvsx;
+pub mod vsix;
 
 use std::collections::HashSet;
 use std::fs;
@@ -8,12 +10,53 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use catalog::official_catalog;
+pub use openvsx::{DEFAULT_OPENVSX_URL, OpenVsxExtension, OpenVsxSearchResponse, download_vsix, search_openvsx};
+pub use vsix::{
+    LoadedSnippet, LoadedVscodeTheme, VscodeTokenColor, install_vsix_bytes, install_vsix_file,
+    load_language_configuration, load_vscode_snippets, load_vscode_theme, load_vsix_directory,
+};
 
-/// Declarative plugin manifest loaded from `<plugins_dir>/<plugin-dir>/plugin.toml`.
+/// Language configuration loaded dynamically from a `.vsix` `language-configuration.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LanguageConfiguration {
+    #[serde(default)]
+    pub line_comment: Option<String>,
+    #[serde(default)]
+    pub block_comment: Option<(String, String)>,
+    #[serde(default)]
+    pub brackets: Vec<(char, char)>,
+    #[serde(default)]
+    pub auto_closing_pairs: Vec<(char, char)>,
+}
+
+/// TextMate / Sublime grammar contribution loaded from an external `.vsix` extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrammarContribution {
+    pub language: Option<String>,
+    pub scope_name: String,
+    pub path: PathBuf,
+}
+
+/// Color theme contribution loaded from an external `.vsix` extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeContribution {
+    pub id: String,
+    pub label: String,
+    pub ui_theme: String,
+    pub path: PathBuf,
+}
+
+/// Code snippet file contribution loaded from an external `.vsix` extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetContribution {
+    pub language: String,
+    pub path: PathBuf,
+}
+
+/// External extension manifest loaded either from an unpacked VS Code `.vsix`
+/// (`<plugins_dir>/<publisher.name>/package.json`) or an external `plugin.toml`.
 ///
-/// The IDE core never auto-probes hardcoded language servers; language intelligence
-/// is exclusively provided by installed & enabled plugins.
+/// The IDE kernel contains ZERO hardcoded extensions, themes, snippets, or language definitions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginManifest {
     pub id: String,
@@ -28,10 +71,12 @@ pub struct PluginManifest {
     pub languages: Vec<PluginLanguage>,
     #[serde(default)]
     pub lsp: Option<PluginLspConfig>,
-    /// Optional declarative syntax highlighting rules; when present on an enabled plugin,
-    /// overrides the IDE's built-in syntax highlighting for all matched languages.
-    #[serde(default)]
-    pub highlight: Option<PluginHighlightConfig>,
+    #[serde(skip)]
+    pub grammars: Vec<GrammarContribution>,
+    #[serde(skip)]
+    pub themes: Vec<ThemeContribution>,
+    #[serde(skip)]
+    pub snippets: Vec<SnippetContribution>,
 }
 
 fn default_version() -> String {
@@ -40,14 +85,30 @@ fn default_version() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginLanguage {
-    /// Standard LSP `textDocument.languageId` (e.g. `"rust"`, `"python"`, `"typescript"`).
+    /// Language identifier (e.g. from `.vsix` `contributes.languages[].id`).
     pub id: String,
-    /// File extensions without leading dot (case-insensitive, e.g. `["rs"]`).
+    /// Optional human-friendly display aliases.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// File extensions without leading dot (case-insensitive).
     #[serde(default)]
     pub extensions: Vec<String>,
-    /// Exact filenames (case-insensitive, e.g. `["Cargo.toml", "Makefile"]`).
+    /// Exact filenames (case-insensitive).
     #[serde(default)]
     pub filenames: Vec<String>,
+    /// Parsed `language-configuration.json` if provided by the extension.
+    #[serde(skip)]
+    pub configuration: Option<LanguageConfiguration>,
+}
+
+impl PluginLanguage {
+    pub fn display_name(&self) -> &str {
+        self.aliases
+            .first()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,8 +118,7 @@ pub struct PluginLspConfig {
     /// Optional arguments appended to `command`.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional fallback full commands declared by this plugin (tried in order on Unix if
-    /// `command` is not found in PATH, e.g. `["pyright-langserver --stdio", "pylsp"]`).
+    /// Optional fallback full commands declared by this external plugin.
     #[serde(default)]
     pub fallback_commands: Vec<String>,
     /// Optional LSP `initialize.initializationOptions` table.
@@ -73,51 +133,6 @@ pub struct PluginLspConfig {
     /// Short human-readable installation hint shown in the Extensions panel.
     #[serde(default)]
     pub install_hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct PluginHighlightConfig {
-    /// Single-line comment prefixes (e.g. `["//"]`, `["#"]`, `["--"]`).
-    #[serde(default)]
-    pub line_comments: Vec<String>,
-    /// Optional block comment `[open, close]` pair (e.g. `["/*", "*/"]`).
-    #[serde(default)]
-    pub block_comment: Option<[String; 2]>,
-    /// String quote delimiters (defaults to `['"', '\'']` when empty).
-    #[serde(default)]
-    pub string_delimiters: Vec<char>,
-    /// Keywords highlighted with `keyword` scope.
-    #[serde(default)]
-    pub keywords: Vec<String>,
-    /// Built-in/primitive types highlighted with `type` scope.
-    #[serde(default)]
-    pub types: Vec<String>,
-    /// Built-in constants (`true`, `false`, `nil`, `null`, etc.).
-    #[serde(default)]
-    pub constants: Vec<String>,
-    /// Optional prefix rules mapping prefixed tokens (e.g. `@decorator`, `$VAR`) to a scope.
-    #[serde(default)]
-    pub prefix_rules: Vec<PluginPrefixHighlightRule>,
-    /// Match keywords/types/constants case-insensitively (useful for SQL, etc.).
-    #[serde(default)]
-    pub case_insensitive: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginPrefixHighlightRule {
-    pub prefix: String,
-    pub scope: String,
-}
-
-impl PluginHighlightConfig {
-    pub fn is_empty(&self) -> bool {
-        self.line_comments.is_empty()
-            && self.block_comment.is_none()
-            && self.keywords.is_empty()
-            && self.types.is_empty()
-            && self.constants.is_empty()
-            && self.prefix_rules.is_empty()
-    }
 }
 
 impl PluginLspConfig {
@@ -139,9 +154,8 @@ impl PluginLspConfig {
         parts.join(" ")
     }
 
-    /// Builds a POSIX shell launcher that adds common user toolchain directories
-    /// (`~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, `/usr/local/go/bin`) to `PATH` and tries
-    /// `command` followed by any plugin-declared `fallback_commands`.
+    /// Builds a POSIX shell launcher that adds common user toolchain directories to `PATH` and
+    /// tries `command` followed by any plugin-declared `fallback_commands`.
     pub fn unix_launch_command(&self) -> String {
         let mut candidates = Vec::with_capacity(1 + self.fallback_commands.len());
         candidates.push(self.full_command());
@@ -192,12 +206,49 @@ pub enum PluginSource {
     WorkspaceDir,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginFormat {
+    /// Unpacked VS Code `.vsix` extension (`package.json`).
+    Vsix,
+    /// Standalone external TOML manifest (`plugin.toml`).
+    Toml,
+}
+
 #[derive(Debug, Clone)]
 pub struct InstalledPlugin {
     pub manifest: PluginManifest,
     pub manifest_path: PathBuf,
+    pub root_dir: PathBuf,
     pub source: PluginSource,
+    pub format: PluginFormat,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedLanguage {
+    pub id: String,
+    pub display_name: String,
+    pub plugin_id: String,
+    pub configuration: Option<LanguageConfiguration>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegisteredGrammar {
+    pub plugin_id: String,
+    pub language_id: Option<String>,
+    pub scope_name: String,
+    pub path: PathBuf,
+    pub extensions: Vec<String>,
+    pub filenames: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegisteredTheme {
+    pub id: String,
+    pub label: String,
+    pub ui_theme: String,
+    pub path: PathBuf,
+    pub plugin_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -210,14 +261,6 @@ pub struct ResolvedLspPlugin {
     pub initialization_options: Option<Value>,
     pub trigger_characters: Vec<String>,
     pub install_command: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedHighlightPlugin {
-    pub plugin_id: String,
-    pub plugin_name: String,
-    pub language_id: String,
-    pub config: PluginHighlightConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -242,7 +285,6 @@ impl PluginRegistry {
         let mut reg = Self::default();
         let mut seen_ids = HashSet::new();
 
-        // Workspace plugins take precedence over user plugins if both define the same id.
         for dir in workspace_dirs {
             reg.scan_dir(dir, PluginSource::WorkspaceDir, disabled_ids, &mut seen_ids);
         }
@@ -266,34 +308,77 @@ impl PluginRegistry {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let manifest_path = if path.is_dir() {
-                path.join("plugin.toml")
-            } else if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                path
-            } else {
-                continue;
-            };
-            if !manifest_path.is_file() {
-                continue;
-            }
-            match load_manifest(&manifest_path) {
-                Ok(manifest) => {
-                    if !seen_ids.insert(manifest.id.clone()) {
-                        continue;
+            if path.is_dir() {
+                // 1. Unpacked VS Code .vsix extension (`package.json` or `extension/package.json`)
+                if path.join("package.json").is_file()
+                    || path.join("extension").join("package.json").is_file()
+                {
+                    match load_vsix_directory(&path) {
+                        Ok((manifest, pkg_path)) => {
+                            if !seen_ids.insert(manifest.id.clone()) {
+                                continue;
+                            }
+                            let enabled = !disabled_ids.contains(&manifest.id);
+                            let root_dir = pkg_path.parent().unwrap_or(&path).to_path_buf();
+                            self.plugins.push(InstalledPlugin {
+                                manifest,
+                                manifest_path: pkg_path,
+                                root_dir,
+                                source,
+                                format: PluginFormat::Vsix,
+                                enabled,
+                            });
+                        }
+                        Err(err) => {
+                            let msg = format!("{}: {err:#}", path.display());
+                            tracing::warn!("skipping invalid VSIX extension: {msg}");
+                            self.load_errors.push(msg);
+                        }
                     }
-                    let enabled = !disabled_ids.contains(&manifest.id);
-                    self.plugins.push(InstalledPlugin {
-                        manifest,
-                        manifest_path,
-                        source,
-                        enabled,
-                    });
+                    continue;
                 }
-                Err(err) => {
-                    let msg = format!("{}: {err:#}", manifest_path.display());
-                    tracing::warn!("skipping invalid plugin manifest: {msg}");
-                    self.load_errors.push(msg);
+
+                // 2. External `plugin.toml` directory
+                let toml_path = path.join("plugin.toml");
+                if toml_path.is_file() {
+                    self.try_load_toml(&toml_path, source, disabled_ids, seen_ids);
                 }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                self.try_load_toml(&path, source, disabled_ids, seen_ids);
+            }
+        }
+    }
+
+    fn try_load_toml(
+        &mut self,
+        manifest_path: &Path,
+        source: PluginSource,
+        disabled_ids: &HashSet<String>,
+        seen_ids: &mut HashSet<String>,
+    ) {
+        match load_manifest(manifest_path) {
+            Ok(manifest) => {
+                if !seen_ids.insert(manifest.id.clone()) {
+                    return;
+                }
+                let enabled = !disabled_ids.contains(&manifest.id);
+                let root_dir = manifest_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                self.plugins.push(InstalledPlugin {
+                    manifest,
+                    manifest_path: manifest_path.to_path_buf(),
+                    root_dir,
+                    source,
+                    format: PluginFormat::Toml,
+                    enabled,
+                });
+            }
+            Err(err) => {
+                let msg = format!("{}: {err:#}", manifest_path.display());
+                tracing::warn!("skipping invalid plugin manifest: {msg}");
+                self.load_errors.push(msg);
             }
         }
     }
@@ -310,13 +395,114 @@ impl PluginRegistry {
         self.plugins.iter().find(|p| p.manifest.id == id)
     }
 
+    /// Dynamically resolves a file's language definition strictly from installed & enabled plugins.
+    /// Returns `None` if no installed extension claims this file.
+    pub fn resolve_language_for_path(&self, path: &str) -> Option<ResolvedLanguage> {
+        let (filename_lower, ext_lower) = split_filename_ext(path);
+        for plugin in &self.plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            for lang in &plugin.manifest.languages {
+                if language_matches(lang, &filename_lower, ext_lower.as_deref()) {
+                    return Some(ResolvedLanguage {
+                        id: lang.id.clone(),
+                        display_name: lang.display_name().to_string(),
+                        plugin_id: plugin.manifest.id.clone(),
+                        configuration: lang.configuration.clone(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Collects all TextMate / Sublime grammars contributed by enabled `.vsix` extensions.
+    pub fn all_grammars(&self) -> Vec<RegisteredGrammar> {
+        let mut out = Vec::new();
+        for plugin in &self.plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            for g in &plugin.manifest.grammars {
+                let mut exts = Vec::new();
+                let mut filenames = Vec::new();
+                if let Some(lang_id) = &g.language {
+                    for p in &self.plugins {
+                        if !p.enabled {
+                            continue;
+                        }
+                        for lang in &p.manifest.languages {
+                            if lang.id.eq_ignore_ascii_case(lang_id) {
+                                exts.extend(lang.extensions.iter().cloned());
+                                filenames.extend(lang.filenames.iter().cloned());
+                            }
+                        }
+                    }
+                }
+                out.push(RegisteredGrammar {
+                    plugin_id: plugin.manifest.id.clone(),
+                    language_id: g.language.clone(),
+                    scope_name: g.scope_name.clone(),
+                    path: g.path.clone(),
+                    extensions: exts,
+                    filenames,
+                });
+            }
+        }
+        out
+    }
+
+    /// Collects all color themes contributed by enabled `.vsix` extensions.
+    pub fn all_themes(&self) -> Vec<RegisteredTheme> {
+        let mut out = Vec::new();
+        for plugin in &self.plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            for t in &plugin.manifest.themes {
+                out.push(RegisteredTheme {
+                    id: t.id.clone(),
+                    label: t.label.clone(),
+                    ui_theme: t.ui_theme.clone(),
+                    path: t.path.clone(),
+                    plugin_id: plugin.manifest.id.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Loads a specific theme by ID from installed & enabled `.vsix` extensions.
+    pub fn load_theme(&self, theme_id: &str) -> Option<LoadedVscodeTheme> {
+        let found = self
+            .all_themes()
+            .into_iter()
+            .find(|t| t.id == theme_id || t.label.eq_ignore_ascii_case(theme_id))?;
+        load_vscode_theme(&found.id, &found.label, &found.ui_theme, &found.path).ok()
+    }
+
+    /// Loads all snippets contributed for `language_id` across enabled `.vsix` extensions.
+    pub fn snippets_for_language(&self, language_id: &str) -> Vec<LoadedSnippet> {
+        let mut out = Vec::new();
+        for plugin in &self.plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            for s in &plugin.manifest.snippets {
+                if s.language.eq_ignore_ascii_case(language_id)
+                    && let Ok(loaded) = load_vscode_snippets(&s.path)
+                {
+                    out.extend(loaded);
+                }
+            }
+        }
+        out
+    }
+
     /// Resolves the enabled LSP plugin (if any) matching a file path's filename or extension.
     pub fn resolve_lsp_for_path(&self, path: &str) -> Option<ResolvedLspPlugin> {
-        let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let filename_lower = filename.to_ascii_lowercase();
-        let ext_lower = filename
-            .rsplit_once('.')
-            .map(|(_, ext)| ext.to_ascii_lowercase());
+        let (filename_lower, ext_lower) = split_filename_ext(path);
 
         for plugin in &self.plugins {
             if !plugin.enabled {
@@ -329,16 +515,7 @@ impl PluginRegistry {
                 continue;
             }
             for lang in &plugin.manifest.languages {
-                let name_hit = lang
-                    .filenames
-                    .iter()
-                    .any(|f| f.eq_ignore_ascii_case(&filename_lower));
-                let ext_hit = ext_lower.as_deref().is_some_and(|ext| {
-                    lang.extensions
-                        .iter()
-                        .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
-                });
-                if name_hit || ext_hit {
+                if language_matches(lang, &filename_lower, ext_lower.as_deref()) {
                     return Some(ResolvedLspPlugin {
                         plugin_id: plugin.manifest.id.clone(),
                         plugin_name: plugin.manifest.name.clone(),
@@ -354,48 +531,32 @@ impl PluginRegistry {
         }
         None
     }
+}
 
-    /// Resolves the enabled plugin's declarative `[highlight]` rules (if any) matching `path`.
-    /// When present, plugin highlighting takes priority over the IDE's built-in syntax layer.
-    pub fn resolve_highlight_for_path(&self, path: &str) -> Option<ResolvedHighlightPlugin> {
-        let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let filename_lower = filename.to_ascii_lowercase();
-        let ext_lower = filename
-            .rsplit_once('.')
-            .map(|(_, ext)| ext.to_ascii_lowercase());
+fn split_filename_ext(path: &str) -> (String, Option<String>) {
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let filename_lower = filename.to_ascii_lowercase();
+    let ext_lower = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    (filename_lower, ext_lower)
+}
 
-        for plugin in &self.plugins {
-            if !plugin.enabled {
-                continue;
-            }
-            let Some(hl) = &plugin.manifest.highlight else {
-                continue;
-            };
-            if hl.is_empty() {
-                continue;
-            }
-            for lang in &plugin.manifest.languages {
-                let name_hit = lang
-                    .filenames
-                    .iter()
-                    .any(|f| f.eq_ignore_ascii_case(&filename_lower));
-                let ext_hit = ext_lower.as_deref().is_some_and(|ext| {
-                    lang.extensions
-                        .iter()
-                        .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
-                });
-                if name_hit || ext_hit {
-                    return Some(ResolvedHighlightPlugin {
-                        plugin_id: plugin.manifest.id.clone(),
-                        plugin_name: plugin.manifest.name.clone(),
-                        language_id: lang.id.clone(),
-                        config: hl.clone(),
-                    });
-                }
-            }
-        }
-        None
-    }
+fn language_matches(
+    lang: &PluginLanguage,
+    filename_lower: &str,
+    ext_lower: Option<&str>,
+) -> bool {
+    let name_hit = lang
+        .filenames
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(filename_lower));
+    let ext_hit = ext_lower.is_some_and(|ext| {
+        lang.extensions
+            .iter()
+            .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+    });
+    name_hit || ext_hit
 }
 
 pub fn load_manifest(path: &Path) -> Result<PluginManifest> {
@@ -424,7 +585,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
     Ok(())
 }
 
-/// Writes a validated `plugin.toml` into `<plugins_dir>/<manifest.id>/plugin.toml`.
+/// Writes a validated external `plugin.toml` into `<plugins_dir>/<manifest.id>/plugin.toml`.
 pub fn save_plugin_manifest(plugins_dir: &Path, manifest: &PluginManifest) -> Result<PathBuf> {
     validate_manifest(manifest)?;
     let plugin_dir = plugins_dir.join(manifest.id.trim());
@@ -437,13 +598,45 @@ pub fn save_plugin_manifest(plugins_dir: &Path, manifest: &PluginManifest) -> Re
     Ok(path)
 }
 
-/// Removes an installed plugin (either its `<id>/` directory or standalone `.toml` file).
+/// Saves or removes an external `yare-lsp.toml` companion config inside an unpacked `.vsix` directory.
+pub fn save_extension_lsp_config(
+    ext_root: &Path,
+    lsp: Option<&PluginLspConfig>,
+) -> Result<PathBuf> {
+    let path = ext_root.join("yare-lsp.toml");
+    match lsp {
+        Some(cfg) if !cfg.command.trim().is_empty() => {
+            let text = toml::to_string_pretty(cfg).context("failed to serialize yare-lsp.toml")?;
+            fs::write(&path, text)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+        }
+        _ => {
+            if path.is_file() {
+                fs::remove_file(&path)?;
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// Removes an installed plugin/extension (its directory for unpacked `.vsix` or `plugin.toml` dirs).
 pub fn remove_plugin_at(manifest_path: &Path) -> Result<()> {
-    if manifest_path.file_name().and_then(|n| n.to_str()) == Some("plugin.toml")
+    let fname = manifest_path.file_name().and_then(|n| n.to_str());
+    if matches!(fname, Some("plugin.toml" | "package.json"))
         && let Some(parent) = manifest_path.parent()
     {
-        fs::remove_dir_all(parent)
-            .with_context(|| format!("failed to remove plugin directory {}", parent.display()))?;
+        // If unpacked inside `<ext>/extension/package.json`, remove `<ext>` too.
+        let remove_target = if parent.file_name().and_then(|n| n.to_str()) == Some("extension") {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        };
+        fs::remove_dir_all(remove_target).with_context(|| {
+            format!(
+                "failed to remove plugin directory {}",
+                remove_target.display()
+            )
+        })?;
     } else {
         fs::remove_file(manifest_path)
             .with_context(|| format!("failed to remove {}", manifest_path.display()))?;
@@ -453,140 +646,192 @@ pub fn remove_plugin_at(manifest_path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
-    fn empty_plugins_dir_never_resolves_any_lsp() {
+    fn empty_plugins_dir_contains_zero_builtin_extensions_languages_themes_or_snippets() {
         let tmp = std::env::temp_dir().join(format!("yare-plugin-empty-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
         let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
         assert!(reg.plugins().is_empty());
+        assert!(reg.all_grammars().is_empty());
+        assert!(reg.all_themes().is_empty());
+        assert!(reg.resolve_language_for_path("/repo/src/main.rs").is_none());
         assert!(reg.resolve_lsp_for_path("/repo/src/main.rs").is_none());
-        assert!(reg.resolve_lsp_for_path(r"C:\repo\app.py").is_none());
+        assert!(reg.snippets_for_language("rust").is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn installed_plugin_resolves_lsp_and_respects_disabled_state() {
-        let tmp = std::env::temp_dir().join(format!("yare-plugin-test-{}", std::process::id()));
+    fn installs_and_loads_real_vscode_vsix_with_theme_grammar_language_config_and_snippets() {
+        let tmp = std::env::temp_dir().join(format!("yare-vsix-e2e-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let manifest = PluginManifest {
-            id: "rust-analyzer".to_string(),
-            name: "Rust Analyzer".to_string(),
-            version: "0.1.0".to_string(),
-            description: "Rust LSP".to_string(),
-            author: "community".to_string(),
-            languages: vec![PluginLanguage {
-                id: "rust".to_string(),
-                extensions: vec!["rs".to_string()],
-                filenames: vec![],
-            }],
-            lsp: Some(PluginLspConfig {
-                command: "rust-analyzer".to_string(),
-                args: vec![],
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Build a synthetic standard VS Code `.vsix` archive in memory
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+
+            zw.start_file("extension/package.json", opts).unwrap();
+            zw.write_all(
+                br#"{
+                    // JSONC comment in package.json!
+                    "publisher": "acme",
+                    "name": "obscure-lang-pack",
+                    "displayName": "%ext.name%",
+                    "version": "1.2.3",
+                    "description": "Theme + grammar + snippets for .zl files",
+                    "contributes": {
+                        "languages": [{
+                            "id": "zlang",
+                            "aliases": ["ZLang"],
+                            "extensions": [".zl"],
+                            "configuration": "./language-configuration.json"
+                        }],
+                        "grammars": [{
+                            "language": "zlang",
+                            "scopeName": "source.zlang",
+                            "path": "./syntaxes/zlang.tmLanguage.json"
+                        }],
+                        "themes": [{
+                            "label": "Acme Midnight",
+                            "uiTheme": "vs-dark",
+                            "path": "./themes/midnight.json"
+                        }],
+                        "snippets": [{
+                            "language": "zlang",
+                            "path": "./snippets/zlang.json"
+                        }],
+                    }
+                }"#,
+            )
+            .unwrap();
+
+            zw.start_file("extension/package.nls.json", opts).unwrap();
+            zw.write_all(br#"{ "ext.name": "Acme ZLang Pack" }"#).unwrap();
+
+            zw.start_file("extension/language-configuration.json", opts)
+                .unwrap();
+            zw.write_all(
+                br#"{
+                    "comments": { "lineComment": "//", "blockComment": ["/*", "*/"] },
+                    "brackets": [["{", "}"], ["(", ")"]],
+                    "autoClosingPairs": [{ "open": "{", "close": "}" }, ["\"", "\""]],
+                }"#,
+            )
+            .unwrap();
+
+            zw.start_file("extension/syntaxes/zlang.tmLanguage.json", opts)
+                .unwrap();
+            zw.write_all(
+                br#"{
+                    "name": "ZLang",
+                    "scopeName": "source.zlang",
+                    "patterns": [
+                        { "match": "\\b(fn|let|return)\\b", "name": "keyword.control.zlang" },
+                        { "match": "//.*$", "name": "comment.line.double-slash.zlang" }
+                    ]
+                }"#,
+            )
+            .unwrap();
+
+            zw.start_file("extension/themes/midnight.json", opts).unwrap();
+            zw.write_all(
+                br##"{
+                    "colors": {
+                        "editor.background": "#10141C",
+                        "editor.foreground": "#E6EDF3",
+                    },
+                    "tokenColors": [
+                        { "scope": "keyword", "settings": { "foreground": "#FF7B72", "fontStyle": "bold" } },
+                        { "scope": ["comment"], "settings": { "foreground": "#8B949E", "fontStyle": "italic" } },
+                    ]
+                }"##,
+            )
+            .unwrap();
+
+            zw.start_file("extension/snippets/zlang.json", opts).unwrap();
+            zw.write_all(
+                br#"{
+                    "Main Function": {
+                        "prefix": ["main", "fnmain"],
+                        "body": ["fn main() {", "    $0", "}"],
+                        "description": "Entrypoint snippet"
+                    }
+                }"#,
+            )
+            .unwrap();
+
+            zw.finish().unwrap();
+        }
+
+        let (manifest, pkg_path) = install_vsix_bytes(&tmp, zip_buf.get_ref()).unwrap();
+        assert_eq!(manifest.id, "acme.obscure-lang-pack");
+        assert_eq!(manifest.name, "Acme ZLang Pack");
+        assert!(pkg_path.is_file());
+
+        let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
+        assert_eq!(reg.plugins().len(), 1);
+        assert_eq!(reg.plugins()[0].format, PluginFormat::Vsix);
+
+        // Dynamic language + language-configuration.json
+        let lang = reg.resolve_language_for_path("/ws/demo.zl").unwrap();
+        assert_eq!(lang.id, "zlang");
+        assert_eq!(lang.display_name, "ZLang");
+        let cfg = lang.configuration.unwrap();
+        assert_eq!(cfg.line_comment.as_deref(), Some("//"));
+        assert_eq!(cfg.brackets, vec![('{', '}'), ('(', ')')]);
+
+        // Dynamic grammar
+        let grammars = reg.all_grammars();
+        assert_eq!(grammars.len(), 1);
+        assert_eq!(grammars[0].scope_name, "source.zlang");
+        assert_eq!(grammars[0].extensions, vec!["zl"]);
+
+        // Dynamic theme
+        let themes = reg.all_themes();
+        assert_eq!(themes.len(), 1);
+        let loaded_theme = reg.load_theme(&themes[0].id).unwrap();
+        assert_eq!(
+            loaded_theme.colors.get("editor.background").map(String::as_str),
+            Some("#10141C")
+        );
+        assert_eq!(loaded_theme.token_colors.len(), 2);
+
+        // Dynamic snippets
+        let snips = reg.snippets_for_language("zlang");
+        assert_eq!(snips.len(), 1);
+        assert_eq!(snips[0].prefixes, vec!["main", "fnmain"]);
+        assert!(snips[0].body.contains("fn main()"));
+
+        // Attach external LSP config via companion `yare-lsp.toml`
+        let ext_root = reg.plugins()[0].root_dir.clone();
+        save_extension_lsp_config(
+            &ext_root,
+            Some(&PluginLspConfig {
+                command: "zlang-lsp".to_string(),
+                args: vec!["--stdio".to_string()],
                 fallback_commands: vec![],
-                initialization_options: Some(toml::Value::Table({
-                    let mut t = toml::map::Map::new();
-                    t.insert("checkOnSave".to_string(), toml::Value::Boolean(true));
-                    t
-                })),
-                trigger_characters: vec![".".to_string(), ":".to_string()],
+                initialization_options: None,
+                trigger_characters: vec![".".to_string()],
                 install_command: None,
                 install_hint: None,
             }),
-            highlight: Some(PluginHighlightConfig {
-                line_comments: vec!["//".to_string()],
-                keywords: vec!["fn".to_string(), "let".to_string()],
-                ..Default::default()
-            }),
-        };
-        let path = save_plugin_manifest(&tmp, &manifest).unwrap();
-        assert!(path.is_file());
+        )
+        .unwrap();
+        let reg2 = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
+        let lsp = reg2.resolve_lsp_for_path("/ws/demo.zl").unwrap();
+        assert_eq!(lsp.command, "zlang-lsp --stdio");
 
-        let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
-        let resolved = reg.resolve_lsp_for_path(r"C:\src\lib.rs").unwrap();
-        assert_eq!(resolved.plugin_id, "rust-analyzer");
-        assert_eq!(resolved.language_id, "rust");
-        assert_eq!(resolved.command, "rust-analyzer");
-        assert_eq!(resolved.initialization_options.unwrap()["checkOnSave"], true);
-        assert!(reg.resolve_lsp_for_path("/repo/app.py").is_none());
-
-        let hl = reg.resolve_highlight_for_path(r"C:\src\lib.rs").unwrap();
-        assert_eq!(hl.plugin_id, "rust-analyzer");
-        assert_eq!(hl.config.keywords, vec!["fn", "let"]);
-
-        // Disabling the plugin stops both LSP and custom highlight resolution immediately
-        let mut disabled = HashSet::new();
-        disabled.insert("rust-analyzer".to_string());
-        let reg_disabled = PluginRegistry::discover(Some(&tmp), &[], &disabled);
-        assert!(reg_disabled.resolve_lsp_for_path("/repo/main.rs").is_none());
-        assert!(reg_disabled.resolve_highlight_for_path("/repo/main.rs").is_none());
-
-        remove_plugin_at(&path).unwrap();
-        assert!(!path.exists());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn official_catalog_and_example_manifests_validate_and_cover_core_languages() {
-        let catalog = official_catalog();
-        let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
-        for required in [
-            "rust-analyzer",
-            "clangd",
-            "gopls",
-            "python-basedpyright",
-            "markdown-marksman",
-        ] {
-            assert!(
-                ids.contains(&required),
-                "missing required catalog plugin `{required}`; got {ids:?}"
-            );
-        }
-
-        let tmp = std::env::temp_dir().join(format!("yare-catalog-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        for manifest in &catalog {
-            let p = save_plugin_manifest(&tmp, manifest).unwrap();
-            let loaded = load_manifest(&p).unwrap();
-            assert_eq!(loaded.id, manifest.id);
-        }
-        let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
-        assert!(reg.resolve_lsp_for_path("/ws/main.rs").is_some());
-        assert!(reg.resolve_lsp_for_path("/ws/main.cpp").is_some());
-        assert!(reg.resolve_lsp_for_path("/ws/main.c").is_some());
-        assert!(reg.resolve_lsp_for_path("/ws/main.go").is_some());
-        assert!(reg.resolve_lsp_for_path("/ws/app.py").is_some());
-        assert!(reg.resolve_lsp_for_path("/ws/README.md").is_some());
-
-        let py = reg.resolve_lsp_for_path("/ws/app.py").unwrap();
-        assert!(py.unix_launch_command.contains("basedpyright-langserver"));
-        assert!(py.unix_launch_command.contains("pyright-langserver"));
-        assert!(py.unix_launch_command.contains("pylsp"));
-
-        // Verify every shipped example manifest under plugins/examples/ parses cleanly
-        let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugins")
-            .join("examples");
-        if examples_dir.is_dir() {
-            let ex_reg = PluginRegistry::discover(Some(&examples_dir), &[], &HashSet::new());
-            assert!(
-                ex_reg.load_errors().is_empty(),
-                "example plugin manifest errors: {:?}",
-                ex_reg.load_errors()
-            );
-            assert!(ex_reg.resolve_lsp_for_path("/ws/README.md").is_some());
-            assert!(ex_reg.resolve_lsp_for_path("/ws/main.go").is_some());
-            assert!(ex_reg.resolve_lsp_for_path("/ws/main.rs").is_some());
-            assert!(ex_reg.resolve_lsp_for_path("/ws/main.cpp").is_some());
-            assert!(ex_reg.resolve_lsp_for_path("/ws/app.py").is_some());
-        }
-
+        remove_plugin_at(&pkg_path).unwrap();
+        assert!(!pkg_path.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

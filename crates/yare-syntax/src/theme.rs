@@ -1,135 +1,335 @@
 use sweeteditor::{
     FONT_STYLE_BOLD, FONT_STYLE_ITALIC, FONT_STYLE_NORMAL, FONT_STYLE_STRIKETHROUGH, TextStyle,
 };
+use syntect::parsing::ScopeStack;
 
-/// Ordered list of Tree-sitter capture names recognized by `yare-syntax`.
-/// Index `i` maps to SweetEditor style ID `(i + 1) as u32`.
-pub const HIGHLIGHT_NAMES: &[&str] = &[
-    "comment",               // 1
-    "keyword",               // 2
-    "type",                  // 3
-    "type.builtin",          // 4
-    "function",              // 5
-    "function.builtin",      // 6
-    "function.method",       // 7
-    "function.macro",        // 8
-    "string",                // 9
-    "escape",                // 10
-    "number",                // 11
-    "constant",              // 12
-    "constant.builtin",      // 13
-    "property",              // 14
-    "operator",              // 15
-    "attribute",             // 16
-    "variable.builtin",      // 17
-    "variable.parameter",    // 18
-    "punctuation.bracket",   // 19
-    "punctuation.delimiter", // 20
-    "label",                 // 21
-    "constructor",           // 22
-];
+/// Input token color rule loaded dynamically from an external VS Code `.vsix` theme.
+#[derive(Debug, Clone)]
+pub struct TokenColorRuleInput {
+    pub scopes: Vec<String>,
+    pub foreground: Option<String>,
+    pub background: Option<String>,
+    pub font_style: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRule {
+    /// Dot-separated lowercase TextMate scope prefix (e.g. `"keyword.control"`).
+    prefix: String,
+    specificity: usize,
+    style_id: u32,
+}
+
+/// Dynamic TextMate + LSP semantic token style table registered with SweetEditor.
+///
+/// Populated from the active external `.vsix` color theme (`TokenPalette::from_vscode_rules`).
+/// When no theme extension is installed, `TokenPalette::neutral_fallback()` provides a minimal,
+/// unbranded neutral base so installed grammar/LSP extensions remain readable out of the box.
+#[derive(Debug, Clone)]
+pub struct TokenPalette {
+    styles: Vec<(u32, TextStyle)>,
+    rules: Vec<CompiledRule>,
+    deprecated_style_id: u32,
+}
+
+impl Default for TokenPalette {
+    fn default() -> Self {
+        Self::neutral_fallback()
+    }
+}
+
+impl TokenPalette {
+    /// Minimal neutral token style fallback used only when no external theme `.vsix` is active.
+    pub fn neutral_fallback() -> Self {
+        let base_rules = vec![
+            TokenColorRuleInput {
+                scopes: vec!["comment".into(), "punctuation.definition.comment".into()],
+                foreground: Some("#7C8594".into()),
+                background: None,
+                font_style: Some("italic".into()),
+            },
+            TokenColorRuleInput {
+                scopes: vec!["keyword".into(), "storage".into()],
+                foreground: Some("#7AA2F7".into()),
+                background: None,
+                font_style: None,
+            },
+            TokenColorRuleInput {
+                scopes: vec!["string".into()],
+                foreground: Some("#9ECE6A".into()),
+                background: None,
+                font_style: None,
+            },
+            TokenColorRuleInput {
+                scopes: vec!["constant.numeric".into(), "constant.language".into()],
+                foreground: Some("#E0AF68".into()),
+                background: None,
+                font_style: None,
+            },
+            TokenColorRuleInput {
+                scopes: vec!["entity.name.function".into(), "support.function".into()],
+                foreground: Some("#DCDCAA".into()),
+                background: None,
+                font_style: None,
+            },
+            TokenColorRuleInput {
+                scopes: vec![
+                    "entity.name.type".into(),
+                    "support.type".into(),
+                    "entity.name.class".into(),
+                ],
+                foreground: Some("#4EC9B0".into()),
+                background: None,
+                font_style: None,
+            },
+            TokenColorRuleInput {
+                scopes: vec!["variable".into(), "entity.name.tag".into()],
+                foreground: Some("#B4D7F5".into()),
+                background: None,
+                font_style: None,
+            },
+            TokenColorRuleInput {
+                scopes: vec!["markup.heading".into()],
+                foreground: Some("#7AA2F7".into()),
+                background: None,
+                font_style: Some("bold".into()),
+            },
+            TokenColorRuleInput {
+                scopes: vec!["markup.bold".into()],
+                foreground: None,
+                background: None,
+                font_style: Some("bold".into()),
+            },
+            TokenColorRuleInput {
+                scopes: vec!["markup.italic".into()],
+                foreground: None,
+                background: None,
+                font_style: Some("italic".into()),
+            },
+            TokenColorRuleInput {
+                scopes: vec!["markup.inline.raw".into(), "markup.fenced_code".into()],
+                foreground: Some("#CE9178".into()),
+                background: None,
+                font_style: None,
+            },
+        ];
+        Self::from_vscode_rules(&base_rules)
+    }
+
+    /// Compiles a VS Code `.vsix` theme's `tokenColors` into a SweetEditor style table and
+    /// longest-prefix TextMate scope matcher.
+    pub fn from_vscode_rules(inputs: &[TokenColorRuleInput]) -> Self {
+        let mut styles: Vec<(u32, TextStyle)> = Vec::new();
+        let mut rules: Vec<CompiledRule> = Vec::new();
+        let mut next_id: u32 = 1;
+
+        for input in inputs {
+            let fg = input
+                .foreground
+                .as_deref()
+                .and_then(parse_hex_argb)
+                .unwrap_or(0);
+            let bg = input
+                .background
+                .as_deref()
+                .and_then(parse_hex_argb)
+                .unwrap_or(0);
+            let font_style = input
+                .font_style
+                .as_deref()
+                .map(parse_font_style)
+                .unwrap_or(FONT_STYLE_NORMAL);
+
+            if fg == 0 && bg == 0 && font_style == FONT_STYLE_NORMAL {
+                continue;
+            }
+
+            let style_id = next_id;
+            next_id += 1;
+            styles.push((
+                style_id,
+                TextStyle {
+                    color: fg,
+                    background_color: bg,
+                    font_style,
+                },
+            ));
+
+            for raw_scope in &input.scopes {
+                // Take the rightmost scope selector segment for fast prefix matching
+                let selector = raw_scope
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if selector.is_empty() {
+                    continue;
+                }
+                let specificity = selector.split('.').count();
+                rules.push(CompiledRule {
+                    prefix: selector,
+                    specificity,
+                    style_id,
+                });
+            }
+        }
+
+        let deprecated_style_id = next_id;
+        styles.push((
+            deprecated_style_id,
+            TextStyle {
+                color: argb(0xFF, 0x9D, 0x9D, 0x9D),
+                background_color: 0,
+                font_style: FONT_STYLE_STRIKETHROUGH,
+            },
+        ));
+
+        Self {
+            styles,
+            rules,
+            deprecated_style_id,
+        }
+    }
+
+    /// Returns the SweetEditor batch text style table to register on each editor instance.
+    pub fn sweeteditor_styles(&self) -> &[(u32, TextStyle)] {
+        &self.styles
+    }
+
+    /// Matches a `syntect` TextMate `ScopeStack` against the compiled theme rules using
+    /// deepest-scope + longest-prefix specificity (matching VS Code's TextMate matcher).
+    pub fn match_scope_stack(&self, stack: &ScopeStack) -> Option<u32> {
+        // Walk from innermost (most specific) scope outward
+        for scope in stack.as_slice().iter().rev() {
+            let scope_str = scope.build_string().to_ascii_lowercase();
+            if let Some(id) = self.match_scope_str(&scope_str) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Matches a single lowercase TextMate scope string (e.g. `"keyword.control.rust"`).
+    pub fn match_scope_str(&self, scope_lower: &str) -> Option<u32> {
+        let mut best: Option<(usize, usize, u32)> = None;
+        for (order, rule) in self.rules.iter().enumerate() {
+            if scope_prefix_matches(scope_lower, &rule.prefix) {
+                let candidate = (rule.specificity, order, rule.style_id);
+                if best.is_none_or(|b| (candidate.0, candidate.1) >= (b.0, b.1)) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best.map(|(_, _, id)| id)
+    }
+
+    /// Maps an LSP semantic token type + modifiers dynamically through the active `.vsix` theme's
+    /// TextMate token rules so LSP semantic highlighting automatically matches any installed theme.
+    pub fn style_id_for_lsp_semantic_token(
+        &self,
+        token_type: &str,
+        modifiers: &[String],
+    ) -> Option<u32> {
+        if modifiers.iter().any(|m| m.eq_ignore_ascii_case("deprecated")) {
+            return Some(self.deprecated_style_id);
+        }
+        let is_readonly = modifiers.iter().any(|m| m.eq_ignore_ascii_case("readonly"));
+
+        let candidates: &[&str] = match token_type.to_ascii_lowercase().as_str() {
+            "comment" => &["comment"],
+            "keyword" | "modifier" => &["keyword.control", "keyword", "storage.type"],
+            "string" => &["string.quoted", "string"],
+            "number" => &["constant.numeric"],
+            "regexp" => &["string.regexp", "string"],
+            "operator" => &["keyword.operator", "operator"],
+            "function" => &["entity.name.function", "support.function"],
+            "method" => &["entity.name.function.method", "entity.name.function", "support.function"],
+            "macro" => &["entity.name.function.macro", "support.function", "keyword"],
+            "type" | "class" | "struct" | "interface" | "enum" | "typeparameter" => {
+                &["entity.name.type", "entity.name.class", "support.type", "storage.type"]
+            }
+            "namespace" | "module" => &["entity.name.namespace", "entity.name.type", "support.type"],
+            "enummember" => &["variable.other.enummember", "constant.other", "constant.language"],
+            "property" => &["variable.other.property", "support.type.property-name", "variable"],
+            "parameter" => &["variable.parameter", "variable"],
+            "variable" | "event" => {
+                if is_readonly {
+                    &["variable.other.constant", "constant.other", "variable"]
+                } else {
+                    &["variable.other", "variable"]
+                }
+            }
+            "decorator" => &["meta.decorator", "entity.name.function", "keyword"],
+            _ => &[],
+        };
+
+        for scope in candidates {
+            if let Some(id) = self.match_scope_str(scope) {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
+fn scope_prefix_matches(scope: &str, prefix: &str) -> bool {
+    if scope == prefix {
+        return true;
+    }
+    scope
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Parses a `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` hex color into SweetEditor 32-bit ARGB.
+pub fn parse_hex_argb(raw: &str) -> Option<i32> {
+    let hex = raw.trim().strip_prefix('#')?;
+    let (r, g, b, a) = match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            (r, g, b, 0xFF)
+        }
+        4 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+            (r, g, b, a)
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            (r, g, b, 0xFF)
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            (r, g, b, a)
+        }
+        _ => return None,
+    };
+    Some(argb(a, r, g, b))
+}
+
+fn parse_font_style(raw: &str) -> i32 {
+    let mut style = FONT_STYLE_NORMAL;
+    for part in raw.split_whitespace() {
+        match part.to_ascii_lowercase().as_str() {
+            "bold" => style |= FONT_STYLE_BOLD,
+            "italic" => style |= FONT_STYLE_ITALIC,
+            "strikethrough" => style |= FONT_STYLE_STRIKETHROUGH,
+            _ => {}
+        }
+    }
+    style
+}
 
 const fn argb(a: u8, r: u8, g: u8, b: u8) -> i32 {
     u32::from_be_bytes([a, r, g, b]) as i32
-}
-
-/// Returns the SweetEditor batch text style table matching `HIGHLIGHT_NAMES`.
-/// Styled with authentic VS Code Dark+ syntax colors.
-pub fn dark_syntax_styles() -> Vec<(u32, TextStyle)> {
-    let entries: &[(i32, i32)] = &[
-        (argb(0xFF, 0x6A, 0x99, 0x55), FONT_STYLE_ITALIC), // 1: comment (#6A9955)
-        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_NORMAL), // 2: keyword (#569CD6)
-        (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 3: type (#4EC9B0)
-        (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 4: type.builtin (#4EC9B0)
-        (argb(0xFF, 0xDC, 0xDC, 0xAA), FONT_STYLE_NORMAL), // 5: function (#DCDCAA)
-        (argb(0xFF, 0xDC, 0xDC, 0xAA), FONT_STYLE_NORMAL), // 6: function.builtin (#DCDCAA)
-        (argb(0xFF, 0xDC, 0xDC, 0xAA), FONT_STYLE_NORMAL), // 7: function.method (#DCDCAA)
-        (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_BOLD),   // 8: function.macro (#C586C0)
-        (argb(0xFF, 0xCE, 0x91, 0x78), FONT_STYLE_NORMAL), // 9: string (#CE9178)
-        (argb(0xFF, 0xD7, 0xBA, 0x7D), FONT_STYLE_NORMAL), // 10: escape (#D7BA7D)
-        (argb(0xFF, 0xB5, 0xCE, 0xA8), FONT_STYLE_NORMAL), // 11: number (#B5CEA8)
-        (argb(0xFF, 0x4F, 0xC1, 0xFF), FONT_STYLE_NORMAL), // 12: constant (#4FC1FF)
-        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_NORMAL), // 13: constant.builtin (#569CD6)
-        (argb(0xFF, 0x9C, 0xDC, 0xFE), FONT_STYLE_NORMAL), // 14: property (#9CDCFE)
-        (argb(0xFF, 0xD4, 0xD4, 0xD4), FONT_STYLE_NORMAL), // 15: operator (#D4D4D4)
-        (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_NORMAL), // 16: attribute (#C586C0)
-        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_NORMAL), // 17: variable.builtin (#569CD6)
-        (argb(0xFF, 0x9C, 0xDC, 0xFE), FONT_STYLE_NORMAL), // 18: variable.parameter (#9CDCFE)
-        (argb(0xFF, 0xDA, 0x70, 0xD6), FONT_STYLE_NORMAL), // 19: punctuation.bracket (#DA70D6)
-        (argb(0xFF, 0xD4, 0xD4, 0xD4), FONT_STYLE_NORMAL), // 20: punctuation.delimiter (#D4D4D4)
-        (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_ITALIC), // 21: label (#C586C0)
-        (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 22: constructor (#4EC9B0)
-        // Extended styles for LSP semantic tokens & declarative plugin highlighters
-        (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 23: namespace (#4EC9B0)
-        (argb(0xFF, 0x9C, 0xDC, 0xFE), FONT_STYLE_NORMAL), // 24: variable (#9CDCFE)
-        (argb(0xFF, 0x4F, 0xC1, 0xFF), FONT_STYLE_NORMAL), // 25: enumMember / readonly (#4FC1FF)
-        (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_NORMAL), // 26: decorator / modifier (#C586C0)
-        (argb(0xFF, 0x9D, 0x9D, 0x9D), FONT_STYLE_STRIKETHROUGH), // 27: deprecated
-        (argb(0xFF, 0xD1, 0x69, 0x69), FONT_STYLE_NORMAL), // 28: regexp (#D16969)
-        // Markdown Dark+ styles
-        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_BOLD), // 29: markdown heading (#569CD6 bold)
-        (argb(0xFF, 0x56, 0x9C, 0xD6), FONT_STYLE_BOLD), // 30: markdown bold (#569CD6 bold)
-        (argb(0xFF, 0xD4, 0xD4, 0xD4), FONT_STYLE_ITALIC), // 31: markdown italic
-        (
-            argb(0xFF, 0x56, 0x9C, 0xD6),
-            FONT_STYLE_BOLD | FONT_STYLE_ITALIC,
-        ), // 32: markdown bold+italic
-        (argb(0xFF, 0x9D, 0x9D, 0x9D), FONT_STYLE_STRIKETHROUGH), // 33: markdown strikethrough
-        (argb(0xFF, 0x37, 0x94, 0xFF), FONT_STYLE_NORMAL), // 34: markdown link url (#3794FF)
-        (argb(0xFF, 0x67, 0x96, 0xE6), FONT_STYLE_BOLD), // 35: markdown list bullet (#6796E6)
-    ];
-
-    entries
-        .iter()
-        .enumerate()
-        .map(|(idx, &(color, font_style))| {
-            (
-                (idx + 1) as u32,
-                TextStyle {
-                    color,
-                    background_color: 0,
-                    font_style,
-                },
-            )
-        })
-        .collect()
-}
-
-/// Maps an LSP semantic token type (plus modifiers) or a declarative plugin scope name
-/// into a SweetEditor style ID registered by `dark_syntax_styles()`.
-pub fn style_id_for_scope(scope: &str, modifiers: &[String]) -> Option<u32> {
-    if modifiers.iter().any(|m| m.eq_ignore_ascii_case("deprecated")) {
-        return Some(27);
-    }
-    let is_readonly = modifiers.iter().any(|m| m.eq_ignore_ascii_case("readonly"));
-
-    match scope.to_ascii_lowercase().as_str() {
-        "comment" => Some(1),
-        "keyword" => Some(2),
-        "modifier" => Some(2),
-        "type" | "class" | "enum" | "interface" | "struct" | "typeparameter" => Some(3),
-        "type.builtin" => Some(4),
-        "function" => Some(5),
-        "function.builtin" => Some(6),
-        "method" | "function.method" => Some(7),
-        "macro" | "function.macro" => Some(8),
-        "string" => Some(9),
-        "escape" => Some(10),
-        "number" => Some(11),
-        "constant" | "enummember" => Some(12),
-        "constant.builtin" => Some(13),
-        "property" => Some(14),
-        "operator" => Some(15),
-        "attribute" | "decorator" => Some(16),
-        "variable.builtin" => Some(17),
-        "parameter" | "variable.parameter" => Some(18),
-        "punctuation.bracket" => Some(19),
-        "punctuation.delimiter" => Some(20),
-        "label" => Some(21),
-        "constructor" => Some(22),
-        "namespace" | "module" => Some(23),
-        "variable" | "event" => Some(if is_readonly { 25 } else { 24 }),
-        "regexp" => Some(28),
-        _ => None,
-    }
 }

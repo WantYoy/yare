@@ -561,7 +561,7 @@ pub fn show_editor_view(
 
     // Paint the EditorRenderModel via egui::Painter
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::BG_EDITOR);
+    painter.rect_filled(rect, 0.0, theme::bg_editor());
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let scroll_metrics = tab.editor.scroll_metrics().ok();
 
@@ -686,7 +686,7 @@ fn paint_render_model(
                 Pos2::new(origin.x, y),
                 Vec2::new(rect.width(), line_height),
             );
-            painter.rect_filled(row_rect, 0.0, theme::BG_CURRENT_LINE);
+            painter.rect_filled(row_rect, 0.0, theme::bg_current_line());
         }
         CurrentLineRenderMode::Border => {
             let y = origin.y + model.current_line.y;
@@ -697,7 +697,7 @@ fn paint_render_model(
             painter.rect_stroke(
                 row_rect,
                 0.0,
-                Stroke::new(1.0, theme::BORDER_STRONG),
+                Stroke::new(1.0, theme::border_strong()),
                 StrokeKind::Inside,
             );
         }
@@ -764,11 +764,11 @@ fn paint_render_model(
                     Pos2::new(pos.x + 2.0, pos.y + 1.5),
                     Vec2::new((pill_w - 4.0).max(16.0), (line_height - 3.0).max(12.0)),
                 );
-                text_painter.rect_filled(pill_rect, 3.0, theme::BG_ELEVATED);
+                text_painter.rect_filled(pill_rect, 3.0, theme::bg_elevated());
                 text_painter.rect_stroke(
                     pill_rect,
                     3.0,
-                    Stroke::new(1.0, theme::BORDER_STRONG),
+                    Stroke::new(1.0, theme::border_strong()),
                     StrokeKind::Inside,
                 );
                 text_painter.text(
@@ -776,7 +776,7 @@ fn paint_render_model(
                     Align2::CENTER_CENTER,
                     "…",
                     font_id.clone(),
-                    theme::TEXT_SECONDARY,
+                    theme::text_secondary(),
                 );
                 continue;
             }
@@ -792,13 +792,13 @@ fn paint_render_model(
             let mut color = if run.style.color != 0 {
                 theme::argb_to_color32(run.style.color)
             } else {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             };
             if run.run_type == VisualRunType::PhantomText {
                 color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 128);
             } else if run.run_type == VisualRunType::Whitespace || run.run_type == VisualRunType::Tab
             {
-                color = theme::TEXT_MUTED;
+                color = theme::text_muted();
             }
 
             let galley = ctx.fonts_mut(|f| f.layout_no_wrap(run.text.clone(), font_id.clone(), color));
@@ -869,7 +869,7 @@ fn paint_render_model(
             text_painter.rect_filled(
                 Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(2.0, ch)),
                 0.0,
-                theme::ACCENT_BLUE,
+                theme::editor_caret(),
             );
         }
 
@@ -877,20 +877,20 @@ fn paint_render_model(
             let cx = origin.x + model.cursor.position.x;
             let cy = origin.y + model.cursor.position.y;
             let galley = ctx.fonts_mut(|f| {
-                f.layout_no_wrap(ime_preedit.to_string(), font_id.clone(), theme::TEXT_PRIMARY)
+                f.layout_no_wrap(ime_preedit.to_string(), font_id.clone(), theme::text_primary())
             });
             let bg_rect = Rect::from_min_size(
                 Pos2::new(cx, cy),
                 Vec2::new(galley.size().x + 4.0, line_height),
             );
-            text_painter.rect_filled(bg_rect, 2.0, theme::BG_ELEVATED);
-            text_painter.galley(Pos2::new(cx + 2.0, cy), galley, theme::TEXT_PRIMARY);
+            text_painter.rect_filled(bg_rect, 2.0, theme::bg_elevated());
+            text_painter.galley(Pos2::new(cx + 2.0, cy), galley, theme::text_primary());
             text_painter.line_segment(
                 [
                     Pos2::new(bg_rect.min.x, bg_rect.max.y - 1.0),
                     Pos2::new(bg_rect.max.x, bg_rect.max.y - 1.0),
                 ],
-                Stroke::new(1.5, theme::ACCENT_CYAN),
+                Stroke::new(1.5, theme::accent_cyan()),
             );
         }
     }
@@ -899,14 +899,14 @@ fn paint_render_model(
     if model.gutter_visible && model.split_x > 0.0 {
         let gutter_rect =
             Rect::from_min_size(origin, Vec2::new(model.split_x, rect.height()));
-        painter.rect_filled(gutter_rect, 0.0, theme::BG_GUTTER);
+        painter.rect_filled(gutter_rect, 0.0, theme::bg_gutter());
 
         if model.current_line_render_mode == CurrentLineRenderMode::Background {
             let y = origin.y + model.current_line.y;
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(model.split_x, line_height)),
                 0.0,
-                theme::BG_CURRENT_LINE,
+                theme::bg_current_line(),
             );
         }
 
@@ -919,9 +919,9 @@ fn paint_render_model(
             }
             last_drawn_num = line.line_number;
             let color = if line.logical_line == active_line {
-                theme::TEXT_PRIMARY
+                theme::editor_line_number_active()
             } else {
-                theme::TEXT_MUTED
+                theme::editor_line_number()
             };
             let pos = origin
                 + Vec2::new(
@@ -945,11 +945,11 @@ fn paint_render_model(
             let hovered = hover_pos.is_some_and(|p| r.expand(2.0).contains(p));
             let expanded = marker.fold_state == FoldState::Expanded;
             let color = if hovered {
-                theme::TEXT_BRIGHT
+                theme::text_bright()
             } else if !expanded {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             } else {
-                theme::TEXT_SECONDARY
+                theme::text_secondary()
             };
             theme::paint_chevron(&gutter_painter, r.center(), expanded, 6.8, color);
         }
@@ -958,7 +958,7 @@ fn paint_render_model(
             let sx = origin.x + model.split_x;
             painter.line_segment(
                 [Pos2::new(sx, origin.y), Pos2::new(sx, rect.max.y)],
-                Stroke::new(1.0, theme::BORDER_SUBTLE),
+                Stroke::new(1.0, theme::border_subtle()),
             );
         }
     }
@@ -1038,8 +1038,8 @@ fn paint_scrollbar(
         origin + Vec2::new(sb.thumb.origin.x, sb.thumb.origin.y),
         Vec2::new(sb.thumb.width, sb.thumb.height),
     );
-    if theme::SCROLLBAR_TRACK != Color32::TRANSPARENT {
-        painter.rect_filled(track, 0.0, theme::SCROLLBAR_TRACK.gamma_multiply(sb.alpha));
+    if theme::scrollbar_track() != Color32::TRANSPARENT {
+        painter.rect_filled(track, 0.0, theme::scrollbar_track().gamma_multiply(sb.alpha));
     }
 
     let hovered = hover_pos.is_some_and(|p| track.expand(2.0).contains(p));
@@ -1049,11 +1049,11 @@ fn paint_scrollbar(
         raw_thumb.shrink2(Vec2::new(0.5, 1.5))
     };
     let base_color = if sb.thumb_active {
-        theme::SCROLLBAR_THUMB_ACTIVE
+        theme::scrollbar_thumb_active()
     } else if hovered {
-        theme::SCROLLBAR_THUMB_HOVER
+        theme::scrollbar_thumb_hover()
     } else {
-        theme::SCROLLBAR_THUMB
+        theme::scrollbar_thumb()
     };
     painter.rect_filled(thumb, 3.5, base_color.gamma_multiply(sb.alpha));
 }
@@ -1073,7 +1073,7 @@ fn show_breadcrumb_bar(
 ) -> BreadcrumbFoldAction {
     let mut fold_action = BreadcrumbFoldAction::None;
     egui::Frame::new()
-        .fill(theme::BG_EDITOR)
+        .fill(theme::bg_editor())
         .inner_margin(egui::Margin::symmetric(12, 3))
         .stroke(Stroke::new(0.0, Color32::TRANSPARENT))
         .show(ui, |ui| {
@@ -1081,13 +1081,13 @@ fn show_breadcrumb_bar(
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (origin_tag, origin_color) = match &tab.source {
                     crate::state::TabSource::Remote(_) => {
-                        (remote_label.unwrap_or("Remote"), theme::ACCENT_CYAN)
+                        (remote_label.unwrap_or("Remote"), theme::accent_cyan())
                     }
-                    crate::state::TabSource::Local(_) => ("Local", theme::TEXT_SECONDARY),
-                    crate::state::TabSource::Untitled { .. } => ("Scratch", theme::ACCENT_AMBER),
+                    crate::state::TabSource::Local(_) => ("Local", theme::text_secondary()),
+                    crate::state::TabSource::Untitled { .. } => ("Scratch", theme::accent_amber()),
                 };
                 ui.label(RichText::new(origin_tag).size(11.5).color(origin_color));
-                ui.label(RichText::new("›").size(11.5).color(theme::TEXT_MUTED));
+                ui.label(RichText::new("›").size(11.5).color(theme::text_muted()));
 
                 let segments: Vec<&str> = tab
                     .path
@@ -1096,19 +1096,19 @@ fn show_breadcrumb_bar(
                     .collect();
                 let start = segments.len().saturating_sub(4);
                 if start > 0 {
-                    ui.label(RichText::new("…").size(11.5).color(theme::TEXT_MUTED));
-                    ui.label(RichText::new("›").size(11.5).color(theme::TEXT_MUTED));
+                    ui.label(RichText::new("…").size(11.5).color(theme::text_muted()));
+                    ui.label(RichText::new("›").size(11.5).color(theme::text_muted()));
                 }
                 for (i, seg) in segments[start..].iter().enumerate() {
                     let is_last = start + i + 1 == segments.len();
                     let color = if is_last {
-                        theme::TEXT_PRIMARY
+                        theme::text_primary()
                     } else {
-                        theme::TEXT_SECONDARY
+                        theme::text_secondary()
                     };
                     ui.label(RichText::new(*seg).size(11.5).color(color));
                     if !is_last {
-                        ui.label(RichText::new("›").size(11.5).color(theme::TEXT_MUTED));
+                        ui.label(RichText::new("›").size(11.5).color(theme::text_muted()));
                     }
                 }
 
@@ -1121,9 +1121,9 @@ fn show_breadcrumb_bar(
                                 RichText::new(wrap_text)
                                     .size(11.0)
                                     .color(if wrap_lines {
-                                        theme::TEXT_BRIGHT
+                                        theme::text_bright()
                                     } else {
-                                        theme::TEXT_SECONDARY
+                                        theme::text_secondary()
                                     }),
                             )
                             .frame(false),
@@ -1138,7 +1138,7 @@ fn show_breadcrumb_bar(
                             egui::Button::new(
                                 RichText::new("Unfold")
                                     .size(11.0)
-                                    .color(theme::TEXT_SECONDARY),
+                                    .color(theme::text_secondary()),
                             )
                             .frame(false),
                         )
@@ -1152,7 +1152,7 @@ fn show_breadcrumb_bar(
                             egui::Button::new(
                                 RichText::new("Fold All")
                                     .size(11.0)
-                                    .color(theme::TEXT_SECONDARY),
+                                    .color(theme::text_secondary()),
                             )
                             .frame(false),
                         )
@@ -1170,7 +1170,7 @@ fn show_breadcrumb_bar(
             Pos2::new(line_rect.min.x, line_rect.min.y),
             Pos2::new(line_rect.max.x, line_rect.min.y),
         ],
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        Stroke::new(1.0, theme::border_subtle()),
     );
     fold_action
 }
@@ -1183,13 +1183,13 @@ fn show_find_bar(
 ) -> bool {
     let mut jumped = false;
     egui::Frame::new()
-        .fill(theme::BG_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+        .fill(theme::bg_elevated())
+        .stroke(Stroke::new(1.0, theme::border_strong()))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Find:").size(12.0).color(theme::TEXT_SECONDARY));
+                ui.label(RichText::new("Find:").size(12.0).color(theme::text_secondary()));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut find_bar.query)
                         .desired_width(210.0)
@@ -1261,7 +1261,7 @@ fn show_find_bar(
                     ui.label(
                         RichText::new(counter)
                             .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                 }
 
@@ -1287,7 +1287,7 @@ fn show_find_bar(
                     ui.label(
                         RichText::new("With:")
                             .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut find_bar.replace_with)
@@ -1339,8 +1339,8 @@ fn show_completion_popup(
         .fixed_pos(anchor)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(theme::BG_ELEVATED)
-                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .fill(theme::bg_elevated())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(egui::Margin::same(4))
                 .show(ui, |ui| {
@@ -1358,9 +1358,9 @@ fn show_completion_popup(
                                     Sense::click(),
                                 );
                                 if is_sel {
-                                    ui.painter().rect_filled(row_rect, 2.0, theme::BG_LIST_ACTIVE);
+                                    ui.painter().rect_filled(row_rect, 2.0, theme::bg_list_active());
                                 } else if resp.hovered() {
-                                    ui.painter().rect_filled(row_rect, 2.0, theme::BG_HOVER);
+                                    ui.painter().rect_filled(row_rect, 2.0, theme::bg_hover());
                                 }
 
                                 let badge_color = completion_kind_color(item.kind.unwrap_or(0));
@@ -1379,9 +1379,9 @@ fn show_completion_popup(
                                     &item.label,
                                     FontId::monospace(12.0),
                                     if is_sel {
-                                        theme::TEXT_BRIGHT
+                                        theme::text_bright()
                                     } else {
-                                        theme::TEXT_PRIMARY
+                                        theme::text_primary()
                                     },
                                 );
                                 if let Some(detail) = &item.detail {
@@ -1391,7 +1391,7 @@ fn show_completion_popup(
                                         Align2::RIGHT_CENTER,
                                         &short,
                                         FontId::proportional(10.5),
-                                        theme::TEXT_MUTED,
+                                        theme::text_muted(),
                                     );
                                 }
 
@@ -1416,7 +1416,7 @@ fn show_completion_popup(
                             ui.label(
                                 RichText::new(preview)
                                     .size(11.0)
-                                    .color(theme::TEXT_SECONDARY),
+                                    .color(theme::text_secondary()),
                             );
                         }
                     }
@@ -1439,8 +1439,8 @@ fn show_hover_popup(
     }
     area.show(ctx, |ui| {
         egui::Frame::new()
-            .fill(theme::BG_ELEVATED)
-            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            .fill(theme::bg_elevated())
+            .stroke(Stroke::new(1.0, theme::border_strong()))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
@@ -1449,13 +1449,13 @@ fn show_hover_popup(
                     ui.label(
                         RichText::new("Symbol / Diagnostics")
                             .size(10.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("×").size(12.0).color(theme::TEXT_SECONDARY),
+                                    RichText::new("×").size(12.0).color(theme::text_secondary()),
                                 )
                                 .frame(false),
                             )
@@ -1468,10 +1468,10 @@ fn show_hover_popup(
 
                 for (sev, msg) in &hover.diagnostics {
                     let color = match sev {
-                        LspSeverity::Error => theme::ACCENT_RED,
-                        LspSeverity::Warning => theme::ACCENT_AMBER,
-                        LspSeverity::Information => theme::ACCENT_BLUE,
-                        LspSeverity::Hint => theme::TEXT_SECONDARY,
+                        LspSeverity::Error => theme::accent_red(),
+                        LspSeverity::Warning => theme::accent_amber(),
+                        LspSeverity::Information => theme::accent_blue(),
+                        LspSeverity::Hint => theme::text_secondary(),
                     };
                     ui.label(RichText::new(msg).size(12.0).color(color));
                 }
@@ -1487,7 +1487,7 @@ fn show_hover_popup(
                                 RichText::new(&hover.contents)
                                     .monospace()
                                     .size(12.0)
-                                    .color(theme::TEXT_PRIMARY),
+                                    .color(theme::text_primary()),
                             );
                         });
                 }
@@ -1502,7 +1502,7 @@ fn completion_kind_color(kind: u32) -> Color32 {
         7 | 8 | 22 | 25 => Color32::from_rgb(0x4E, 0xC9, 0xB0), // class/struct/type
         14 => Color32::from_rgb(0x56, 0x9C, 0xD6),         // keyword
         15 => Color32::from_rgb(0xC5, 0x86, 0xC0),         // snippet
-        _ => theme::TEXT_SECONDARY,
+        _ => theme::text_secondary(),
     }
 }
 
@@ -1637,7 +1637,8 @@ mod tests {
             source: crate::state::TabSource::Local(std::path::PathBuf::from("/srv/test.rs")),
             path: "/srv/test.rs".to_string(),
             title: "test.rs".to_string(),
-            language: None,
+            language_id: None,
+            language_name: "Plain Text".to_string(),
             editor,
             render_model: None,
             dirty: false,

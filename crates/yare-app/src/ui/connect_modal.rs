@@ -55,18 +55,18 @@ pub fn show_connect_modal(
                             "The host key for this server does NOT match ~/.ssh/known_hosts. \
                              This could indicate a server reinstall or a MITM attack.",
                         )
-                        .color(theme::ACCENT_RED),
+                        .color(theme::accent_red()),
                     );
                 } else {
                     ui.label(
                         RichText::new("First connection to this remote host. Verify its fingerprint:")
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                 }
                 ui.add_space(8.0);
                 egui::Frame::new()
-                    .fill(theme::BG_EDITOR)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .fill(theme::bg_editor())
+                    .stroke(Stroke::new(1.0, theme::border_subtle()))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(8.0)
                     .show(ui, |ui| {
@@ -80,7 +80,7 @@ pub fn show_connect_modal(
                         ui.label(
                             RichText::new(format!("SHA256: {}", prompt.fingerprint))
                                 .monospace()
-                                .color(theme::ACCENT_CYAN),
+                                .color(theme::accent_cyan()),
                         );
                     });
                 ui.add_space(12.0);
@@ -92,7 +92,7 @@ pub fn show_connect_modal(
                                     RichText::new("Trust & Save to known_hosts")
                                         .color(Color32::WHITE),
                                 )
-                                .fill(theme::ACCENT_REMOTE),
+                                .fill(theme::accent_remote()),
                             )
                             .clicked()
                     {
@@ -102,7 +102,7 @@ pub fn show_connect_modal(
                         decision = Some(HostKeyDecision::AcceptOnce);
                     }
                     if ui
-                        .button(RichText::new("Reject").color(theme::ACCENT_RED))
+                        .button(RichText::new("Reject").color(theme::accent_red()))
                         .clicked()
                     {
                         decision = Some(HostKeyDecision::Reject);
@@ -185,7 +185,7 @@ fn show_ssh_tab(
             "All code stays in RAM and on the remote Linux host — zero local cache or temp mirrors.",
         )
         .size(12.0)
-        .color(theme::TEXT_SECONDARY),
+        .color(theme::text_secondary()),
     );
     ui.add_space(8.0);
 
@@ -210,7 +210,7 @@ fn show_ssh_tab(
                         ui.label(
                             RichText::new("No saved profiles yet.")
                                 .size(12.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                     } else {
                         for (idx, host) in saved_hosts.iter().enumerate() {
@@ -232,7 +232,7 @@ fn show_ssh_tab(
                                     load_profile_into_form(state, host);
                                 }
                                 if ui
-                                    .small_button(RichText::new("X").color(theme::ACCENT_RED))
+                                    .small_button(RichText::new("X").color(theme::accent_red()))
                                     .on_hover_text("Delete saved profile")
                                     .clicked()
                                 {
@@ -246,7 +246,7 @@ fn show_ssh_tab(
                     ui.label(
                         RichText::new("From ~/.ssh/config (read-only)")
                             .strong()
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.separator();
 
@@ -254,7 +254,7 @@ fn show_ssh_tab(
                         ui.label(
                             RichText::new("No concrete Host entries found in ~/.ssh/config.")
                                 .size(11.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                     } else {
                         for host in ssh_config_hosts {
@@ -390,7 +390,7 @@ fn show_ssh_tab(
 
             if let Some(err) = &state.error {
                 ui.add_space(6.0);
-                ui.label(RichText::new(err).size(12.0).color(theme::ACCENT_RED));
+                ui.label(RichText::new(err).size(12.0).color(theme::accent_red()));
             }
 
             ui.add_space(12.0);
@@ -403,7 +403,7 @@ fn show_ssh_tab(
                     })
                     .color(Color32::WHITE),
                 )
-                .fill(theme::ACCENT_BLUE);
+                .fill(theme::accent_blue());
 
                 let can_connect = !state.connecting
                     && !state.form.host.trim().is_empty()
@@ -467,7 +467,7 @@ fn show_relay_tab(
             "Connect to NAT / no-public-IP cloud PCs through yare-relay with X25519 + ChaCha20-Poly1305 E2E encryption (no sshd required).",
         )
         .size(12.0)
-        .color(theme::TEXT_SECONDARY),
+        .color(theme::text_secondary()),
     );
     ui.add_space(8.0);
 
@@ -495,7 +495,7 @@ fn show_relay_tab(
                         })
                         .color(Color32::WHITE),
                     )
-                    .fill(theme::ACCENT_BLUE),
+                    .fill(theme::accent_blue()),
                 )
                 .clicked()
             {
@@ -526,14 +526,14 @@ fn show_relay_tab(
             ui.label(
                 RichText::new("E2EE enabled")
                     .size(11.5)
-                    .color(theme::ACCENT_GREEN),
+                    .color(theme::accent_green()),
             );
             ui.end_row();
         });
 
     if let Some(err) = &state.relay_error {
         ui.add_space(4.0);
-        ui.label(RichText::new(err).size(12.0).color(theme::ACCENT_RED));
+        ui.label(RichText::new(err).size(12.0).color(theme::accent_red()));
     }
 
     ui.add_space(8.0);
@@ -558,13 +558,13 @@ fn show_relay_tab(
                             "No online cloud computers listed yet. Click 'Fetch Online Cloud PCs' after starting yare-agent on your cloud computer.",
                         )
                         .size(12.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                     );
                 } else {
                     for machine in &state.relay_machines {
                         egui::Frame::new()
-                            .fill(theme::BG_EDITOR)
-                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .fill(theme::bg_editor())
+                            .stroke(Stroke::new(1.0, theme::border_subtle()))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(egui::Margin::symmetric(10, 6))
                             .show(ui, |ui| {
@@ -576,14 +576,14 @@ fn show_relay_tab(
                                     ui.painter().circle_filled(
                                         dot_rect.center(),
                                         4.0,
-                                        theme::ACCENT_GREEN,
+                                        theme::accent_green(),
                                     );
                                     ui.vertical(|ui| {
                                         ui.label(
                                             RichText::new(&machine.name)
                                                 .strong()
                                                 .size(13.0)
-                                                .color(theme::TEXT_PRIMARY),
+                                                .color(theme::text_primary()),
                                         );
                                         ui.label(
                                             RichText::new(format!(
@@ -594,7 +594,7 @@ fn show_relay_tab(
                                                 machine.default_root
                                             ))
                                             .size(11.5)
-                                            .color(theme::TEXT_SECONDARY),
+                                            .color(theme::text_secondary()),
                                         );
                                     });
                                     ui.with_layout(
@@ -611,7 +611,7 @@ fn show_relay_tab(
                                                         })
                                                         .color(Color32::WHITE),
                                                     )
-                                                    .fill(theme::ACCENT_REMOTE),
+                                                    .fill(theme::accent_remote()),
                                                 )
                                                 .clicked()
                                             {
@@ -647,8 +647,8 @@ fn show_relay_tab(
     );
 
     egui::Frame::new()
-        .fill(theme::BG_EDITOR)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_editor())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(8.0)
         .show(ui, |ui| {
@@ -656,7 +656,7 @@ fn show_relay_tab(
                 ui.label(
                     RichText::new("Run on any Linux cloud PC (no public IP / no sshd):")
                         .size(11.5)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(theme::text_secondary()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Copy Command").clicked() {
@@ -668,7 +668,7 @@ fn show_relay_tab(
                 RichText::new(&onboarding_cmd)
                     .monospace()
                     .size(11.5)
-                    .color(theme::ACCENT_CYAN),
+                    .color(theme::accent_cyan()),
             );
         });
 

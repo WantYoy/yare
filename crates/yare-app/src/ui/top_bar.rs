@@ -47,19 +47,19 @@ pub fn show_top_bar(
         // Crisp monogram badge
         let (logo_rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::hover());
         ui.painter()
-            .rect_filled(logo_rect, 3.0, theme::ACCENT_BLUE);
+            .rect_filled(logo_rect, 3.0, theme::accent_blue());
         ui.painter().text(
             logo_rect.center(),
             egui::Align2::CENTER_CENTER,
             "Y",
             egui::FontId::proportional(12.5),
-            theme::TEXT_BRIGHT,
+            theme::text_bright(),
         );
         ui.add_space(4.0);
 
         // Classic VS Code top menu bar
         ui.menu_button(
-            RichText::new("File").size(12.5).color(theme::TEXT_PRIMARY),
+            RichText::new("File").size(12.5).color(theme::text_primary()),
             |ui| {
                 ui.set_min_width(210.0);
                 if menu_item(ui, "New Text File", "Ctrl+N", true) {
@@ -93,7 +93,7 @@ pub fn show_top_bar(
         );
 
         ui.menu_button(
-            RichText::new("Edit").size(12.5).color(theme::TEXT_PRIMARY),
+            RichText::new("Edit").size(12.5).color(theme::text_primary()),
             |ui| {
                 ui.set_min_width(190.0);
                 if menu_item(ui, "Find", "Ctrl+F", has_active_tab) {
@@ -125,7 +125,7 @@ pub fn show_top_bar(
         );
 
         ui.menu_button(
-            RichText::new("View").size(12.5).color(theme::TEXT_PRIMARY),
+            RichText::new("View").size(12.5).color(theme::text_primary()),
             |ui| {
                 ui.set_min_width(210.0);
                 if menu_item(
@@ -181,7 +181,7 @@ pub fn show_top_bar(
         );
 
         ui.menu_button(
-            RichText::new("Remote").size(12.5).color(theme::TEXT_PRIMARY),
+            RichText::new("Remote").size(12.5).color(theme::text_primary()),
             |ui| {
                 ui.set_min_width(230.0);
                 if menu_item(
@@ -208,7 +208,7 @@ pub fn show_top_bar(
                 if connection.is_some() {
                     ui.separator();
                     if ui
-                        .button(RichText::new("Disconnect Remote").color(theme::ACCENT_RED))
+                        .button(RichText::new("Disconnect Remote").color(theme::accent_red()))
                         .clicked()
                     {
                         action = Some(TopBarAction::Disconnect);
@@ -235,10 +235,10 @@ pub fn show_top_bar(
         let pill_btn = egui::Button::new(
             RichText::new(center_label)
                 .size(12.0)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
         )
-        .fill(theme::BG_ELEVATED)
-        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+        .fill(theme::bg_elevated())
+        .stroke(Stroke::new(1.0, theme::border_strong()))
         .corner_radius(egui::CornerRadius::same(4));
         if ui
             .add_sized(Vec2::new(pill_w, 22.0), pill_btn)
@@ -276,7 +276,7 @@ pub fn show_top_bar(
                         egui::Button::new(
                             RichText::new("Run")
                                 .size(11.5)
-                                .color(theme::ACCENT_GREEN),
+                                .color(theme::accent_green()),
                         )
                         .frame(false),
                     )
@@ -294,7 +294,7 @@ pub fn show_top_bar(
                         egui::Button::new(
                             RichText::new("Save ●")
                                 .size(11.5)
-                                .color(theme::ACCENT_AMBER),
+                                .color(theme::accent_amber()),
                         )
                         .frame(false),
                     )
@@ -318,14 +318,14 @@ fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> b
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
         if resp.hovered() && enabled {
             ui.painter()
-                .rect_filled(rect, 3.0, theme::BG_LIST_ACTIVE);
+                .rect_filled(rect, 3.0, theme::bg_list_active());
         }
         let fg = if !enabled {
-            theme::TEXT_MUTED
+            theme::text_muted()
         } else if resp.hovered() {
-            theme::TEXT_BRIGHT
+            theme::text_bright()
         } else {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         };
         ui.painter().text(
             Pos2::new(rect.min.x + 8.0, rect.center().y),
@@ -341,9 +341,9 @@ fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> b
                 shortcut,
                 egui::FontId::proportional(11.0),
                 if resp.hovered() && enabled {
-                    theme::TEXT_PRIMARY
+                    theme::text_primary()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 },
             );
         }
@@ -360,12 +360,12 @@ fn layout_toggle_icon(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 3.0, theme::BG_HOVER);
+        ui.painter().rect_filled(rect, 3.0, theme::bg_hover());
     }
     let color = if active || resp.hovered() {
-        theme::TEXT_PRIMARY
+        theme::text_primary()
     } else {
-        theme::TEXT_MUTED
+        theme::text_muted()
     };
     draw(
         ui.painter(),

@@ -129,6 +129,12 @@ pub struct YareConfig {
     /// Plugin IDs explicitly disabled by the user.
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
+    /// Active external VS Code `.vsix` color theme ID (`None` = minimal neutral default).
+    #[serde(default)]
+    pub active_theme: Option<String>,
+    /// OpenVSX-compatible extension registry API endpoint for searching/downloading `.vsix` packages.
+    #[serde(default = "default_openvsx_url")]
+    pub openvsx_url: String,
 }
 
 impl Default for YareConfig {
@@ -139,8 +145,14 @@ impl Default for YareConfig {
             editor: EditorPreferences::default(),
             quick_run: default_quick_run_presets(),
             disabled_plugins: Vec::new(),
+            active_theme: None,
+            openvsx_url: default_openvsx_url(),
         }
     }
+}
+
+fn default_openvsx_url() -> String {
+    "https://open-vsx.org/api".to_string()
 }
 
 fn default_ssh_port() -> u16 {

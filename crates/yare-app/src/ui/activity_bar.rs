@@ -61,9 +61,9 @@ pub fn show_activity_bar(
         }
 
         let remote_badge = if remote_connected {
-            Some(theme::ACCENT_REMOTE)
+            Some(theme::accent_remote())
         } else if remote_connecting {
-            Some(theme::ACCENT_AMBER)
+            Some(theme::accent_amber())
         } else {
             None
         };
@@ -135,16 +135,16 @@ fn activity_icon_button(
     if active {
         // Signature VS Code 2px left active indicator bar
         let bar = Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height()));
-        painter.rect_filled(bar, 0.0, theme::ACCENT_BLUE);
+        painter.rect_filled(bar, 0.0, theme::accent_blue());
     }
     if hovered {
-        painter.rect_filled(rect.shrink2(Vec2::new(2.0, 1.0)), 3.0, theme::BG_HOVER);
+        painter.rect_filled(rect.shrink2(Vec2::new(2.0, 1.0)), 3.0, theme::bg_hover());
     }
 
     let icon_color = if active || hovered {
-        theme::TEXT_BRIGHT
+        theme::text_bright()
     } else {
-        theme::TEXT_MUTED
+        theme::text_muted()
     };
 
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(20.0));
@@ -152,7 +152,7 @@ fn activity_icon_button(
 
     if let Some(dot_color) = badge_dot {
         let dot_center = Pos2::new(rect.max.x - 11.0, rect.max.y - 11.0);
-        painter.circle_filled(dot_center, 4.5, theme::BG_CHROME);
+        painter.circle_filled(dot_center, 4.5, theme::bg_chrome());
         painter.circle_filled(dot_center, 3.2, dot_color);
     }
 
@@ -172,7 +172,7 @@ fn draw_explorer_icon(painter: &egui::Painter, r: Rect, color: Color32) {
         Pos2::new(r.min.x + 6.0, r.min.y + 5.0),
         Pos2::new(r.max.x - 1.0, r.max.y),
     );
-    painter.rect_filled(front, 1.5, theme::BG_CHROME);
+    painter.rect_filled(front, 1.5, theme::bg_chrome());
     painter.rect_stroke(front, 1.5, stroke, StrokeKind::Inside);
     // Subtle text lines on front sheet
     let y1 = front.min.y + 5.0;
@@ -307,7 +307,7 @@ fn draw_settings_icon(painter: &egui::Painter, r: Rect, color: Color32) {
         let x1 = r.max.x - 2.0;
         let kx = x0 + (x1 - x0) * fx;
         painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], stroke);
-        painter.circle_filled(Pos2::new(kx, y), 2.3, theme::BG_CHROME);
+        painter.circle_filled(Pos2::new(kx, y), 2.3, theme::bg_chrome());
         painter.circle_stroke(Pos2::new(kx, y), 2.3, stroke);
     }
 }

@@ -15,8 +15,9 @@ use yare_lsp::{
     path_to_uri, uri_to_path,
 };
 use yare_plugin::{
-    PluginHighlightConfig, PluginRegistry, ResolvedLspPlugin, remove_plugin_at,
-    save_plugin_manifest,
+    LoadedSnippet, OpenVsxExtension, PluginRegistry, ResolvedLspPlugin, download_vsix,
+    install_vsix_bytes, install_vsix_file, remove_plugin_at, save_extension_lsp_config,
+    save_plugin_manifest, search_openvsx,
 };
 use yare_remote::{
     ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
@@ -25,8 +26,7 @@ use yare_remote::{
     remote_file_name, save_config,
 };
 use yare_syntax::{
-    CustomHighlightRules, LanguageId, SyntaxEngine, analyze_structure, dark_syntax_styles,
-    highlight_with_custom_rules, style_id_for_scope,
+    ExternalGrammarSpec, SyntaxEngine, TokenColorRuleInput, TokenPalette, analyze_structure,
 };
 
 use crate::dialogs::{self, DialogOutcome};
@@ -63,6 +63,7 @@ pub struct YareApp {
     connection_info: Option<ConnectionInfo>,
 
     syntax: SyntaxEngine,
+    token_palette: TokenPalette,
     explorer_mode: ExplorerMode,
     local_tree: FileTreeState,
     remote_tree: FileTreeState,
@@ -146,6 +147,7 @@ impl YareApp {
             backend: None,
             connection_info: None,
             syntax: SyntaxEngine::new(),
+            token_palette: TokenPalette::neutral_fallback(),
             explorer_mode: ExplorerMode::Local,
             local_tree: FileTreeState::default(),
             remote_tree: FileTreeState::default(),
@@ -181,6 +183,8 @@ impl YareApp {
             pending_terminal_focus: false,
             relay_upgrade_poll_until: None,
         };
+
+        app.sync_syntax_and_theme();
 
         for path in startup_paths {
             app.open_local_path_auto(&path);
@@ -229,6 +233,7 @@ impl YareApp {
                 DialogKind::SaveAs { .. } => {
                     dialogs::pick_save_file(start_dir.as_deref(), &suggested_name)
                 }
+                DialogKind::ImportVsix => dialogs::pick_vsix_file(start_dir.as_deref()),
             };
             let _ = tx.send(AppEvent::DialogFinished { kind, outcome });
             ctx.request_repaint();
@@ -239,7 +244,15 @@ impl YareApp {
         if path.is_dir() {
             self.open_local_folder(path.to_path_buf());
         } else if path.is_file() {
-            self.open_local_file(path.to_path_buf());
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("vsix"))
+            {
+                self.import_local_vsix(path.to_path_buf());
+            } else {
+                self.open_local_file(path.to_path_buf());
+            }
         } else if !path.as_os_str().is_empty() {
             // Allow `yare newfile.txt` from CLI to open a new local buffer pointing to that path
             self.create_editor_tab(
@@ -247,6 +260,53 @@ impl YareApp {
                 String::new(),
                 true,
             );
+        }
+    }
+
+    fn import_local_vsix(&mut self, path: PathBuf) {
+        let Some(dir) = self.plugins_dir.clone() else {
+            self.show_toast("Unable to resolve platform plugins directory", true);
+            return;
+        };
+        match install_vsix_file(&dir, &path) {
+            Ok((manifest, _)) => {
+                self.config.disabled_plugins.retain(|d| d != &manifest.id);
+                let first_theme = manifest.themes.first().map(|t| t.id.clone());
+                let auto_applied = if self.config.active_theme.is_none() && first_theme.is_some() {
+                    self.config.active_theme = first_theme;
+                    true
+                } else {
+                    false
+                };
+                let _ = save_config(&self.config);
+                self.reload_plugins();
+                let mut parts = Vec::new();
+                if !manifest.themes.is_empty() {
+                    parts.push(format!("{} theme(s)", manifest.themes.len()));
+                }
+                if !manifest.grammars.is_empty() {
+                    parts.push(format!("{} grammar(s)", manifest.grammars.len()));
+                }
+                if !manifest.snippets.is_empty() {
+                    parts.push(format!("{} snippet(s)", manifest.snippets.len()));
+                }
+                if manifest.lsp.is_some() {
+                    parts.push("LSP".to_string());
+                }
+                let detail = if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", parts.join(", "))
+                };
+                let applied_note = if auto_applied { " — theme applied" } else { "" };
+                self.show_toast(
+                    format!("Imported .vsix `{}`{detail}{applied_note}", manifest.name),
+                    false,
+                );
+            }
+            Err(err) => {
+                self.show_toast(format!("Failed to import .vsix: {err:#}"), true);
+            }
         }
     }
 
@@ -357,13 +417,18 @@ impl YareApp {
             Ok(()) => {
                 let path_str = dest.to_string_lossy().into_owned();
                 let title = local_fs::local_file_name(&dest);
-                let lang = LanguageId::from_path(&path_str);
+                let resolved_lang = self.plugins.resolve_language_for_path(&path_str);
                 let new_uri = path_to_uri(&path_str, false);
                 let uri_changed = tab.lsp_uri.as_deref() != Some(new_uri.as_str());
                 tab.source = TabSource::Local(dest.clone());
                 tab.path = path_str.clone();
                 tab.title = title;
-                tab.language = lang;
+                tab.language_id = resolved_lang.as_ref().map(|l| l.id.clone());
+                tab.language_name = resolved_lang
+                    .as_ref()
+                    .map(|l| l.display_name.clone())
+                    .unwrap_or_else(|| "Plain Text".to_string());
+                apply_language_config_to_editor(&mut tab.editor, resolved_lang.as_ref());
                 tab.dirty = false;
                 tab.saving = false;
                 tab.needs_highlight = true;
@@ -383,14 +448,18 @@ impl YareApp {
                 let is_plugin_manifest = dest
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("plugin.toml"))
+                    .is_some_and(|n| {
+                        n.eq_ignore_ascii_case("plugin.toml")
+                            || n.eq_ignore_ascii_case("package.json")
+                            || n.eq_ignore_ascii_case("yare-lsp.toml")
+                    })
                     || self
                         .plugins_dir
                         .as_ref()
                         .is_some_and(|dir| dest.starts_with(dir));
                 if is_plugin_manifest {
                     self.reload_plugins();
-                    self.show_toast(format!("Saved {path_str} & reloaded plugins"), false);
+                    self.show_toast(format!("Saved {path_str} & reloaded extensions"), false);
                 } else {
                     self.show_toast(format!("Saved {path_str}"), false);
                 }
@@ -781,7 +850,7 @@ impl YareApp {
             ('"', '"'),
             ('\'', '\''),
         ]);
-        let _ = editor.register_batch_text_styles(&dark_syntax_styles());
+        let _ = editor.register_batch_text_styles(self.token_palette.sweeteditor_styles());
 
         let doc = Document::from_utf8(&content);
         let _ = editor.set_document(doc, &mut measurer);
@@ -799,11 +868,19 @@ impl YareApp {
             TabSource::Local(p) => local_fs::local_file_name(p),
             TabSource::Remote(p) => remote_file_name(p).to_string(),
         };
-        let language = match &source {
+        let resolved_lang = match &source {
             TabSource::Untitled { .. } => None,
-            TabSource::Local(_) | TabSource::Remote(_) => LanguageId::from_path(&path),
+            TabSource::Local(_) | TabSource::Remote(_) => {
+                self.plugins.resolve_language_for_path(&path)
+            }
         };
-        let spans = self.compute_base_syntax_spans(&path, language, &content);
+        apply_language_config_to_editor(&mut editor, resolved_lang.as_ref());
+        let language_id = resolved_lang.as_ref().map(|l| l.id.clone());
+        let language_name = resolved_lang
+            .as_ref()
+            .map(|l| l.display_name.clone())
+            .unwrap_or_else(|| "Plain Text".to_string());
+        let spans = self.compute_base_syntax_spans(language_id.as_deref(), &path, &content);
         if !spans.is_empty() {
             let _ = editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
         }
@@ -830,7 +907,8 @@ impl YareApp {
             source,
             path: path.clone(),
             title,
-            language,
+            language_id,
+            language_name,
             editor,
             render_model: None,
             dirty: initial_dirty,
@@ -881,6 +959,7 @@ impl YareApp {
                         DialogKind::SaveAs { tab_index } => {
                             self.save_tab_to_local_path(tab_index, path);
                         }
+                        DialogKind::ImportVsix => self.import_local_vsix(path),
                     },
                     DialogOutcome::Cancelled => {}
                     DialogOutcome::Unavailable => {
@@ -895,7 +974,9 @@ impl YareApp {
                                     .map(|d| d.join(&name).to_string_lossy().into_owned())
                                     .unwrap_or(name)
                             }
-                            DialogKind::OpenFile | DialogKind::OpenFolder => self
+                            DialogKind::OpenFile
+                            | DialogKind::OpenFolder
+                            | DialogKind::ImportVsix => self
                                 .active_local_dir_hint()
                                 .map(|d| d.to_string_lossy().into_owned())
                                 .unwrap_or_default(),
@@ -1123,14 +1204,15 @@ impl YareApp {
                     tab_path,
                     line,
                     col,
-                    items,
+                    mut items,
                 } => {
                     if request_seq == self.completion.request_seq
-                        && self
-                            .active_tab
-                            .and_then(|i| self.tabs.get(i))
-                            .is_some_and(|t| t.path == tab_path)
+                        && let Some(active_tab) = self.active_tab.and_then(|i| self.tabs.get(i))
+                        && active_tab.path == tab_path
                     {
+                        let snippet_items =
+                            self.collect_snippet_completions(active_tab.language_id.as_deref());
+                        items.extend(snippet_items);
                         if items.is_empty() {
                             self.completion.open = false;
                         } else {
@@ -1233,7 +1315,10 @@ impl YareApp {
                     let path = uri_to_path(&uri, is_remote);
                     let mut by_line: HashMap<u32, Vec<StyleSpan>> = HashMap::new();
                     for tok in &tokens {
-                        if let Some(style_id) = style_id_for_scope(&tok.token_type, &tok.modifiers) {
+                        if let Some(style_id) = self
+                            .token_palette
+                            .style_id_for_lsp_semantic_token(&tok.token_type, &tok.modifiers)
+                        {
                             by_line.entry(tok.line).or_default().push(StyleSpan {
                                 column: tok.start_char,
                                 length: tok.length,
@@ -1266,26 +1351,139 @@ impl YareApp {
                         }
                     }
                 }
+                AppEvent::OpenVsxSearchFinished {
+                    total_size,
+                    extensions,
+                } => {
+                    self.plugin_form.openvsx_loading = false;
+                    self.plugin_form.openvsx_error = None;
+                    self.plugin_form.openvsx_total = total_size;
+                    self.plugin_form.openvsx_results = extensions;
+                }
+                AppEvent::OpenVsxSearchFailed(err) => {
+                    self.plugin_form.openvsx_loading = false;
+                    self.plugin_form.openvsx_error = Some(err);
+                }
+                AppEvent::VsixInstallFinished {
+                    id,
+                    name,
+                    first_theme_id,
+                } => {
+                    self.plugin_form
+                        .installing_ids
+                        .remove(&id.to_ascii_lowercase());
+                    self.config.disabled_plugins.retain(|d| !d.eq_ignore_ascii_case(&id));
+                    let auto_applied = if self.config.active_theme.is_none()
+                        && first_theme_id.is_some()
+                    {
+                        self.config.active_theme = first_theme_id;
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = save_config(&self.config);
+                    self.reload_plugins();
+                    let note = if auto_applied { " — theme applied" } else { "" };
+                    self.show_toast(format!("Installed `{name}` (.vsix){note}"), false);
+                }
+                AppEvent::VsixInstallFailed { id, error } => {
+                    self.plugin_form
+                        .installing_ids
+                        .remove(&id.to_ascii_lowercase());
+                    self.show_toast(format!("Failed to install `{id}`: {error}"), true);
+                }
             }
         }
     }
 
-    /// Computes base lexical syntax spans (`SpanLayer::Syntax`), prioritizing any installed &
-    /// enabled plugin's declarative `[highlight]` rules ahead of built-in Tree-sitter highlighting.
+    /// Computes base lexical syntax spans (`SpanLayer::Syntax`) strictly from dynamically loaded
+    /// external `.vsix` TextMate grammars and the active theme palette (zero built-in languages).
     fn compute_base_syntax_spans(
-        &mut self,
+        &self,
+        language_id: Option<&str>,
         path: &str,
-        language: Option<LanguageId>,
         text: &str,
     ) -> Vec<(u32, Vec<StyleSpan>)> {
-        if let Some(plugin_hl) = self.plugins.resolve_highlight_for_path(path) {
-            let rules = plugin_highlight_to_rules(&plugin_hl.config);
-            return highlight_with_custom_rules(text, &rules);
+        self.syntax
+            .highlight(language_id, path, text, &self.token_palette)
+    }
+
+    fn sync_syntax_and_theme(&mut self) {
+        // 1. Rebuild dynamic TextMate grammar set from enabled `.vsix` extensions
+        let specs: Vec<ExternalGrammarSpec> = self
+            .plugins
+            .all_grammars()
+            .into_iter()
+            .map(|g| ExternalGrammarSpec {
+                language_id: g.language_id,
+                scope_name: g.scope_name,
+                path: g.path,
+                extensions: g.extensions,
+            })
+            .collect();
+        let warnings = self.syntax.rebuild_from_grammars(&specs);
+        if !warnings.is_empty() {
+            tracing::warn!("{} external grammar(s) failed to load", warnings.len());
         }
-        if let Some(lang) = language {
-            return self.syntax.highlight(lang, text);
+
+        // 2. Apply active external `.vsix` color theme (or minimal neutral default)
+        let loaded_theme = self
+            .config
+            .active_theme
+            .as_deref()
+            .and_then(|id| self.plugins.load_theme(id));
+
+        let (ui_theme, palette) = if let Some(vt) = loaded_theme {
+            let ui = theme::UiTheme::from_vscode_theme(&vt);
+            let rules: Vec<TokenColorRuleInput> = vt
+                .token_colors
+                .iter()
+                .map(|r| TokenColorRuleInput {
+                    scopes: r.scopes.clone(),
+                    foreground: r.foreground.clone(),
+                    background: r.background.clone(),
+                    font_style: r.font_style.clone(),
+                })
+                .collect();
+            let pal = if rules.is_empty() {
+                TokenPalette::neutral_fallback()
+            } else {
+                TokenPalette::from_vscode_rules(&rules)
+            };
+            (ui, pal)
+        } else {
+            (
+                theme::UiTheme::default_neutral(),
+                TokenPalette::neutral_fallback(),
+            )
+        };
+
+        theme::set_active_theme(&self.egui_ctx, ui_theme);
+        self.token_palette = palette;
+
+        let render_colors = ui_theme.editor_render_colors();
+        let range_styles = ui_theme.editor_range_effect_styles();
+        let styles = self.token_palette.sweeteditor_styles().to_vec();
+
+        for tab in &mut self.tabs {
+            let _ = tab.editor.set_render_colors(&render_colors);
+            let _ = tab.editor.set_range_effect_styles(&range_styles);
+            let _ = tab.editor.register_batch_text_styles(&styles);
+            if !matches!(tab.source, TabSource::Untitled { .. }) {
+                let resolved = self.plugins.resolve_language_for_path(&tab.path);
+                tab.language_id = resolved.as_ref().map(|l| l.id.clone());
+                tab.language_name = resolved
+                    .as_ref()
+                    .map(|l| l.display_name.clone())
+                    .unwrap_or_else(|| "Plain Text".to_string());
+                apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
+            }
+            tab.needs_highlight = true;
+            tab.render_model = None;
         }
-        Vec::new()
+        for term in &mut self.terminals {
+            term.render_revision = term.render_revision.wrapping_add(1);
+        }
     }
 
     fn refresh_debounced_syntax(&mut self) {
@@ -1308,8 +1506,8 @@ impl YareApp {
                 continue;
             };
             let path = self.tabs[i].path.clone();
-            let lang = self.tabs[i].language;
-            let spans = self.compute_base_syntax_spans(&path, lang, &text);
+            let lang_id = self.tabs[i].language_id.clone();
+            let spans = self.compute_base_syntax_spans(lang_id.as_deref(), &path, &text);
             let structure = analyze_structure(&text, tab_size);
 
             let tab = &mut self.tabs[i];
@@ -1434,6 +1632,7 @@ impl YareApp {
             );
         }
         self.plugins = PluginRegistry::discover(self.plugins_dir.as_deref(), &ws_dirs, &disabled);
+        self.sync_syntax_and_theme();
 
         // Shut down any running LSP servers whose owning plugin was disabled or uninstalled
         let stale_keys: Vec<LspKey> = self
@@ -1474,14 +1673,98 @@ impl YareApp {
         }
     }
 
+    fn start_openvsx_search(&mut self, query: String, category: String) {
+        self.plugin_form.openvsx_loading = true;
+        self.plugin_form.openvsx_error = None;
+        let base_url = self.config.openvsx_url.clone();
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let cat_opt = if category.trim().is_empty() {
+                None
+            } else {
+                Some(category.as_str())
+            };
+            match search_openvsx(&base_url, &query, cat_opt, 25).await {
+                Ok(res) => {
+                    let _ = tx.send(AppEvent::OpenVsxSearchFinished {
+                        total_size: res.total_size,
+                        extensions: res.extensions,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::OpenVsxSearchFailed(format!("{err:#}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_openvsx_install(&mut self, ext: OpenVsxExtension) {
+        let Some(dir) = self.plugins_dir.clone() else {
+            self.show_toast("Unable to resolve platform plugins directory", true);
+            return;
+        };
+        let id_key = ext.id.to_ascii_lowercase();
+        if !self.plugin_form.installing_ids.insert(id_key) {
+            return;
+        }
+        self.show_toast(format!("Downloading {} (.vsix)...", ext.display_name), false);
+
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let ext_id = ext.id.clone();
+        let download_url = ext.download_url.clone();
+        self.rt.spawn(async move {
+            match download_vsix(&download_url).await {
+                Ok(bytes) => {
+                    let unpack = tokio::task::spawn_blocking(move || install_vsix_bytes(&dir, &bytes))
+                        .await;
+                    match unpack {
+                        Ok(Ok((manifest, _))) => {
+                            let first_theme_id = manifest.themes.first().map(|t| t.id.clone());
+                            let _ = tx.send(AppEvent::VsixInstallFinished {
+                                id: manifest.id,
+                                name: manifest.name,
+                                first_theme_id,
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let _ = tx.send(AppEvent::VsixInstallFailed {
+                                id: ext_id,
+                                error: format!("{err:#}"),
+                            });
+                        }
+                        Err(join_err) => {
+                            let _ = tx.send(AppEvent::VsixInstallFailed {
+                                id: ext_id,
+                                error: format!("unpack task panicked: {join_err}"),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(AppEvent::VsixInstallFailed {
+                        id: ext_id,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     fn handle_plugins_panel_action(&mut self, action: PluginsPanelAction) {
         match action {
             PluginsPanelAction::Reload => {
                 self.reload_plugins();
                 self.show_toast(
-                    format!("Reloaded {} plugin(s)", self.plugins.plugins().len()),
+                    format!("Reloaded {} extension(s)", self.plugins.plugins().len()),
                     false,
                 );
+            }
+            PluginsPanelAction::ImportVsixDialog => {
+                self.spawn_file_dialog(DialogKind::ImportVsix);
             }
             PluginsPanelAction::ToggleEnabled { id, enabled } => {
                 if enabled {
@@ -1492,23 +1775,30 @@ impl YareApp {
                 let _ = save_config(&self.config);
                 self.reload_plugins();
                 let verb = if enabled { "Enabled" } else { "Disabled" };
-                self.show_toast(format!("{verb} plugin `{id}`"), false);
+                self.show_toast(format!("{verb} extension `{id}`"), false);
             }
             PluginsPanelAction::RemovePlugin { id, manifest_path } => {
                 match remove_plugin_at(&manifest_path) {
                     Ok(()) => {
                         self.config.disabled_plugins.retain(|d| d != &id);
+                        if self
+                            .config
+                            .active_theme
+                            .as_deref()
+                            .is_some_and(|tid| tid.starts_with(&format!("{id}::")))
+                        {
+                            self.config.active_theme = None;
+                        }
                         let _ = save_config(&self.config);
                         self.reload_plugins();
-                        self.show_toast(format!("Removed plugin `{id}`"), false);
+                        self.show_toast(format!("Removed extension `{id}`"), false);
                     }
                     Err(err) => {
-                        self.show_toast(format!("Failed to remove plugin: {err:#}"), true);
+                        self.show_toast(format!("Failed to remove extension: {err:#}"), true);
                     }
                 }
             }
-            PluginsPanelAction::CreatePlugin(manifest)
-            | PluginsPanelAction::InstallCatalogPlugin(manifest) => {
+            PluginsPanelAction::CreatePlugin(manifest) => {
                 let Some(dir) = self.plugins_dir.clone() else {
                     self.plugin_form.error =
                         Some("Unable to resolve platform plugins directory.".to_string());
@@ -1538,34 +1828,7 @@ impl YareApp {
                 self.open_local_file(manifest_path);
             }
             PluginsPanelAction::RestartLsp(plugin_id) => {
-                let keys: Vec<LspKey> = self
-                    .lsp_servers
-                    .keys()
-                    .filter(|(_, pid)| pid == &plugin_id)
-                    .cloned()
-                    .collect();
-                for key in keys {
-                    if let Some(LspServerSlot::Ready { client, .. }) =
-                        self.lsp_servers.remove(&key)
-                    {
-                        self.rt.spawn(async move {
-                            client.shutdown().await;
-                        });
-                    }
-                }
-                for i in 0..self.tabs.len() {
-                    if self.tab_lsp_binding(&self.tabs[i]).map(|(k, _, _)| k.1)
-                        == Some(plugin_id.clone())
-                    {
-                        self.tabs[i].lsp_opened = false;
-                        self.tabs[i].lsp_folding_active = false;
-                        let _ = self.tabs[i]
-                            .editor
-                            .clear_highlights_layer(SpanLayer::Semantic);
-                        self.tabs[i].needs_highlight = true;
-                        self.ensure_lsp_for_tab(i);
-                    }
-                }
+                self.restart_plugin_lsp(&plugin_id);
                 self.show_toast(format!("Restarted LSP for `{plugin_id}`"), false);
             }
             PluginsPanelAction::RunInstallServer {
@@ -1591,8 +1854,78 @@ impl YareApp {
                 if let Some(dir) = self.plugins_dir.clone() {
                     let _ = std::fs::create_dir_all(&dir);
                     open_directory_in_os(&dir);
-                    self.show_toast(format!("Plugins folder: {}", dir.display()), false);
+                    self.show_toast(format!("Extensions folder: {}", dir.display()), false);
                 }
+            }
+            PluginsPanelAction::ApplyTheme(theme_id) => {
+                let label = theme_id
+                    .as_deref()
+                    .and_then(|id| {
+                        self.plugins
+                            .all_themes()
+                            .into_iter()
+                            .find(|th| th.id == id)
+                            .map(|th| th.label)
+                    })
+                    .unwrap_or_else(|| "Minimal Default".to_string());
+                self.config.active_theme = theme_id;
+                let _ = save_config(&self.config);
+                self.sync_syntax_and_theme();
+                self.show_toast(format!("Applied theme: {label}"), false);
+            }
+            PluginsPanelAction::SaveExtensionLsp {
+                ext_root,
+                plugin_id,
+                lsp,
+            } => match save_extension_lsp_config(&ext_root, lsp.as_ref()) {
+                Ok(_) => {
+                    self.reload_plugins();
+                    self.restart_plugin_lsp(&plugin_id);
+                    let msg = if lsp.is_some() {
+                        format!("Saved external LSP config for `{plugin_id}`")
+                    } else {
+                        format!("Cleared LSP config for `{plugin_id}`")
+                    };
+                    self.show_toast(msg, false);
+                }
+                Err(err) => {
+                    self.show_toast(format!("Failed to save yare-lsp.toml: {err:#}"), true);
+                }
+            },
+            PluginsPanelAction::SearchOpenVsx { query, category } => {
+                self.start_openvsx_search(query, category);
+            }
+            PluginsPanelAction::InstallOpenVsx(ext) => {
+                self.start_openvsx_install(*ext);
+            }
+        }
+    }
+
+    fn restart_plugin_lsp(&mut self, plugin_id: &str) {
+        let keys: Vec<LspKey> = self
+            .lsp_servers
+            .keys()
+            .filter(|(_, pid)| pid == plugin_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.remove(&key) {
+                self.rt.spawn(async move {
+                    client.shutdown().await;
+                });
+            }
+        }
+        for i in 0..self.tabs.len() {
+            if self.tab_lsp_binding(&self.tabs[i]).map(|(k, _, _)| k.1)
+                == Some(plugin_id.to_string())
+            {
+                self.tabs[i].lsp_opened = false;
+                self.tabs[i].lsp_folding_active = false;
+                let _ = self.tabs[i]
+                    .editor
+                    .clear_highlights_layer(SpanLayer::Semantic);
+                self.tabs[i].needs_highlight = true;
+                self.ensure_lsp_for_tab(i);
             }
         }
     }
@@ -1871,6 +2204,31 @@ impl YareApp {
         }
     }
 
+    fn collect_snippet_completions(&self, language_id: Option<&str>) -> Vec<LspCompletionItem> {
+        let Some(lang_id) = language_id else {
+            return Vec::new();
+        };
+        let snippets: Vec<LoadedSnippet> = self.plugins.snippets_for_language(lang_id);
+        let mut items = Vec::new();
+        for snip in snippets {
+            let expanded = strip_vscode_snippet_placeholders(&snip.body);
+            for prefix in snip.prefixes {
+                items.push(LspCompletionItem {
+                    label: prefix.clone(),
+                    kind: Some(15), // LSP CompletionItemKind::Snippet
+                    detail: Some(format!("Snippet · {}", snip.name)),
+                    documentation: snip.description.clone(),
+                    insert_text: expanded.clone(),
+                    filter_text: prefix.clone(),
+                    sort_text: format!("zz_{prefix}"),
+                    text_edit: None,
+                    is_snippet: true,
+                });
+            }
+        }
+        items
+    }
+
     fn request_lsp_completion(
         &mut self,
         tab_idx: usize,
@@ -1883,9 +2241,23 @@ impl YareApp {
             return;
         };
         let tab_path = tab.path.clone();
+        let lang_id = tab.language_id.clone();
         let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
             if trigger.is_none() {
-                self.show_toast("LSP not ready for this file (check Status Bar)", false);
+                let snippets = self.collect_snippet_completions(lang_id.as_deref());
+                if !snippets.is_empty() {
+                    self.completion.open = true;
+                    self.completion.tab_path = tab_path;
+                    self.completion.anchor_line = line;
+                    self.completion.anchor_col = col;
+                    self.completion.items = snippets;
+                    self.completion.selected = 0;
+                } else {
+                    self.show_toast(
+                        "No LSP or snippets extension active for this file",
+                        false,
+                    );
+                }
             }
             return;
         };
@@ -2292,11 +2664,17 @@ impl YareApp {
                     match local_fs::rename_local(Path::new(&old_path), Path::new(&new_path)) {
                         Ok(()) => {
                             let new_pb = PathBuf::from(&new_path);
+                            let resolved = self.plugins.resolve_language_for_path(&new_path);
                             if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == old_path) {
                                 tab.source = TabSource::Local(new_pb.clone());
                                 tab.path = new_path.clone();
                                 tab.title = local_fs::local_file_name(&new_pb);
-                                tab.language = LanguageId::from_path(&new_path);
+                                tab.language_id = resolved.as_ref().map(|l| l.id.clone());
+                                tab.language_name = resolved
+                                    .as_ref()
+                                    .map(|l| l.display_name.clone())
+                                    .unwrap_or_else(|| "Plain Text".to_string());
+                                apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
                                 tab.needs_highlight = true;
                             }
                             self.refresh_local_dir(&parent_dir);
@@ -2310,11 +2688,17 @@ impl YareApp {
                         return;
                     };
                     let parent_dir = parent_remote_path(&old_path);
+                    let resolved = self.plugins.resolve_language_for_path(&new_path);
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == old_path) {
                         tab.source = TabSource::Remote(new_path.clone());
                         tab.path = new_path.clone();
                         tab.title = remote_file_name(&new_path).to_string();
-                        tab.language = LanguageId::from_path(&new_path);
+                        tab.language_id = resolved.as_ref().map(|l| l.id.clone());
+                        tab.language_name = resolved
+                            .as_ref()
+                            .map(|l| l.display_name.clone())
+                            .unwrap_or_else(|| "Plain Text".to_string());
+                        apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
                         tab.needs_highlight = true;
                     }
                     let tx = self.event_tx.clone();
@@ -2497,8 +2881,8 @@ impl YareApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Save").color(theme::TEXT_BRIGHT))
-                                .fill(theme::ACCENT_BLUE),
+                            egui::Button::new(RichText::new("Save").color(theme::text_bright()))
+                                .fill(theme::accent_blue()),
                         )
                         .clicked()
                     {
@@ -2513,7 +2897,7 @@ impl YareApp {
                         keep = false;
                     }
                     if ui
-                        .button(RichText::new("Don't Save").color(theme::ACCENT_RED))
+                        .button(RichText::new("Don't Save").color(theme::accent_red()))
                         .clicked()
                     {
                         self.close_tab_immediate(prompt.tab_index);
@@ -2538,9 +2922,11 @@ impl YareApp {
             DialogKind::OpenFile => "Open Local File",
             DialogKind::OpenFolder => "Open Local Folder",
             DialogKind::SaveAs { .. } => "Save File As",
+            DialogKind::ImportVsix => "Import VS Code Extension (.vsix)",
         };
         let action_label = match prompt.kind {
             DialogKind::SaveAs { .. } => "Save",
+            DialogKind::ImportVsix => "Import",
             _ => "Open",
         };
 
@@ -2553,7 +2939,7 @@ impl YareApp {
                 ui.label(
                     RichText::new("Enter local path:")
                         .size(12.0)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(theme::text_secondary()),
                 );
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut prompt.input)
@@ -2570,9 +2956,9 @@ impl YareApp {
                     if (ui
                         .add(
                             egui::Button::new(
-                                RichText::new(action_label).color(theme::TEXT_BRIGHT),
+                                RichText::new(action_label).color(theme::text_bright()),
                             )
-                            .fill(theme::ACCENT_BLUE),
+                            .fill(theme::accent_blue()),
                         )
                         .clicked()
                         || enter)
@@ -2585,6 +2971,7 @@ impl YareApp {
                             DialogKind::SaveAs { tab_index } => {
                                 self.save_tab_to_local_path(tab_index, p);
                             }
+                            DialogKind::ImportVsix => self.import_local_vsix(p),
                         }
                         keep = false;
                     }
@@ -2606,17 +2993,68 @@ impl YareApp {
             return;
         }
         let mut open = self.settings_open;
+        let available_themes = self.plugins.all_themes();
+        let mut theme_changed_to: Option<Option<String>> = None;
+        let mut save_registry_url = false;
+
         Window::new("Editor Settings")
             .anchor(Align2::LEFT_BOTTOM, egui::vec2(56.0, -34.0))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.set_min_width(270.0);
+                ui.set_min_width(320.0);
                 egui::Grid::new("yare_settings_grid")
                     .num_columns(2)
-                    .spacing([16.0, 8.0])
+                    .spacing([14.0, 8.0])
                     .show(ui, |ui| {
+                        ui.label("Color Theme:");
+                        let current_theme_label = self
+                            .config
+                            .active_theme
+                            .as_deref()
+                            .and_then(|id| {
+                                available_themes
+                                    .iter()
+                                    .find(|th| th.id == id)
+                                    .map(|th| th.label.clone())
+                            })
+                            .unwrap_or_else(|| "Minimal Default".to_string());
+                        egui::ComboBox::from_id_salt("yare_color_theme_combo")
+                            .width(190.0)
+                            .selected_text(current_theme_label)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.config.active_theme.is_none(),
+                                        "Minimal Default",
+                                    )
+                                    .clicked()
+                                {
+                                    theme_changed_to = Some(None);
+                                }
+                                for th in &available_themes {
+                                    let selected =
+                                        self.config.active_theme.as_deref() == Some(th.id.as_str());
+                                    if ui.selectable_label(selected, &th.label).clicked() {
+                                        theme_changed_to = Some(Some(th.id.clone()));
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("OpenVSX API:");
+                        let reg_edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.config.openvsx_url)
+                                .desired_width(190.0)
+                                .hint_text("https://open-vsx.org/api")
+                                .clip_text(true),
+                        );
+                        if reg_edit.lost_focus() {
+                            save_registry_url = true;
+                        }
+                        ui.end_row();
+
                         ui.label("Font Size:");
                         ui.horizontal(|ui| {
                             if ui.small_button(" - ").clicked() {
@@ -2666,6 +3104,18 @@ impl YareApp {
                     });
             });
         self.settings_open = open;
+
+        if let Some(next_theme) = theme_changed_to {
+            self.config.active_theme = next_theme;
+            let _ = save_config(&self.config);
+            self.sync_syntax_and_theme();
+        }
+        if save_registry_url {
+            if self.config.openvsx_url.trim().is_empty() {
+                self.config.openvsx_url = yare_plugin::DEFAULT_OPENVSX_URL.to_string();
+            }
+            let _ = save_config(&self.config);
+        }
     }
 
     fn show_status_bar(&mut self, ui: &mut egui::Ui) {
@@ -2675,9 +3125,9 @@ impl YareApp {
             // Signature VS Code far-left Remote/Local indicator badge (`><`)
             let is_remote = self.connection_info.is_some();
             let badge_fill = if is_remote {
-                theme::ACCENT_REMOTE
+                theme::accent_remote()
             } else {
-                theme::ACCENT_BLUE
+                theme::accent_blue()
             };
             let badge_text = if let Some(info) = &self.connection_info {
                 format!(" ><  {} ", info.label)
@@ -2689,7 +3139,7 @@ impl YareApp {
             let badge_btn = egui::Button::new(
                 RichText::new(badge_text)
                     .size(11.5)
-                    .color(theme::TEXT_BRIGHT),
+                    .color(theme::text_bright()),
             )
             .fill(badge_fill)
             .stroke(Stroke::NONE)
@@ -2706,11 +3156,11 @@ impl YareApp {
             let (err_cnt, warn_cnt) = self.diagnostic_counts();
             let prob_text = format!("✕ {err_cnt}  ▲ {warn_cnt}");
             let prob_color = if err_cnt > 0 {
-                theme::ACCENT_RED
+                theme::accent_red()
             } else if warn_cnt > 0 {
-                theme::ACCENT_AMBER
+                theme::accent_amber()
             } else {
-                theme::TEXT_SECONDARY
+                theme::text_secondary()
             };
             if ui
                 .add(
@@ -2730,22 +3180,22 @@ impl YareApp {
 
             if let Some(toast) = &self.toast {
                 let color = if toast.is_error {
-                    theme::ACCENT_RED
+                    theme::accent_red()
                 } else {
-                    theme::ACCENT_GREEN
+                    theme::accent_green()
                 };
                 ui.label(RichText::new(&toast.text).size(11.5).color(color));
             } else if is_remote {
                 ui.label(
                     RichText::new("Zero-Local-Cache Remote Mode")
                         .size(11.5)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(theme::text_secondary()),
                 );
             } else {
                 ui.label(
                     RichText::new("Ready — Drop files here or press Ctrl+N / Ctrl+O")
                         .size(11.5)
-                        .color(theme::TEXT_SECONDARY),
+                        .color(theme::text_secondary()),
                 );
             }
 
@@ -2759,7 +3209,7 @@ impl YareApp {
                         egui::Button::new(
                             RichText::new(format!("{:.0}px", self.config.editor.font_size))
                                 .size(11.5)
-                                .color(theme::TEXT_SECONDARY),
+                                .color(theme::text_secondary()),
                         )
                         .frame(false),
                     )
@@ -2771,10 +3221,7 @@ impl YareApp {
 
                 if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
                     let pos = tab.editor.cursor_position();
-                    let lang_name = tab
-                        .language
-                        .map(|l| l.display_name())
-                        .unwrap_or("Plain Text");
+                    let lang_name = tab.language_name.as_str();
                     let indent_str = if self.config.editor.insert_spaces {
                         format!("Spaces: {}", self.config.editor.tab_size)
                     } else {
@@ -2784,7 +3231,7 @@ impl YareApp {
                     ui.label(
                         RichText::new(lang_name)
                             .size(11.5)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
 
                     // Live plugin-backed LSP status indicator (only displayed if an enabled plugin owns this file)
@@ -2792,22 +3239,22 @@ impl YareApp {
                         let (lsp_label, lsp_color, lsp_tip) = match self.lsp_servers.get(&lsp_key) {
                             Some(LspServerSlot::Ready { server_name, .. }) => (
                                 format!("LSP: {server_name}"),
-                                theme::ACCENT_GREEN,
+                                theme::accent_green(),
                                 format!("Plugin `{}` active (click to restart)", plugin.plugin_id),
                             ),
                             Some(LspServerSlot::Starting { plugin_name }) => (
                                 format!("LSP: starting ({plugin_name})..."),
-                                theme::ACCENT_AMBER,
+                                theme::accent_amber(),
                                 format!("Starting `{}`...", plugin.command),
                             ),
                             Some(LspServerSlot::Failed(err)) => (
                                 format!("LSP: {} error", plugin.plugin_name),
-                                theme::ACCENT_RED,
+                                theme::accent_red(),
                                 format!("{err}\n(Click to retry)"),
                             ),
                             None => (
                                 format!("LSP: {}", plugin.plugin_name),
-                                theme::TEXT_MUTED,
+                                theme::text_muted(),
                                 format!("Click to start `{}`", plugin.command),
                             ),
                         };
@@ -2838,23 +3285,23 @@ impl YareApp {
                     ui.label(
                         RichText::new("UTF-8")
                             .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.label(
                         RichText::new(indent_str)
                             .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.label(
                         RichText::new(format!("Ln {}, Col {}", pos.line + 1, pos.column + 1))
                             .size(11.5)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                 } else {
                     ui.label(
                         RichText::new("SweetEditor")
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 }
             });
@@ -2907,9 +3354,9 @@ impl eframe::App for YareApp {
         egui::Panel::top("yare_top_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_CHROME)
+                    .fill(theme::bg_chrome())
                     .inner_margin(egui::Margin::symmetric(8, 4))
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0, theme::border_subtle())),
             )
             .show(ui, |ui| {
                 let active_tab_ref = self.active_tab.and_then(|i| self.tabs.get(i));
@@ -3032,9 +3479,9 @@ impl eframe::App for YareApp {
         egui::Panel::bottom("yare_status_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_CHROME)
+                    .fill(theme::bg_chrome())
                     .inner_margin(egui::Margin::ZERO)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0, theme::border_subtle())),
             )
             .show(ui, |ui| {
                 self.show_status_bar(ui);
@@ -3046,9 +3493,9 @@ impl eframe::App for YareApp {
             .exact_size(46.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_CHROME)
+                    .fill(theme::bg_chrome())
                     .inner_margin(egui::Margin::ZERO)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0, theme::border_subtle())),
             )
             .show(ui, |ui| {
                 if let Some(act) = show_activity_bar(
@@ -3119,9 +3566,9 @@ impl eframe::App for YareApp {
                 .size_range(170.0..=520.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::BG_SIDEBAR)
+                        .fill(theme::bg_sidebar())
                         .inner_margin(egui::Margin::symmetric(8, 6))
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                        .stroke(Stroke::new(1.0, theme::border_subtle())),
                 )
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
@@ -3152,10 +3599,12 @@ impl eframe::App for YareApp {
                     SidebarView::Plugins => {
                         let runtime_status = self.collect_plugin_runtime_status();
                         let remote_connected = self.connection_info.is_some();
+                        let active_theme_id = self.config.active_theme.clone();
                         if let Some(act) = show_plugins_panel(
                             ui,
                             &self.plugins,
                             &runtime_status,
+                            active_theme_id.as_deref(),
                             self.plugins_dir.as_deref(),
                             remote_connected,
                             &mut self.plugin_form,
@@ -3175,9 +3624,9 @@ impl eframe::App for YareApp {
                 .size_range(110.0..=520.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::BG_CHROME)
+                        .fill(theme::bg_chrome())
                         .inner_margin(egui::Margin::symmetric(8, 5))
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
+                        .stroke(Stroke::new(1.0, theme::border_subtle())),
                 )
                 .show(ui, |ui| {
                     let (errs, warns) = self.diagnostic_counts();
@@ -3209,7 +3658,7 @@ impl eframe::App for YareApp {
                                     egui::Button::new(
                                         RichText::new("×")
                                             .size(14.0)
-                                            .color(theme::TEXT_SECONDARY),
+                                            .color(theme::text_secondary()),
                                     )
                                     .frame(false),
                                 )
@@ -3223,7 +3672,7 @@ impl eframe::App for YareApp {
                     let sep = ui.available_rect_before_wrap();
                     ui.painter().line_segment(
                         [Pos2::new(sep.min.x, sep.min.y), Pos2::new(sep.max.x, sep.min.y)],
-                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        Stroke::new(1.0, theme::border_subtle()),
                     );
                     ui.add_space(3.0);
 
@@ -3288,7 +3737,7 @@ impl eframe::App for YareApp {
 
         // 6. Central Panel: VS Code Tab Bar + Breadcrumb + SweetEditor Canvas (or Welcome Page)
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_EDITOR))
+            .frame(egui::Frame::new().fill(theme::bg_editor()))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
@@ -3487,12 +3936,12 @@ impl YareApp {
                     ui.label(
                         RichText::new("yare")
                             .size(34.0)
-                            .color(theme::TEXT_BRIGHT),
+                            .color(theme::text_bright()),
                     );
                     ui.label(
                         RichText::new("Fast native text & remote code editor")
                             .size(15.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.add_space(28.0);
 
@@ -3501,21 +3950,21 @@ impl YareApp {
                         cols[0].label(
                             RichText::new("Start")
                                 .size(15.5)
-                                .color(theme::TEXT_PRIMARY),
+                                .color(theme::text_primary()),
                         );
                         cols[0].add_space(8.0);
 
-                        if welcome_link(&mut cols[0], "New Text File...", "Ctrl+N", theme::ACCENT_BLUE) {
+                        if welcome_link(&mut cols[0], "New Text File...", "Ctrl+N", theme::accent_blue()) {
                             open_new = true;
                         }
-                        if welcome_link(&mut cols[0], "Open Local File...", "Ctrl+O", theme::ACCENT_BLUE) {
+                        if welcome_link(&mut cols[0], "Open Local File...", "Ctrl+O", theme::accent_blue()) {
                             open_file = true;
                         }
                         if welcome_link(
                             &mut cols[0],
                             "Open Local Folder...",
                             "Ctrl+Shift+O",
-                            theme::ACCENT_BLUE,
+                            theme::accent_blue(),
                         ) {
                             open_folder = true;
                         }
@@ -3524,7 +3973,7 @@ impl YareApp {
                             &mut cols[0],
                             "Connect Remote Host (SSH / Relay)...",
                             "",
-                            theme::ACCENT_CYAN,
+                            theme::accent_cyan(),
                         ) {
                             open_remote = true;
                         }
@@ -3533,7 +3982,7 @@ impl YareApp {
                         cols[1].label(
                             RichText::new("Shortcuts")
                                 .size(15.5)
-                                .color(theme::TEXT_PRIMARY),
+                                .color(theme::text_primary()),
                         );
                         cols[1].add_space(8.0);
 
@@ -3550,14 +3999,14 @@ impl YareApp {
                                 ui.label(
                                     RichText::new(desc)
                                         .size(12.5)
-                                        .color(theme::TEXT_SECONDARY),
+                                        .color(theme::text_secondary()),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         egui::Frame::new()
-                                            .fill(theme::BG_ELEVATED)
-                                            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                                            .fill(theme::bg_elevated())
+                                            .stroke(Stroke::new(1.0, theme::border_strong()))
                                             .corner_radius(CornerRadius::same(3))
                                             .inner_margin(egui::Margin::symmetric(6, 1))
                                             .show(ui, |ui| {
@@ -3565,7 +4014,7 @@ impl YareApp {
                                                     RichText::new(keys)
                                                         .monospace()
                                                         .size(11.0)
-                                                        .color(theme::TEXT_PRIMARY),
+                                                        .color(theme::text_primary()),
                                                 );
                                             });
                                     },
@@ -3577,15 +4026,15 @@ impl YareApp {
 
                     ui.add_space(28.0);
                     egui::Frame::new()
-                        .fill(theme::BG_ELEVATED)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .fill(theme::bg_elevated())
+                        .stroke(Stroke::new(1.0, theme::border_subtle()))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("Tip: Drag & drop any local file or folder into this window to edit immediately, or connect a remote SSH / Relay host when you want zero-local-cache remote development.")
+                                RichText::new("Tip: Drag & drop any file, folder, or VS Code .vsix package into this window — or press Ctrl+Shift+X to install themes, language grammars, and snippets directly from OpenVSX.")
                                     .size(12.0)
-                                    .color(theme::TEXT_SECONDARY),
+                                    .color(theme::text_secondary()),
                             );
                         });
                 });
@@ -3620,7 +4069,7 @@ fn welcome_link(ui: &mut egui::Ui, label: &str, shortcut: &str, color: Color32) 
             ui.label(
                 RichText::new(shortcut)
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
         }
     });
@@ -3634,9 +4083,9 @@ fn panel_tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
             RichText::new(label)
                 .size(11.0)
                 .color(if active {
-                    theme::TEXT_BRIGHT
+                    theme::text_bright()
                 } else {
-                    theme::TEXT_SECONDARY
+                    theme::text_secondary()
                 }),
         )
         .frame(false),
@@ -3647,7 +4096,7 @@ fn panel_tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
                 Pos2::new(resp.rect.min.x, resp.rect.max.y + 2.0),
                 Pos2::new(resp.rect.max.x, resp.rect.max.y + 2.0),
             ],
-            Stroke::new(1.5, theme::ACCENT_BLUE),
+            Stroke::new(1.5, theme::accent_blue()),
         );
     }
     resp.clicked()
@@ -3711,24 +4160,83 @@ fn apply_diagnostics_to_tab(tab: &mut EditorTab) {
     tab.render_model = None;
 }
 
-fn plugin_highlight_to_rules(cfg: &PluginHighlightConfig) -> CustomHighlightRules {
-    CustomHighlightRules {
-        line_comments: cfg.line_comments.clone(),
-        block_comment: cfg
-            .block_comment
-            .as_ref()
-            .map(|[open, close]| (open.clone(), close.clone())),
-        string_delimiters: cfg.string_delimiters.clone(),
-        keywords: cfg.keywords.clone(),
-        types: cfg.types.clone(),
-        constants: cfg.constants.clone(),
-        prefix_rules: cfg
-            .prefix_rules
-            .iter()
-            .map(|r| (r.prefix.clone(), r.scope.clone()))
-            .collect(),
-        case_insensitive: cfg.case_insensitive,
+fn apply_language_config_to_editor(
+    editor: &mut Editor,
+    resolved: Option<&yare_plugin::ResolvedLanguage>,
+) {
+    if let Some(cfg) = resolved.and_then(|r| r.configuration.as_ref()) {
+        if !cfg.brackets.is_empty() {
+            let _ = editor.set_bracket_pairs(&cfg.brackets);
+        }
+        if !cfg.auto_closing_pairs.is_empty() {
+            let _ = editor.set_auto_closing_pairs(&cfg.auto_closing_pairs);
+        }
     }
+}
+
+/// Strips VS Code snippet placeholder syntax (`$0`, `$1`, `${1:default}`, `${1|a,b|}`) into clean
+/// insertable code text so imported `.vsix` snippets work cleanly inside SweetEditor.
+fn strip_vscode_snippet_placeholders(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'$' | b'}' | b'\\') {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                // Find matching '}'
+                let start = i + 2;
+                let mut depth = 1usize;
+                let mut j = start;
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'{' {
+                        depth += 1;
+                    } else if bytes[j] == b'}' {
+                        depth -= 1;
+                    }
+                    if depth > 0 {
+                        j += 1;
+                    }
+                }
+                if depth == 0 {
+                    let inner = &body[start..j];
+                    if let Some((_, default_val)) = inner.split_once(':') {
+                        out.push_str(&strip_vscode_snippet_placeholders(default_val));
+                    } else if let Some((_, choices)) = inner.split_once('|') {
+                        let first = choices
+                            .trim_end_matches('|')
+                            .split(',')
+                            .next()
+                            .unwrap_or("");
+                        out.push_str(first);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                i += 2;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if let Some(ch) = body[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn spawn_lsp_document_enhancements(
@@ -3769,5 +4277,140 @@ fn spawn_lsp_document_enhancements(
                 ctx.request_repaint();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_vscode_snippet_placeholders_cleanly() {
+        assert_eq!(
+            strip_vscode_snippet_placeholders("fn ${1:main}(${2:arg}: ${3|i32,u64|}) {\n    $0\n}"),
+            "fn main(arg: i32) {\n    \n}"
+        );
+        assert_eq!(
+            strip_vscode_snippet_placeholders("price = \\$100; ${1:val}"),
+            "price = $100; val"
+        );
+    }
+
+    /// Live OpenVSX smoke test: fetches a real third-party VS Code theme `.vsix` and a real
+    /// language grammar `.vsix` from `https://open-vsx.org/api`, unpacks them, applies the theme
+    /// dynamically, compiles the TextMate grammar, and verifies syntax span generation.
+    #[test]
+    #[ignore]
+    fn live_openvsx_downloads_and_loads_real_theme_and_grammar_vsix() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tmp = std::env::temp_dir().join(format!("yare-live-ovsx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        rt.block_on(async {
+            // 1. Live search & install a real popular VS Code color theme from OpenVSX
+            let theme_res = search_openvsx(
+                yare_plugin::DEFAULT_OPENVSX_URL,
+                "one-dark-pro",
+                Some("Themes"),
+                3,
+            )
+            .await
+            .expect("OpenVSX theme search failed");
+            let theme_ext = theme_res
+                .extensions
+                .first()
+                .expect("expected at least one OpenVSX theme result");
+            let theme_bytes = download_vsix(&theme_ext.download_url)
+                .await
+                .expect("theme .vsix download failed");
+            let (theme_manifest, _) =
+                install_vsix_bytes(&tmp, &theme_bytes).expect("theme .vsix unpack failed");
+            assert!(
+                !theme_manifest.themes.is_empty(),
+                "expected theme contributions in {}",
+                theme_manifest.id
+            );
+
+            // 2. Live search & install a real third-party language grammar from OpenVSX (e.g. Zig)
+            let lang_res = search_openvsx(
+                yare_plugin::DEFAULT_OPENVSX_URL,
+                "vscode-zig",
+                Some("Programming Languages"),
+                3,
+            )
+            .await
+            .expect("OpenVSX language search failed");
+            let lang_ext = lang_res
+                .extensions
+                .first()
+                .expect("expected at least one OpenVSX language result");
+            let lang_bytes = download_vsix(&lang_ext.download_url)
+                .await
+                .expect("language .vsix download failed");
+            let (lang_manifest, _) =
+                install_vsix_bytes(&tmp, &lang_bytes).expect("language .vsix unpack failed");
+            assert!(
+                !lang_manifest.grammars.is_empty(),
+                "expected grammar contributions in {}",
+                lang_manifest.id
+            );
+        });
+
+        let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
+        assert_eq!(reg.plugins().len(), 2);
+
+        // Apply loaded `.vsix` theme dynamically to both UiTheme & TokenPalette
+        let themes = reg.all_themes();
+        assert!(!themes.is_empty());
+        let loaded_theme = reg.load_theme(&themes[0].id).expect("load_theme failed");
+        let ui_theme = theme::UiTheme::from_vscode_theme(&loaded_theme);
+        assert_ne!(ui_theme.bg_editor, Color32::TRANSPARENT);
+        let rules: Vec<TokenColorRuleInput> = loaded_theme
+            .token_colors
+            .iter()
+            .map(|r| TokenColorRuleInput {
+                scopes: r.scopes.clone(),
+                foreground: r.foreground.clone(),
+                background: r.background.clone(),
+                font_style: r.font_style.clone(),
+            })
+            .collect();
+        let palette = TokenPalette::from_vscode_rules(&rules);
+        assert!(!palette.sweeteditor_styles().is_empty());
+
+        // Compile real third-party `.tmLanguage.json` from OpenVSX and highlight real Zig code!
+        let specs: Vec<ExternalGrammarSpec> = reg
+            .all_grammars()
+            .into_iter()
+            .map(|g| ExternalGrammarSpec {
+                language_id: g.language_id,
+                scope_name: g.scope_name,
+                path: g.path,
+                extensions: g.extensions,
+            })
+            .collect();
+        let mut engine = SyntaxEngine::new();
+        let warnings = engine.rebuild_from_grammars(&specs);
+        assert!(
+            engine.loaded_grammar_count() >= 1,
+            "failed to compile real OpenVSX grammar; warnings={warnings:?}"
+        );
+
+        let zig_lang = reg.resolve_language_for_path("/repo/main.zig");
+        assert!(zig_lang.is_some(), "expected .zig language resolved from OpenVSX .vsix");
+        let sample = "const std = @import(\"std\");\npub fn main() void {\n    // hello\n    const x: u32 = 42;\n}\n";
+        let spans = engine.highlight(
+            zig_lang.as_ref().map(|l| l.id.as_str()),
+            "/repo/main.zig",
+            sample,
+            &palette,
+        );
+        assert!(
+            spans.len() >= 3,
+            "expected rich syntax spans from real OpenVSX Zig grammar + One Dark Pro theme, got {spans:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

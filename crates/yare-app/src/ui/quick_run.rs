@@ -50,7 +50,7 @@ pub fn show_quick_run_modal(
                     "Commands run directly inside the remote host PTY (zero local build cache).",
                 )
                 .size(12.0)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
             );
             ui.add_space(6.0);
 
@@ -84,7 +84,7 @@ pub fn show_quick_run_modal(
                 ui.label(
                     RichText::new(format!("Active file: {f}"))
                         .size(11.5)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             }
 
@@ -95,7 +95,7 @@ pub fn show_quick_run_modal(
                 RichText::new("Presets")
                     .strong()
                     .size(12.5)
-                    .color(theme::TEXT_SECONDARY),
+                    .color(theme::text_secondary()),
             );
             ui.add_space(4.0);
 

@@ -1,4 +1,4 @@
-use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::state::EditorTab;
 use crate::ui::theme;
@@ -19,9 +19,10 @@ pub fn show_tab_bar(
     }
 
     let mut action = None;
+    let t = theme::current();
 
     egui::Frame::new()
-        .fill(theme::BG_CHROME)
+        .fill(t.bg_chrome)
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -37,19 +38,18 @@ pub fn show_tab_bar(
                             ui.spacing_mut().item_spacing.x = 0.0;
                             for (idx, tab) in tabs.iter().enumerate() {
                                 let is_active = active == Some(idx);
-                                let (badge, badge_color) = theme::file_badge(&tab.title);
                                 let display_title = if tab.saving {
                                     format!("{} (saving...)", tab.title)
                                 } else {
                                     tab.title.clone()
                                 };
 
-                                // Measure tab width tightly like VS Code
+                                // Measure tab width tightly
                                 let title_w = ui.fonts_mut(|f| {
                                     f.layout_no_wrap(
                                         display_title.clone(),
                                         egui::FontId::proportional(12.5),
-                                        theme::TEXT_PRIMARY,
+                                        t.text_primary,
                                     )
                                     .size()
                                     .x
@@ -68,11 +68,11 @@ pub fn show_tab_bar(
                                     .is_some_and(|p| close_rect.contains(p));
 
                                 let bg = if is_active {
-                                    theme::BG_EDITOR
+                                    t.bg_editor
                                 } else if tab_resp.hovered() {
-                                    theme::BG_HOVER
+                                    t.bg_hover
                                 } else {
-                                    theme::BG_TAB_INACTIVE
+                                    t.bg_tab_inactive
                                 };
 
                                 let painter = ui.painter();
@@ -84,15 +84,14 @@ pub fn show_tab_bar(
                                         Pos2::new(tab_rect.max.x, tab_rect.min.y),
                                         Pos2::new(tab_rect.max.x, tab_rect.max.y),
                                     ],
-                                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                                    Stroke::new(1.0, t.border_subtle),
                                 );
 
                                 if is_active {
-                                    // Signature VS Code 2px top accent border on active tab
                                     let top_accent = if tab.source.is_remote() {
-                                        theme::ACCENT_REMOTE
+                                        t.accent_remote
                                     } else {
-                                        theme::ACCENT_BLUE
+                                        t.accent_blue
                                     };
                                     painter.rect_filled(
                                         Rect::from_min_size(tab_rect.min, Vec2::new(tab_w, 2.0)),
@@ -100,32 +99,34 @@ pub fn show_tab_bar(
                                         top_accent,
                                     );
                                 } else {
-                                    // Bottom border under inactive tabs
                                     painter.line_segment(
                                         [
                                             Pos2::new(tab_rect.min.x, tab_rect.max.y - 0.5),
                                             Pos2::new(tab_rect.max.x, tab_rect.max.y - 0.5),
                                         ],
-                                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                                        Stroke::new(1.0, t.border_subtle),
                                     );
                                 }
 
-                                // Language badge
-                                painter.text(
+                                // Crisp vector file outline icon (accented dynamically if an installed extension claims this file)
+                                let icon_color = if tab.language_id.is_some() {
+                                    t.accent_cyan
+                                } else {
+                                    t.text_muted
+                                };
+                                theme::paint_file_outline_icon(
+                                    painter,
                                     Pos2::new(tab_rect.min.x + 14.0, tab_rect.center().y),
-                                    Align2::CENTER_CENTER,
-                                    badge,
-                                    egui::FontId::monospace(9.0),
-                                    badge_color,
+                                    icon_color,
                                 );
 
                                 // Tab title
                                 let text_color = if tab.dirty {
-                                    theme::ACCENT_AMBER
+                                    t.accent_amber
                                 } else if is_active {
-                                    theme::TEXT_BRIGHT
+                                    t.text_bright
                                 } else {
-                                    theme::TEXT_SECONDARY
+                                    t.text_secondary
                                 };
                                 let title_clip = Rect::from_min_max(
                                     Pos2::new(tab_rect.min.x + 26.0, tab_rect.min.y),
@@ -141,17 +142,13 @@ pub fn show_tab_bar(
 
                                 // Dirty dot or close `×`
                                 if pointer_in_close {
-                                    painter.rect_filled(
-                                        close_rect,
-                                        3.0,
-                                        Color32::from_rgb(0x3B, 0x3B, 0x3B),
-                                    );
+                                    painter.rect_filled(close_rect, 3.0, t.bg_hover);
                                 }
                                 if tab.dirty && !pointer_in_close && !tab_resp.hovered() {
                                     painter.circle_filled(
                                         close_rect.center(),
                                         3.5,
-                                        theme::TEXT_PRIMARY,
+                                        t.text_primary,
                                     );
                                 } else if is_active || tab_resp.hovered() || tab.dirty {
                                     painter.text(
@@ -160,9 +157,9 @@ pub fn show_tab_bar(
                                         "×",
                                         egui::FontId::proportional(14.0),
                                         if pointer_in_close {
-                                            theme::TEXT_BRIGHT
+                                            t.text_bright
                                         } else {
-                                            theme::TEXT_SECONDARY
+                                            t.text_secondary
                                         },
                                     );
                                 }
@@ -187,7 +184,7 @@ pub fn show_tab_bar(
                     ui.allocate_exact_size(Vec2::new(32.0, 34.0), Sense::click());
                 if plus_resp.hovered() {
                     ui.painter()
-                        .rect_filled(plus_rect.shrink(4.0), 3.0, theme::BG_HOVER);
+                        .rect_filled(plus_rect.shrink(4.0), 3.0, t.bg_hover);
                 }
                 ui.painter().text(
                     plus_rect.center(),
@@ -195,9 +192,9 @@ pub fn show_tab_bar(
                     "+",
                     egui::FontId::proportional(16.0),
                     if plus_resp.hovered() {
-                        theme::TEXT_BRIGHT
+                        t.text_bright
                     } else {
-                        theme::TEXT_SECONDARY
+                        t.text_secondary
                     },
                 );
                 if plus_resp

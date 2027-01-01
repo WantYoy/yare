@@ -9,10 +9,10 @@ use yare_lsp::{
     LspClient, LspCompletionItem, LspDiagnostic, LspFoldingRange, LspHover, LspLocation,
     LspSemanticToken, LspSeverity, LspTextEdit,
 };
+use yare_plugin::OpenVsxExtension;
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
 };
-use yare_syntax::LanguageId;
 
 use crate::dialogs::DialogOutcome;
 
@@ -54,8 +54,16 @@ pub enum SidebarView {
     Plugins,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginsPanelTab {
+    #[default]
+    Installed,
+    OpenVsx,
+}
+
 #[derive(Default)]
 pub struct PluginFormState {
+    pub active_tab: PluginsPanelTab,
     pub open: bool,
     pub search: String,
     pub id: String,
@@ -65,6 +73,20 @@ pub struct PluginFormState {
     pub command: String,
     pub args: String,
     pub error: Option<String>,
+    // Per-extension companion LSP editor (`yare-lsp.toml`)
+    pub lsp_edit_plugin_id: Option<String>,
+    pub lsp_edit_command: String,
+    pub lsp_edit_args: String,
+    pub lsp_edit_triggers: String,
+    // Live OpenVSX Registry browser
+    pub openvsx_query: String,
+    pub openvsx_category: String,
+    pub openvsx_results: Vec<OpenVsxExtension>,
+    pub openvsx_total: u64,
+    pub openvsx_loading: bool,
+    pub openvsx_loaded_once: bool,
+    pub openvsx_error: Option<String>,
+    pub installing_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -127,6 +149,7 @@ pub enum DialogKind {
     OpenFile,
     OpenFolder,
     SaveAs { tab_index: usize },
+    ImportVsix,
 }
 
 pub struct PathPromptState {
@@ -244,13 +267,31 @@ pub enum AppEvent {
         version: i32,
         tokens: Vec<LspSemanticToken>,
     },
+    // OpenVSX & .vsix dynamic extension loading events
+    OpenVsxSearchFinished {
+        total_size: u64,
+        extensions: Vec<OpenVsxExtension>,
+    },
+    OpenVsxSearchFailed(String),
+    VsixInstallFinished {
+        id: String,
+        name: String,
+        first_theme_id: Option<String>,
+    },
+    VsixInstallFailed {
+        id: String,
+        error: String,
+    },
 }
 
 pub struct EditorTab {
     pub source: TabSource,
     pub path: String,
     pub title: String,
-    pub language: Option<LanguageId>,
+    /// Dynamic language identifier resolved solely from installed `.vsix` / external plugins.
+    pub language_id: Option<String>,
+    /// Display name for the status bar (from installed plugin or `"Plain Text"`).
+    pub language_name: String,
     pub editor: Editor,
     pub render_model: Option<EditorRenderModel>,
     pub dirty: bool,

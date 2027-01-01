@@ -1,39 +1,59 @@
+use std::sync::{OnceLock, RwLock};
+
 use egui::{Color32, CornerRadius, Pos2, Shape, Stroke, Style, Visuals};
 use sweeteditor::{
     EditorRangeEffectStyles, EditorRenderColors, RangeEffectStyle, RangeEffectUnderlineStyle,
 };
+use yare_plugin::LoadedVscodeTheme;
 
-// VS Code Dark Modern surface hierarchy
-pub const BG_CHROME: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
-pub const BG_EDITOR: Color32 = Color32::from_rgb(0x1F, 0x1F, 0x1F);
-pub const BG_GUTTER: Color32 = Color32::from_rgb(0x1F, 0x1F, 0x1F);
-pub const BG_TERMINAL: Color32 = Color32::from_rgb(0x1F, 0x1F, 0x1F);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x25, 0x25, 0x26);
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x31, 0x31, 0x31);
-pub const BG_HOVER: Color32 = Color32::from_rgb(0x2A, 0x2D, 0x2E);
-pub const BG_CURRENT_LINE: Color32 = Color32::from_rgb(0x28, 0x28, 0x28);
-pub const BG_LIST_ACTIVE: Color32 = Color32::from_rgb(0x04, 0x39, 0x5E);
-pub const BG_TAB_INACTIVE: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
+/// Dynamic UI color palette.
+///
+/// Populated at runtime from any active external VS Code `.vsix` color theme
+/// (`UiTheme::from_vscode_theme`). When no `.vsix` theme is active, `UiTheme::default_neutral()`
+/// provides a minimal unbranded neutral surface hierarchy.
+#[derive(Debug, Clone, Copy)]
+pub struct UiTheme {
+    pub is_light: bool,
+    pub bg_chrome: Color32,
+    pub bg_sidebar: Color32,
+    pub bg_editor: Color32,
+    pub bg_gutter: Color32,
+    pub bg_terminal: Color32,
+    pub bg_elevated: Color32,
+    pub bg_input: Color32,
+    pub bg_hover: Color32,
+    pub bg_current_line: Color32,
+    pub bg_list_active: Color32,
+    pub bg_tab_inactive: Color32,
 
-// VS Code Dark Modern hairline borders
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x3C, 0x3C, 0x3C);
+    pub border_subtle: Color32,
+    pub border_strong: Color32,
 
-// VS Code typography colors
-pub const TEXT_BRIGHT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xCC, 0xCC, 0xCC);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9D, 0x9D, 0x9D);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6E, 0x76, 0x81);
+    pub text_bright: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
 
-// VS Code signature accents
-pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0x00, 0x78, 0xD4);
-pub const ACCENT_FOCUS: Color32 = Color32::from_rgb(0x00, 0x7F, 0xD4);
-pub const ACCENT_REMOTE: Color32 = Color32::from_rgb(0x16, 0x82, 0x5D);
-pub const ACCENT_GREEN: Color32 = Color32::from_rgb(0x89, 0xD1, 0x85);
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(0xE2, 0xC0, 0x8D);
-pub const ACCENT_RED: Color32 = Color32::from_rgb(0xF1, 0x4C, 0x4C);
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x4E, 0xC9, 0xB0);
+    pub accent_blue: Color32,
+    pub accent_focus: Color32,
+    pub accent_remote: Color32,
+    pub accent_green: Color32,
+    pub accent_amber: Color32,
+    pub accent_red: Color32,
+    pub accent_cyan: Color32,
+
+    pub editor_foreground: Color32,
+    pub editor_selection_bg: i32,
+    pub editor_caret: Color32,
+    pub editor_line_number: Color32,
+    pub editor_line_number_active: Color32,
+
+    pub scrollbar_track: Color32,
+    pub scrollbar_thumb: Color32,
+    pub scrollbar_thumb_hover: Color32,
+    pub scrollbar_thumb_active: Color32,
+    pub terminal_selection_bg: Color32,
+}
 
 const fn rgba_const(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
@@ -41,12 +61,6 @@ const fn rgba_const(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     let pb = ((b as u16 * a as u16 + 127) / 255) as u8;
     Color32::from_rgba_premultiplied(pr, pg, pb, a)
 }
-
-pub const SCROLLBAR_TRACK: Color32 = Color32::TRANSPARENT;
-pub const SCROLLBAR_THUMB: Color32 = rgba_const(0x79, 0x79, 0x79, 0x58);
-pub const SCROLLBAR_THUMB_HOVER: Color32 = rgba_const(0x79, 0x79, 0x79, 0x90);
-pub const SCROLLBAR_THUMB_ACTIVE: Color32 = rgba_const(0xBF, 0xBF, 0xBF, 0x80);
-pub const TERMINAL_SELECTION_BG: Color32 = rgba_const(0x26, 0x4F, 0x78, 0xB8);
 
 pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> i32 {
     u32::from_be_bytes([a, r, g, b]) as i32
@@ -57,71 +71,460 @@ pub fn argb_to_color32(argb_val: i32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-pub fn editor_render_colors() -> EditorRenderColors {
-    EditorRenderColors {
-        text_foreground: argb(0xFF, 0xD4, 0xD4, 0xD4),
-        link_foreground: argb(0xFF, 0x37, 0x94, 0xFF),
-        active_link_foreground: argb(0xFF, 0x58, 0xA6, 0xFF),
-        codelens_foreground: argb(0xFF, 0x99, 0x99, 0x99),
-        active_codelens_foreground: argb(0xFF, 0xCC, 0xCC, 0xCC),
-        diff_added_line_background: argb(0x28, 0x2E, 0xA0, 0x43),
-        diff_removed_line_background: argb(0x28, 0xF8, 0x51, 0x49),
-        diff_added_gutter_background: argb(0x90, 0x2E, 0xA0, 0x43),
-        diff_removed_gutter_background: argb(0x90, 0xF8, 0x51, 0x49),
+fn color32_to_argb(c: Color32) -> i32 {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    argb(a, r, g, b)
+}
+
+impl Default for UiTheme {
+    fn default() -> Self {
+        Self::default_neutral()
     }
+}
+
+impl UiTheme {
+    /// Minimal unbranded neutral dark base used only when no `.vsix` theme is active.
+    pub const fn default_neutral() -> Self {
+        Self {
+            is_light: false,
+            bg_chrome: Color32::from_rgb(0x18, 0x18, 0x18),
+            bg_sidebar: Color32::from_rgb(0x18, 0x18, 0x18),
+            bg_editor: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+            bg_gutter: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+            bg_terminal: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+            bg_elevated: Color32::from_rgb(0x25, 0x25, 0x26),
+            bg_input: Color32::from_rgb(0x31, 0x31, 0x31),
+            bg_hover: Color32::from_rgb(0x2A, 0x2D, 0x2E),
+            bg_current_line: Color32::from_rgb(0x28, 0x28, 0x28),
+            bg_list_active: Color32::from_rgb(0x04, 0x39, 0x5E),
+            bg_tab_inactive: Color32::from_rgb(0x18, 0x18, 0x18),
+            border_subtle: Color32::from_rgb(0x2B, 0x2B, 0x2B),
+            border_strong: Color32::from_rgb(0x3C, 0x3C, 0x3C),
+            text_bright: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            text_primary: Color32::from_rgb(0xCC, 0xCC, 0xCC),
+            text_secondary: Color32::from_rgb(0x9D, 0x9D, 0x9D),
+            text_muted: Color32::from_rgb(0x6E, 0x76, 0x81),
+            accent_blue: Color32::from_rgb(0x00, 0x78, 0xD4),
+            accent_focus: Color32::from_rgb(0x00, 0x7F, 0xD4),
+            accent_remote: Color32::from_rgb(0x16, 0x82, 0x5D),
+            accent_green: Color32::from_rgb(0x89, 0xD1, 0x85),
+            accent_amber: Color32::from_rgb(0xE2, 0xC0, 0x8D),
+            accent_red: Color32::from_rgb(0xF1, 0x4C, 0x4C),
+            accent_cyan: Color32::from_rgb(0x4E, 0xC9, 0xB0),
+            editor_foreground: Color32::from_rgb(0xD4, 0xD4, 0xD4),
+            editor_selection_bg: argb(0xA0, 0x26, 0x4F, 0x78),
+            editor_caret: Color32::from_rgb(0x00, 0x78, 0xD4),
+            editor_line_number: Color32::from_rgb(0x6E, 0x76, 0x81),
+            editor_line_number_active: Color32::from_rgb(0xCC, 0xCC, 0xCC),
+            scrollbar_track: Color32::TRANSPARENT,
+            scrollbar_thumb: rgba_const(0x79, 0x79, 0x79, 0x58),
+            scrollbar_thumb_hover: rgba_const(0x79, 0x79, 0x79, 0x90),
+            scrollbar_thumb_active: rgba_const(0xBF, 0xBF, 0xBF, 0x80),
+            terminal_selection_bg: rgba_const(0x26, 0x4F, 0x78, 0xB8),
+        }
+    }
+
+    /// Minimal neutral light base used as fallback for omitted keys in light `.vsix` themes (`uiTheme == "vs"`).
+    const fn default_light_base() -> Self {
+        Self {
+            is_light: true,
+            bg_chrome: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+            bg_sidebar: Color32::from_rgb(0xF3, 0xF3, 0xF3),
+            bg_editor: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_gutter: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_terminal: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_elevated: Color32::from_rgb(0xF8, 0xF8, 0xF8),
+            bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_hover: Color32::from_rgb(0xE8, 0xE8, 0xE8),
+            bg_current_line: Color32::from_rgb(0xF0, 0xF0, 0xF0),
+            bg_list_active: Color32::from_rgb(0x00, 0x60, 0xC0),
+            bg_tab_inactive: Color32::from_rgb(0xEC, 0xEC, 0xEC),
+            border_subtle: Color32::from_rgb(0xE0, 0xE0, 0xE0),
+            border_strong: Color32::from_rgb(0xC8, 0xC8, 0xC8),
+            text_bright: Color32::from_rgb(0x11, 0x11, 0x11),
+            text_primary: Color32::from_rgb(0x33, 0x33, 0x33),
+            text_secondary: Color32::from_rgb(0x61, 0x61, 0x61),
+            text_muted: Color32::from_rgb(0x88, 0x88, 0x88),
+            accent_blue: Color32::from_rgb(0x00, 0x66, 0xB8),
+            accent_focus: Color32::from_rgb(0x00, 0x7A, 0xCC),
+            accent_remote: Color32::from_rgb(0x16, 0x82, 0x5D),
+            accent_green: Color32::from_rgb(0x22, 0x86, 0x3A),
+            accent_amber: Color32::from_rgb(0xB0, 0x72, 0x19),
+            accent_red: Color32::from_rgb(0xD3, 0x2F, 0x2F),
+            accent_cyan: Color32::from_rgb(0x00, 0x7C, 0x89),
+            editor_foreground: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+            editor_selection_bg: argb(0x70, 0xAD, 0xD6, 0xFF),
+            editor_caret: Color32::from_rgb(0x00, 0x00, 0x00),
+            editor_line_number: Color32::from_rgb(0x6E, 0x76, 0x81),
+            editor_line_number_active: Color32::from_rgb(0x1F, 0x1F, 0x1F),
+            scrollbar_track: Color32::TRANSPARENT,
+            scrollbar_thumb: rgba_const(0x64, 0x64, 0x64, 0x58),
+            scrollbar_thumb_hover: rgba_const(0x64, 0x64, 0x64, 0x88),
+            scrollbar_thumb_active: rgba_const(0x40, 0x40, 0x40, 0xA0),
+            terminal_selection_bg: rgba_const(0xAD, 0xD6, 0xFF, 0xB0),
+        }
+    }
+
+    /// Builds a complete workbench + editor UI palette dynamically from a loaded VS Code `.vsix` theme.
+    pub fn from_vscode_theme(vt: &LoadedVscodeTheme) -> Self {
+        let is_light =
+            vt.ui_theme.eq_ignore_ascii_case("vs") || vt.ui_theme.eq_ignore_ascii_case("hc-light");
+        let mut t = if is_light {
+            Self::default_light_base()
+        } else {
+            Self::default_neutral()
+        };
+
+        let pick_opaque = |keys: &[&str], bg_for_blend: Color32| -> Option<Color32> {
+            for k in keys {
+                if let Some(raw) = vt.colors.get(*k)
+                    && let Some(c) = parse_hex_color32(raw)
+                {
+                    return Some(blend_over(c, bg_for_blend));
+                }
+            }
+            None
+        };
+
+        let pick_raw = |keys: &[&str]| -> Option<Color32> {
+            for k in keys {
+                if let Some(raw) = vt.colors.get(*k)
+                    && let Some(c) = parse_hex_color32(raw)
+                {
+                    return Some(c);
+                }
+            }
+            None
+        };
+
+        if let Some(c) = pick_opaque(&["editor.background"], t.bg_editor) {
+            t.bg_editor = c;
+            t.bg_gutter = c;
+            t.bg_terminal = c;
+        }
+        if let Some(c) = pick_opaque(&["editorGutter.background"], t.bg_editor) {
+            t.bg_gutter = c;
+        }
+        if let Some(c) = pick_opaque(&["sideBar.background"], t.bg_editor) {
+            t.bg_sidebar = c;
+            t.bg_chrome = c;
+        }
+        if let Some(c) = pick_opaque(
+            &[
+                "activityBar.background",
+                "titleBar.activeBackground",
+                "sideBar.background",
+            ],
+            t.bg_sidebar,
+        ) {
+            t.bg_chrome = c;
+        }
+        if let Some(c) = pick_opaque(
+            &[
+                "tab.inactiveBackground",
+                "editorGroupHeader.tabsBackground",
+                "sideBar.background",
+            ],
+            t.bg_chrome,
+        ) {
+            t.bg_tab_inactive = c;
+        }
+        if let Some(c) = pick_opaque(&["terminal.background", "panel.background"], t.bg_editor) {
+            t.bg_terminal = c;
+        }
+        if let Some(c) = pick_opaque(
+            &[
+                "editorWidget.background",
+                "menu.background",
+                "dropdown.background",
+                "sideBar.background",
+            ],
+            t.bg_editor,
+        ) {
+            t.bg_elevated = c;
+        }
+        if let Some(c) = pick_opaque(&["input.background"], t.bg_elevated) {
+            t.bg_input = c;
+        }
+        if let Some(c) = pick_opaque(&["list.hoverBackground"], t.bg_sidebar) {
+            t.bg_hover = c;
+        } else {
+            t.bg_hover = shift_luma(t.bg_sidebar, if is_light { -14 } else { 14 });
+        }
+        if let Some(c) = pick_opaque(&["editor.lineHighlightBackground"], t.bg_editor) {
+            t.bg_current_line = c;
+        } else {
+            t.bg_current_line = shift_luma(t.bg_editor, if is_light { -10 } else { 10 });
+        }
+        if let Some(c) = pick_opaque(
+            &[
+                "list.activeSelectionBackground",
+                "list.inactiveSelectionBackground",
+            ],
+            t.bg_sidebar,
+        ) {
+            t.bg_list_active = c;
+        }
+
+        if let Some(c) = pick_opaque(
+            &[
+                "sideBar.border",
+                "panel.border",
+                "editorGroup.border",
+                "tab.border",
+            ],
+            t.bg_chrome,
+        ) {
+            t.border_subtle = c;
+        } else {
+            t.border_subtle = shift_luma(t.bg_chrome, if is_light { -20 } else { 18 });
+        }
+        if let Some(c) = pick_opaque(
+            &["input.border", "editorWidget.border", "contrastBorder"],
+            t.bg_elevated,
+        ) {
+            t.border_strong = c;
+        } else {
+            t.border_strong = shift_luma(t.border_subtle, if is_light { -18 } else { 18 });
+        }
+
+        if let Some(c) = pick_opaque(&["editor.foreground", "foreground"], t.bg_editor) {
+            t.editor_foreground = c;
+            t.text_primary = c;
+        }
+        if let Some(c) = pick_opaque(&["sideBar.foreground", "foreground"], t.bg_sidebar) {
+            t.text_primary = c;
+        }
+        if let Some(c) = pick_opaque(&["descriptionForeground"], t.bg_sidebar) {
+            t.text_secondary = c;
+        } else {
+            t.text_secondary = blend_lerp(t.text_primary, t.bg_sidebar, 0.30);
+        }
+        if let Some(c) = pick_opaque(&["editorLineNumber.foreground"], t.bg_editor) {
+            t.editor_line_number = c;
+            t.text_muted = c;
+        } else {
+            t.text_muted = blend_lerp(t.text_primary, t.bg_sidebar, 0.50);
+            t.editor_line_number = t.text_muted;
+        }
+        if let Some(c) = pick_opaque(&["editorLineNumber.activeForeground"], t.bg_editor) {
+            t.editor_line_number_active = c;
+        } else {
+            t.editor_line_number_active = t.text_primary;
+        }
+        t.text_bright = if is_light {
+            Color32::from_rgb(0x0B, 0x0B, 0x0B)
+        } else {
+            Color32::from_rgb(0xFF, 0xFF, 0xFF)
+        };
+
+        if let Some(c) = pick_opaque(&["button.background", "focusBorder"], t.bg_chrome) {
+            t.accent_blue = c;
+        }
+        if let Some(c) = pick_opaque(&["focusBorder", "button.background"], t.bg_chrome) {
+            t.accent_focus = c;
+        }
+        if let Some(c) = pick_opaque(&["statusBarItem.remoteBackground"], t.bg_chrome) {
+            t.accent_remote = c;
+        }
+        if let Some(c) = pick_opaque(&["editorCursor.foreground"], t.bg_editor) {
+            t.editor_caret = c;
+        } else {
+            t.editor_caret = t.accent_blue;
+        }
+        if let Some(c) = pick_raw(&["editor.selectionBackground"]) {
+            t.editor_selection_bg = color32_to_argb(c);
+            t.terminal_selection_bg = c;
+        }
+        if let Some(c) = pick_raw(&["scrollbarSlider.background"]) {
+            t.scrollbar_thumb = c;
+        }
+        if let Some(c) = pick_raw(&["scrollbarSlider.hoverBackground"]) {
+            t.scrollbar_thumb_hover = c;
+        }
+        if let Some(c) = pick_raw(&["scrollbarSlider.activeBackground"]) {
+            t.scrollbar_thumb_active = c;
+        }
+        if let Some(c) = pick_opaque(&["editorError.foreground", "terminal.ansiRed"], t.bg_editor) {
+            t.accent_red = c;
+        }
+        if let Some(c) = pick_opaque(
+            &["editorWarning.foreground", "terminal.ansiYellow"],
+            t.bg_editor,
+        ) {
+            t.accent_amber = c;
+        }
+        if let Some(c) = pick_opaque(&["terminal.ansiGreen"], t.bg_editor) {
+            t.accent_green = c;
+        }
+        if let Some(c) = pick_opaque(&["terminal.ansiCyan"], t.bg_editor) {
+            t.accent_cyan = c;
+        }
+
+        t
+    }
+
+    pub fn editor_render_colors(&self) -> EditorRenderColors {
+        EditorRenderColors {
+            text_foreground: color32_to_argb(self.editor_foreground),
+            link_foreground: color32_to_argb(self.accent_blue),
+            active_link_foreground: color32_to_argb(self.accent_focus),
+            codelens_foreground: color32_to_argb(self.text_muted),
+            active_codelens_foreground: color32_to_argb(self.text_primary),
+            diff_added_line_background: argb(0x28, 0x2E, 0xA0, 0x43),
+            diff_removed_line_background: argb(0x28, 0xF8, 0x51, 0x49),
+            diff_added_gutter_background: argb(0x90, 0x2E, 0xA0, 0x43),
+            diff_removed_gutter_background: argb(0x90, 0xF8, 0x51, 0x49),
+        }
+    }
+
+    pub fn editor_range_effect_styles(&self) -> EditorRangeEffectStyles {
+        EditorRangeEffectStyles {
+            selection: RangeEffectStyle {
+                background_color: self.editor_selection_bg,
+                ..Default::default()
+            },
+            search_match: RangeEffectStyle {
+                background_color: argb(0x55, 0xEA, 0x5C, 0x00),
+                border_color: argb(0x99, 0xEA, 0x5C, 0x00),
+                ..Default::default()
+            },
+            search_current: RangeEffectStyle {
+                background_color: argb(0x90, 0x51, 0x5C, 0x6A),
+                border_color: argb(0xFF, 0xEA, 0x5C, 0x00),
+                ..Default::default()
+            },
+            bracket_match: RangeEffectStyle {
+                background_color: argb(0x40, 0x00, 0x64, 0x00),
+                border_color: argb(0xCC, 0x88, 0x88, 0x88),
+                ..Default::default()
+            },
+            ime_composition: RangeEffectStyle {
+                underline_color: color32_to_argb(self.accent_blue),
+                underline_style: RangeEffectUnderlineStyle::Solid as i32,
+                ..Default::default()
+            },
+            diagnostic_error: RangeEffectStyle {
+                underline_color: color32_to_argb(self.accent_red),
+                underline_style: RangeEffectUnderlineStyle::Wavy as i32,
+                ..Default::default()
+            },
+            diagnostic_warning: RangeEffectStyle {
+                underline_color: color32_to_argb(self.accent_amber),
+                underline_style: RangeEffectUnderlineStyle::Wavy as i32,
+                ..Default::default()
+            },
+            diagnostic_info: RangeEffectStyle {
+                underline_color: color32_to_argb(self.accent_blue),
+                underline_style: RangeEffectUnderlineStyle::Solid as i32,
+                ..Default::default()
+            },
+            diagnostic_hint: RangeEffectStyle {
+                underline_color: color32_to_argb(self.text_muted),
+                underline_style: RangeEffectUnderlineStyle::Dashed as i32,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub fn apply_to_egui(&self, ctx: &egui::Context) {
+        let mut visuals = if self.is_light {
+            Visuals::light()
+        } else {
+            Visuals::dark()
+        };
+        visuals.panel_fill = self.bg_chrome;
+        visuals.window_fill = self.bg_elevated;
+        visuals.extreme_bg_color = self.bg_input;
+        visuals.faint_bg_color = self.bg_current_line;
+        visuals.window_stroke = Stroke::new(1.0, self.border_strong);
+        visuals.window_corner_radius = CornerRadius::same(6);
+        visuals.menu_corner_radius = CornerRadius::same(4);
+        visuals.selection.bg_fill = self.bg_list_active;
+        visuals.selection.stroke = Stroke::new(1.0, self.accent_focus);
+
+        visuals.widgets.noninteractive.bg_fill = self.bg_chrome;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border_subtle);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_primary);
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(3);
+
+        let inactive_fill = shift_luma(self.bg_elevated, if self.is_light { -8 } else { 8 });
+        let hovered_fill = shift_luma(self.bg_elevated, if self.is_light { -16 } else { 18 });
+        let active_fill = shift_luma(self.bg_elevated, if self.is_light { -24 } else { 24 });
+
+        visuals.widgets.inactive.bg_fill = inactive_fill;
+        visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border_strong);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
+
+        visuals.widgets.hovered.bg_fill = hovered_fill;
+        visuals.widgets.hovered.weak_bg_fill = self.bg_hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border_strong);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.text_bright);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
+
+        visuals.widgets.active.bg_fill = active_fill;
+        visuals.widgets.active.weak_bg_fill = self.bg_list_active;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.accent_focus);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, self.text_bright);
+        visuals.widgets.active.corner_radius = CornerRadius::same(3);
+
+        visuals.widgets.open.bg_fill = self.bg_hover;
+        visuals.widgets.open.weak_bg_fill = self.bg_hover;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.border_strong);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0, self.text_bright);
+        visuals.widgets.open.corner_radius = CornerRadius::same(3);
+
+        let mut style = Style {
+            visuals,
+            ..Style::default()
+        };
+        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+        style.spacing.scroll = egui::style::ScrollStyle::thin();
+
+        let egui_theme = if self.is_light {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        };
+        ctx.set_style_of(egui_theme, style);
+        ctx.set_theme(egui_theme);
+    }
+}
+
+static ACTIVE_THEME: OnceLock<RwLock<UiTheme>> = OnceLock::new();
+
+pub fn current() -> UiTheme {
+    *ACTIVE_THEME
+        .get_or_init(|| RwLock::new(UiTheme::default_neutral()))
+        .read()
+        .expect("theme lock poisoned")
+}
+
+pub fn set_active_theme(ctx: &egui::Context, theme: UiTheme) {
+    *ACTIVE_THEME
+        .get_or_init(|| RwLock::new(UiTheme::default_neutral()))
+        .write()
+        .expect("theme lock poisoned") = theme;
+    theme.apply_to_egui(ctx);
+}
+
+pub fn apply_egui_theme(ctx: &egui::Context) {
+    current().apply_to_egui(ctx);
+}
+
+pub fn editor_render_colors() -> EditorRenderColors {
+    current().editor_render_colors()
 }
 
 pub fn editor_range_effect_styles() -> EditorRangeEffectStyles {
-    EditorRangeEffectStyles {
-        selection: RangeEffectStyle {
-            background_color: argb(0xA0, 0x26, 0x4F, 0x78),
-            ..Default::default()
-        },
-        search_match: RangeEffectStyle {
-            background_color: argb(0x55, 0xEA, 0x5C, 0x00),
-            border_color: argb(0x99, 0xEA, 0x5C, 0x00),
-            ..Default::default()
-        },
-        search_current: RangeEffectStyle {
-            background_color: argb(0x90, 0x51, 0x5C, 0x6A),
-            border_color: argb(0xFF, 0xEA, 0x5C, 0x00),
-            ..Default::default()
-        },
-        bracket_match: RangeEffectStyle {
-            background_color: argb(0x40, 0x00, 0x64, 0x00),
-            border_color: argb(0xCC, 0x88, 0x88, 0x88),
-            ..Default::default()
-        },
-        ime_composition: RangeEffectStyle {
-            underline_color: argb(0xFF, 0x00, 0x78, 0xD4),
-            underline_style: RangeEffectUnderlineStyle::Solid as i32,
-            ..Default::default()
-        },
-        diagnostic_error: RangeEffectStyle {
-            underline_color: argb(0xFF, 0xF1, 0x4C, 0x4C),
-            underline_style: RangeEffectUnderlineStyle::Wavy as i32,
-            ..Default::default()
-        },
-        diagnostic_warning: RangeEffectStyle {
-            underline_color: argb(0xFF, 0xCC, 0xA7, 0x00),
-            underline_style: RangeEffectUnderlineStyle::Wavy as i32,
-            ..Default::default()
-        },
-        diagnostic_info: RangeEffectStyle {
-            underline_color: argb(0xFF, 0x37, 0x94, 0xFF),
-            underline_style: RangeEffectUnderlineStyle::Solid as i32,
-            ..Default::default()
-        },
-        diagnostic_hint: RangeEffectStyle {
-            underline_color: argb(0xFF, 0x85, 0x85, 0x85),
-            underline_style: RangeEffectUnderlineStyle::Dashed as i32,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    current().editor_range_effect_styles()
 }
 
-/// Paints a crisp VS Code-style vector chevron (`>` collapsed, `∨` expanded) centered at `center`.
+/// Paints a crisp vector chevron (`>` collapsed, `∨` expanded) centered at `center`.
 pub fn paint_chevron(
     painter: &egui::Painter,
     center: Pos2,
@@ -177,100 +580,111 @@ pub fn paint_file_outline_icon(painter: &egui::Painter, center: Pos2, color: Col
     ));
 }
 
-/// Returns a short language/file-type badge tag and VS Code-style semantic accent color.
-/// Returns `("", TEXT_MUTED)` for generic files so the caller can render a clean vector file icon.
-pub fn file_badge(name: &str) -> (&'static str, Color32) {
-    let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-        ".gitignore" | ".gitmodules" | ".gitattributes" => {
-            return ("GIT", Color32::from_rgb(0xF1, 0x4C, 0x4C));
-        }
-        ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" => {
-            return ("SH", Color32::from_rgb(0x89, 0xE0, 0x51));
-        }
-        "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" => {
-            return ("LCK", Color32::from_rgb(0x8A, 0x8A, 0x8A));
-        }
-        "dockerfile" => return ("DKR", Color32::from_rgb(0x38, 0x9B, 0xED)),
-        "makefile" => return ("MK", Color32::from_rgb(0xE2, 0xC0, 0x8D)),
-        _ => {}
-    }
-
-    let ext = lower
-        .rsplit('.')
-        .next()
-        .filter(|_| lower.contains('.'));
-    match ext {
-        Some("rs") => ("RS", Color32::from_rgb(0xDE, 0xA5, 0x84)),
-        Some("py" | "pyi") => ("PY", Color32::from_rgb(0x51, 0x9A, 0xBA)),
-        Some("ts" | "tsx") => ("TS", Color32::from_rgb(0x31, 0x78, 0xC6)),
-        Some("js" | "jsx" | "mjs" | "cjs") => ("JS", Color32::from_rgb(0xF1, 0xE0, 0x5A)),
-        Some("json" | "jsonc") => ("{}", Color32::from_rgb(0xCB, 0xCB, 0x41)),
-        Some("toml") => ("TML", Color32::from_rgb(0x9C, 0xDC, 0xFE)),
-        Some("yaml" | "yml") => ("YML", Color32::from_rgb(0xC5, 0x86, 0xC0)),
-        Some("ini" | "conf" | "cfg") => ("CFG", Color32::from_rgb(0x9C, 0xDC, 0xFE)),
-        Some("md" | "markdown") => ("MD", Color32::from_rgb(0x51, 0x9A, 0xBA)),
-        Some("c") => ("C", Color32::from_rgb(0x55, 0x99, 0xFF)),
-        Some("h") => ("H", Color32::from_rgb(0xA0, 0x74, 0xC4)),
-        Some("cpp" | "cc" | "cxx" | "hpp") => ("C+", Color32::from_rgb(0xF3, 0x4B, 0x7D)),
-        Some("go") => ("GO", Color32::from_rgb(0x00, 0xAD, 0xD8)),
-        Some("sh" | "bash" | "zsh" | "ps1" | "bat") => ("SH", Color32::from_rgb(0x89, 0xE0, 0x51)),
-        Some("html" | "htm") => ("<>", Color32::from_rgb(0xE3, 0x4C, 0x26)),
-        Some("css" | "scss") => ("#", Color32::from_rgb(0x56, 0x3D, 0x7C)),
-        Some("lock") => ("LCK", Color32::from_rgb(0x8A, 0x8A, 0x8A)),
-        Some("txt" | "log") => ("TXT", Color32::from_rgb(0x9D, 0x9D, 0x9D)),
-        _ => ("", TEXT_SECONDARY),
-    }
+fn parse_hex_color32(raw: &str) -> Option<Color32> {
+    let argb_val = yare_syntax::parse_hex_argb(raw)?;
+    Some(argb_to_color32(argb_val))
 }
 
-pub fn apply_egui_theme(ctx: &egui::Context) {
-    let mut visuals = Visuals::dark();
-    visuals.panel_fill = BG_CHROME;
-    visuals.window_fill = BG_ELEVATED;
-    visuals.extreme_bg_color = BG_INPUT;
-    visuals.faint_bg_color = BG_CURRENT_LINE;
-    visuals.window_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.window_corner_radius = CornerRadius::same(6);
-    visuals.menu_corner_radius = CornerRadius::same(4);
-    visuals.selection.bg_fill = BG_LIST_ACTIVE;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_FOCUS);
+fn blend_over(fg: Color32, bg: Color32) -> Color32 {
+    let [fr, fg_g, fb, fa] = fg.to_srgba_unmultiplied();
+    if fa == 255 {
+        return Color32::from_rgb(fr, fg_g, fb);
+    }
+    let [br, bg_g, bb, _] = bg.to_srgba_unmultiplied();
+    let alpha = fa as f32 / 255.0;
+    let inv = 1.0 - alpha;
+    Color32::from_rgb(
+        (fr as f32 * alpha + br as f32 * inv).round() as u8,
+        (fg_g as f32 * alpha + bg_g as f32 * inv).round() as u8,
+        (fb as f32 * alpha + bb as f32 * inv).round() as u8,
+    )
+}
 
-    visuals.widgets.noninteractive.bg_fill = BG_CHROME;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(3);
+fn blend_lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let [ar, ag, ab, _] = a.to_srgba_unmultiplied();
+    let [br, bg, bb, _] = b.to_srgba_unmultiplied();
+    let inv = 1.0 - t;
+    Color32::from_rgb(
+        (ar as f32 * inv + br as f32 * t).round() as u8,
+        (ag as f32 * inv + bg as f32 * t).round() as u8,
+        (ab as f32 * inv + bb as f32 * t).round() as u8,
+    )
+}
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x2D, 0x2D, 0x2D);
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
+fn shift_luma(c: Color32, delta: i16) -> Color32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    let clamp = |v: u8| (v as i16 + delta).clamp(0, 255) as u8;
+    Color32::from_rgb(clamp(r), clamp(g), clamp(b))
+}
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x38, 0x38, 0x38);
-    visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x52, 0x52, 0x52));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_BRIGHT);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
+// Live theme color accessors used across all UI widgets so switching any `.vsix` theme
+// repaints the entire workbench instantaneously.
+pub fn bg_chrome() -> Color32 { current().bg_chrome }
+pub fn bg_sidebar() -> Color32 { current().bg_sidebar }
+pub fn bg_editor() -> Color32 { current().bg_editor }
+pub fn bg_gutter() -> Color32 { current().bg_gutter }
+pub fn bg_terminal() -> Color32 { current().bg_terminal }
+pub fn bg_elevated() -> Color32 { current().bg_elevated }
+pub fn bg_hover() -> Color32 { current().bg_hover }
+pub fn bg_current_line() -> Color32 { current().bg_current_line }
+pub fn bg_list_active() -> Color32 { current().bg_list_active }
+pub fn border_subtle() -> Color32 { current().border_subtle }
+pub fn border_strong() -> Color32 { current().border_strong }
+pub fn text_bright() -> Color32 { current().text_bright }
+pub fn text_primary() -> Color32 { current().text_primary }
+pub fn text_secondary() -> Color32 { current().text_secondary }
+pub fn text_muted() -> Color32 { current().text_muted }
+pub fn accent_blue() -> Color32 { current().accent_blue }
+pub fn accent_remote() -> Color32 { current().accent_remote }
+pub fn accent_green() -> Color32 { current().accent_green }
+pub fn accent_amber() -> Color32 { current().accent_amber }
+pub fn accent_red() -> Color32 { current().accent_red }
+pub fn accent_cyan() -> Color32 { current().accent_cyan }
+pub fn editor_caret() -> Color32 { current().editor_caret }
+pub fn editor_line_number() -> Color32 { current().editor_line_number }
+pub fn editor_line_number_active() -> Color32 { current().editor_line_number_active }
+pub fn scrollbar_track() -> Color32 { current().scrollbar_track }
+pub fn scrollbar_thumb() -> Color32 { current().scrollbar_thumb }
+pub fn scrollbar_thumb_hover() -> Color32 { current().scrollbar_thumb_hover }
+pub fn scrollbar_thumb_active() -> Color32 { current().scrollbar_thumb_active }
+pub fn terminal_selection_bg() -> Color32 { current().terminal_selection_bg }
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x3E, 0x3E, 0x42);
-    visuals.widgets.active.weak_bg_fill = BG_LIST_ACTIVE;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_FOCUS);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_BRIGHT);
-    visuals.widgets.active.corner_radius = CornerRadius::same(3);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
 
-    visuals.widgets.open.bg_fill = BG_HOVER;
-    visuals.widgets.open.weak_bg_fill = BG_HOVER;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT_BRIGHT);
-    visuals.widgets.open.corner_radius = CornerRadius::same(3);
+    #[test]
+    fn maps_dark_and_light_vscode_themes_dynamically() {
+        let mut dark_colors = HashMap::new();
+        dark_colors.insert("editor.background".into(), "#282C34".into());
+        dark_colors.insert("editor.foreground".into(), "#ABB2BF".into());
+        dark_colors.insert("sideBar.background".into(), "#21252B".into());
+        dark_colors.insert("editorCursor.foreground".into(), "#528BFF".into());
+        let dark = UiTheme::from_vscode_theme(&LoadedVscodeTheme {
+            id: "ext::One Dark".into(),
+            label: "One Dark".into(),
+            ui_theme: "vs-dark".into(),
+            colors: dark_colors,
+            token_colors: Vec::new(),
+        });
+        assert!(!dark.is_light);
+        assert_eq!(dark.bg_editor, Color32::from_rgb(0x28, 0x2C, 0x34));
+        assert_eq!(dark.bg_sidebar, Color32::from_rgb(0x21, 0x25, 0x2B));
+        assert_eq!(dark.editor_caret, Color32::from_rgb(0x52, 0x8B, 0xFF));
 
-    let mut style = Style {
-        visuals,
-        ..Style::default()
-    };
-    style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-    style.spacing.button_padding = egui::vec2(8.0, 3.0);
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
-    ctx.set_style_of(egui::Theme::Dark, style);
-    ctx.set_theme(egui::Theme::Dark);
+        let mut light_colors = HashMap::new();
+        light_colors.insert("editor.background".into(), "#EFF1F5".into());
+        light_colors.insert("editor.foreground".into(), "#4C4F69".into());
+        let light = UiTheme::from_vscode_theme(&LoadedVscodeTheme {
+            id: "ext::Light".into(),
+            label: "Light".into(),
+            ui_theme: "vs".into(),
+            colors: light_colors,
+            token_colors: Vec::new(),
+        });
+        assert!(light.is_light);
+        assert_eq!(light.bg_editor, Color32::from_rgb(0xEF, 0xF1, 0xF5));
+        assert_eq!(light.editor_foreground, Color32::from_rgb(0x4C, 0x4F, 0x69));
+    }
 }
