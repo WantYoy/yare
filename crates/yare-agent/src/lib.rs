@@ -126,7 +126,7 @@ async fn run_control_once(
                             }
                             Ok(RelayControlMsg::OpenTunnel {
                                 session_id,
-                                udp_rendezvous_port,
+                                udp_rendezvous_ports,
                             }) => {
                                 let relay_ws = relay_ws.to_string();
                                 let token = cfg.token.clone();
@@ -137,7 +137,7 @@ async fn run_control_once(
                                         relay_ws,
                                         token,
                                         session_id.clone(),
-                                        udp_rendezvous_port,
+                                        udp_rendezvous_ports,
                                         default_root,
                                     ).await {
                                         tracing::warn!("tunnel session={session_id} ended with error: {err:#}");

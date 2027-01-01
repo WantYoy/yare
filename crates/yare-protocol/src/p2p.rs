@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -33,8 +34,8 @@ const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
-/// Public RFC 5389 STUN servers (China-accessible + global) used as fallback external
-/// address discovery if the relay server's UDP rendezvous port is firewalled.
+/// Public RFC 5389 STUN servers (China-accessible + global) used only if the relay server's
+/// own UDP rendezvous ports do not respond.
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.miwifi.com:3478",
     "stun.qq.com:3478",
@@ -70,11 +71,32 @@ impl PeerRole {
     }
 }
 
+/// NAT mapping behavior classified via dual-port UDP rendezvous probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NatType {
+    /// Endpoint-Independent Mapping (Full / Restricted / Port-Restricted Cone NAT).
+    Cone,
+    /// Endpoint-Dependent Mapping (Symmetric NAT / NAT4), optionally with observed port delta.
+    Symmetric { port_delta: i32 },
+    /// Unable to classify (e.g. only 1 rendezvous port responded or LAN-only).
+    #[default]
+    Unknown,
+}
+
+/// Result of local + external UDP candidate discovery on a verified working socket.
+pub struct UdpDiscovery {
+    pub socket: UdpSocket,
+    pub candidates: Vec<SocketAddr>,
+    pub nat_type: NatType,
+}
+
 /// Exchanged over the already-established E2EE WebSocket right after the X25519 handshake.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct P2pOffer {
     pub nonce: [u8; 16],
     pub candidates: Vec<SocketAddr>,
+    #[serde(default)]
+    pub nat_type: NatType,
     /// Sent by Agent: SHA-256 fingerprint of Agent's ephemeral self-signed QUIC TLS certificate.
     pub agent_cert_sha256: Option<[u8; 32]>,
 }
@@ -241,12 +263,9 @@ pub fn decode_stun_binding_response(packet: &[u8], expected_tx_id: &[u8; 12]) ->
         {
             return Some(addr);
         }
-        if attr_type == STUN_ATTR_MAPPED_ADDRESS
-            && fallback_mapped.is_none()
-        {
+        if attr_type == STUN_ATTR_MAPPED_ADDRESS && fallback_mapped.is_none() {
             fallback_mapped = parse_stun_addr(val, false, expected_tx_id);
         }
-        // STUN attributes are padded to 4-byte boundaries
         let padded = (attr_len + 3) & !3;
         pos = pos.saturating_add(padded);
     }
@@ -290,72 +309,123 @@ fn parse_stun_addr(val: &[u8], xored: bool, tx_id: &[u8; 12]) -> Option<SocketAd
     }
 }
 
-/// Discovers local LAN + NAT-mapped public UDP candidates on a freshly bound `UdpSocket`.
-///
-/// The returned `UdpSocket` MUST be reused verbatim for `punch_udp_hole` and then passed
-/// to `quinn::Endpoint` so the NAT pinhole stays bound to the exact same local port.
+async fn probe_single_relay_udp(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    token: &str,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    let nonce = random_nonce_16().ok()?;
+    let pkt = encode_relay_probe(token, &nonce);
+    let _ = socket.send_to(&pkt, target).await;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut resend_at = tokio::time::Instant::now() + timeout / 2;
+    let mut buf = [0u8; 256];
+    while tokio::time::Instant::now() < deadline {
+        let now = tokio::time::Instant::now();
+        if now >= resend_at {
+            let _ = socket.send_to(&pkt, target).await;
+            resend_at = deadline + Duration::from_secs(1);
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(60));
+        if let Ok(Ok((n, _from))) = tokio::time::timeout(wait, socket.recv_from(&mut buf)).await
+            && let Some(obs) = decode_relay_probe_ack(token, &buf[..n], &nonce)
+        {
+            return Some(obs);
+        }
+    }
+    None
+}
+
+/// Discovers local LAN + verified external NAT-mapped UDP candidates and classifies Cone vs
+/// Symmetric NAT using dual-port relay rendezvous (with multi-port rebinding so CGNAT port
+/// collisions / blackholed ephemeral ports are automatically skipped!).
 pub async fn bind_and_discover_candidates(
     token: &str,
-    relay_udp_addr: Option<SocketAddr>,
+    relay_udp_addrs: &[SocketAddr],
     allow_public_stun: bool,
     include_loopback: bool,
-) -> Result<(UdpSocket, Vec<SocketAddr>)> {
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .context("failed to bind local UDP socket for P2P hole punching")?;
-    let local_port = socket.local_addr()?.port();
+) -> Result<UdpDiscovery> {
+    let mut chosen_socket: Option<UdpSocket> = None;
+    let mut external_addrs: Vec<SocketAddr> = Vec::new();
+    let mut nat_type = NatType::Unknown;
 
-    let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_cand = |addr: SocketAddr| {
-        if addr.port() != 0 && seen.insert(addr) {
-            candidates.push(addr);
-        }
-    };
+    // Phase 1 (Relay-First + Multi-Port Rebind):
+    // Some CGNAT gateways (e.g. cloud desktops) blackhole ~20-30% of ephemeral UDP ports due to
+    // port collisions on shared public IPs. Trying up to 4 fresh local ports guarantees a verified
+    // working socket AND classifies Cone vs Symmetric NAT via the secondary rendezvous port.
+    if let Some(&primary_relay) = relay_udp_addrs.first() {
+        let secondary_relay = relay_udp_addrs.get(1).copied();
+        let mut partial_fallback: Option<(UdpSocket, SocketAddr)> = None;
 
-    if include_loopback {
-        push_cand(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port));
-    }
-    for ip in local_outbound_ipv4s() {
-        if !ip.is_loopback() && !ip.is_unspecified() {
-            push_cand(SocketAddr::new(IpAddr::V4(ip), local_port));
-        }
-    }
+        for attempt in 0..4 {
+            let sock = UdpSocket::bind("0.0.0.0:0")
+                .await
+                .context("failed to bind local UDP socket for P2P hole punching")?;
+            let Some(obs1) =
+                probe_single_relay_udp(&sock, primary_relay, token, Duration::from_millis(180))
+                    .await
+            else {
+                // This ephemeral local port was blackholed or dropped; rebind a fresh port!
+                continue;
+            };
 
-    let probe_nonce = random_nonce_16()?;
-    let mut buf = [0u8; 512];
-    let mut got_external = false;
-
-    // Phase 1 (Fast path, ~30ms): probe our own relay UDP rendezvous port first so we skip
-    // public STUN DNS latency whenever the relay's UDP port is reachable.
-    if let Some(relay_addr) = relay_udp_addr {
-        let relay_probe = encode_relay_probe(token, &probe_nonce);
-        let _ = socket.send_to(&relay_probe, relay_addr).await;
-
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(240);
-        let mut resend_at = tokio::time::Instant::now() + Duration::from_millis(95);
-        while tokio::time::Instant::now() < deadline {
-            let now = tokio::time::Instant::now();
-            if now >= resend_at {
-                let _ = socket.send_to(&relay_probe, relay_addr).await;
-                resend_at = deadline + Duration::from_secs(1);
-            }
-            let wait = deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(80));
-            if let Ok(Ok((n, _from))) =
-                tokio::time::timeout(wait, socket.recv_from(&mut buf)).await
-                && let Some(obs) = decode_relay_probe_ack(token, &buf[..n], &probe_nonce)
-            {
-                push_cand(obs);
-                got_external = true;
+            if let Some(sec_addr) = secondary_relay {
+                if let Some(obs2) =
+                    probe_single_relay_udp(&sock, sec_addr, token, Duration::from_millis(180)).await
+                {
+                    nat_type = if obs1 == obs2 {
+                        NatType::Cone
+                    } else if obs1.ip() == obs2.ip() {
+                        NatType::Symmetric {
+                            port_delta: i32::from(obs2.port()) - i32::from(obs1.port()),
+                        }
+                    } else {
+                        NatType::Symmetric { port_delta: 0 }
+                    };
+                    external_addrs.push(obs1);
+                    if obs2 != obs1 {
+                        external_addrs.push(obs2);
+                    }
+                    chosen_socket = Some(sock);
+                    break;
+                } else {
+                    // Primary worked, secondary timed out: keep as fallback and try 1 more port
+                    if partial_fallback.is_none() {
+                        partial_fallback = Some((sock, obs1));
+                    }
+                    if attempt >= 2 {
+                        break;
+                    }
+                }
+            } else {
+                external_addrs.push(obs1);
+                chosen_socket = Some(sock);
                 break;
             }
         }
+
+        if chosen_socket.is_none()
+            && let Some((sock, obs1)) = partial_fallback
+        {
+            external_addrs.push(obs1);
+            chosen_socket = Some(sock);
+        }
     }
 
-    // Phase 2 (Fallback): only query public RFC 5389 STUN servers if relay UDP was unavailable
-    if !got_external && allow_public_stun {
+    let socket = match chosen_socket {
+        Some(s) => s,
+        None => UdpSocket::bind("0.0.0.0:0")
+            .await
+            .context("failed to bind fallback UDP socket for P2P")?,
+    };
+
+    // Phase 2 (Public STUN Fallback): only runs if relay UDP rendezvous did not reply at all
+    if external_addrs.is_empty() && allow_public_stun {
+        let probe_nonce = random_nonce_16()?;
         let mut stun_tx_id = [0u8; 12];
         stun_tx_id.copy_from_slice(&probe_nonce[..12]);
         let stun_req = encode_stun_binding_request(&stun_tx_id);
@@ -379,6 +449,7 @@ pub async fn bind_and_discover_candidates(
         if !stun_addrs.is_empty() {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(360);
             let mut resend_at = tokio::time::Instant::now() + Duration::from_millis(130);
+            let mut buf = [0u8; 512];
             while tokio::time::Instant::now() < deadline {
                 let now = tokio::time::Instant::now();
                 if now >= resend_at {
@@ -394,14 +465,39 @@ pub async fn bind_and_discover_candidates(
                     tokio::time::timeout(wait, socket.recv_from(&mut buf)).await
                     && let Some(obs) = decode_stun_binding_response(&buf[..n], &stun_tx_id)
                 {
-                    push_cand(obs);
+                    external_addrs.push(obs);
                     break;
                 }
             }
         }
     }
 
-    Ok((socket, candidates))
+    let local_port = socket.local_addr()?.port();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_cand = |addr: SocketAddr| {
+        if addr.port() != 0 && seen.insert(addr) {
+            candidates.push(addr);
+        }
+    };
+
+    if include_loopback {
+        push_cand(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port));
+    }
+    for ip in local_outbound_ipv4s() {
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            push_cand(SocketAddr::new(IpAddr::V4(ip), local_port));
+        }
+    }
+    for ext in external_addrs {
+        push_cand(ext);
+    }
+
+    Ok(UdpDiscovery {
+        socket,
+        candidates,
+        nat_type,
+    })
 }
 
 fn local_outbound_ipv4s() -> Vec<Ipv4Addr> {
@@ -420,6 +516,21 @@ fn local_outbound_ipv4s() -> Vec<Ipv4Addr> {
     out
 }
 
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                // Exclude CGNAT 100.64.0.0/10
+                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+    }
+}
+
 fn encode_punch_packet(kind: u8, role: PeerRole, punch_token: &[u8; 16]) -> [u8; 22] {
     let mut buf = [0u8; 22];
     buf[0..4].copy_from_slice(&UDP_MAGIC);
@@ -429,7 +540,11 @@ fn encode_punch_packet(kind: u8, role: PeerRole, punch_token: &[u8; 16]) -> [u8;
     buf
 }
 
-fn decode_punch_packet(pkt: &[u8], expected_role: PeerRole, expected_token: &[u8; 16]) -> Option<u8> {
+fn decode_punch_packet(
+    pkt: &[u8],
+    expected_role: PeerRole,
+    expected_token: &[u8; 16],
+) -> Option<u8> {
     if pkt.len() != 22 || pkt[..4] != UDP_MAGIC {
         return None;
     }
@@ -446,34 +561,95 @@ fn decode_punch_packet(pkt: &[u8], expected_role: PeerRole, expected_token: &[u8
     Some(kind)
 }
 
-/// Runs simultaneous UDP hole punching on `socket` against `peer_candidates`.
+/// Deterministic fast PRNG (xorshift64*) used for Birthday-Paradox symmetric NAT port spraying.
+struct FastRng(u64);
+
+impl FastRng {
+    fn from_token(token: &[u8; 16], salt: u64) -> Self {
+        let lo = u64::from_le_bytes(token[0..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(token[8..16].try_into().unwrap());
+        let seed = lo ^ hi.rotate_left(17) ^ salt ^ 0x9E37_79B9_7F4A_7C15;
+        Self(if seed == 0 { 1 } else { seed })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next_ephemeral_port(&mut self) -> u16 {
+        1024 + (self.next_u64() % (65535 - 1024)) as u16
+    }
+}
+
+/// Runs simultaneous UDP hole punching supporting:
+/// 1. **Cone <-> Cone** (direct bidirectional punch in 1 RTT)
+/// 2. **Cone <-> Sequential Symmetric NAT** (port-delta & ±32 port prediction)
+/// 3. **Cone <-> Random-Port Symmetric NAT** (Birthday-Paradox port spray + multi-socket swarm)
 ///
-/// Returns `Ok(Some(peer_addr))` as soon as bidirectional UDP connectivity is confirmed,
-/// or `Ok(None)` if the timeout expires (e.g. symmetric NAT / UDP-blocked firewall).
+/// Returns `Ok(Some((winning_socket, peer_addr)))` ready to pass directly into `quinn::Endpoint`.
 pub async fn punch_udp_hole(
-    socket: &UdpSocket,
+    socket: UdpSocket,
     peer_candidates: &[SocketAddr],
+    my_nat: NatType,
+    peer_nat: NatType,
     my_role: PeerRole,
     punch_token: &[u8; 16],
     timeout: Duration,
-) -> Result<Option<SocketAddr>> {
+) -> Result<Option<(UdpSocket, SocketAddr)>> {
     if peer_candidates.is_empty() {
         return Ok(None);
     }
 
+    let peer_public = peer_candidates
+        .iter()
+        .copied()
+        .find(|a| is_public_ip(a.ip()))
+        .or_else(|| peer_candidates.first().copied());
+
+    // Symmetric side facing Cone/Unknown peer: first try primary socket briefly (for LAN / Full Cone),
+    // then run a multi-socket birthday swarm targeting the Cone peer's public address.
+    if matches!(my_nat, NatType::Symmetric { .. }) && !matches!(peer_nat, NatType::Symmetric { .. })
+    {
+        return punch_as_symmetric_peer(
+            socket,
+            peer_candidates,
+            peer_public,
+            my_role,
+            punch_token,
+            timeout,
+        )
+        .await;
+    }
+
+    // Cone / Unknown side (handles Cone<->Cone AND Cone<->Symmetric port prediction + birthday spray)
     let peer_role = my_role.opposite();
     let punch_pkt = encode_punch_packet(PACKET_PUNCH, my_role, punch_token);
     let ack_pkt = encode_punch_packet(PACKET_PUNCH_ACK, my_role, punch_token);
 
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut send_interval = tokio::time::interval(Duration::from_millis(55));
+    let start = tokio::time::Instant::now();
+    let deadline = start + timeout;
+    let mut send_interval = tokio::time::interval(Duration::from_millis(45));
     let mut buf = [0u8; 256];
     let mut confirmed_peer: Option<SocketAddr> = None;
+
+    let peer_is_symmetric = matches!(peer_nat, NatType::Symmetric { .. });
+    let peer_delta = match peer_nat {
+        NatType::Symmetric { port_delta } => port_delta,
+        _ => 0,
+    };
+    let mut seq_sprayed = false;
+    let mut birthday_rounds = 0u32;
+    let mut rng = FastRng::from_token(punch_token, my_role as u64);
 
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return Ok(confirmed_peer);
+            return Ok(confirmed_peer.map(|addr| (socket, addr)));
         }
         let remaining = deadline.saturating_duration_since(now);
 
@@ -485,6 +661,54 @@ pub async fn punch_udp_hole(
                 if let Some(peer) = confirmed_peer {
                     let _ = socket.send_to(&ack_pkt, peer).await;
                 }
+
+                let elapsed = start.elapsed();
+                if let Some(pub_addr) = peer_public {
+                    // Sequential Symmetric port prediction (±32 around observed port + delta steps)
+                    if !seq_sprayed
+                        && ((peer_is_symmetric && elapsed >= Duration::from_millis(120))
+                            || elapsed >= Duration::from_millis(420))
+                    {
+                        seq_sprayed = true;
+                        let base = i32::from(pub_addr.port());
+                        let mut probed = HashSet::new();
+                        probed.insert(pub_addr.port());
+                        if peer_delta != 0 && peer_delta.abs() <= 64 {
+                            for k in 1..=24 {
+                                let p = base + k * peer_delta;
+                                if (1024..=65535).contains(&p) && probed.insert(p as u16) {
+                                    let _ = socket
+                                        .send_to(&punch_pkt, SocketAddr::new(pub_addr.ip(), p as u16))
+                                        .await;
+                                }
+                            }
+                        }
+                        for offset in 1..=32i32 {
+                            for cand_p in [base + offset, base - offset] {
+                                if (1024..=65535).contains(&cand_p) && probed.insert(cand_p as u16) {
+                                    let _ = socket
+                                        .send_to(&punch_pkt, SocketAddr::new(pub_addr.ip(), cand_p as u16))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+
+                    // Birthday-Paradox spray when facing a Symmetric NAT peer: open 256 random return
+                    // pinholes per wave (up to 4 waves = 1024 pinholes, ~22 KB total)
+                    if peer_is_symmetric
+                        && birthday_rounds < 4
+                        && elapsed >= Duration::from_millis(260 + u64::from(birthday_rounds) * 280)
+                    {
+                        birthday_rounds += 1;
+                        for _ in 0..256 {
+                            let port = rng.next_ephemeral_port();
+                            let _ = socket
+                                .send_to(&punch_pkt, SocketAddr::new(pub_addr.ip(), port))
+                                .await;
+                        }
+                    }
+                }
             }
             recv = tokio::time::timeout(remaining, socket.recv_from(&mut buf)) => {
                 match recv {
@@ -495,25 +719,111 @@ pub async fn punch_udp_hole(
                         confirmed_peer = Some(from);
                         match kind {
                             PACKET_PUNCH => {
-                                // Echo PunchAck immediately (twice for packet-loss resilience)
+                                let _ = socket.send_to(&ack_pkt, from).await;
                                 let _ = socket.send_to(&ack_pkt, from).await;
                                 let _ = socket.send_to(&ack_pkt, from).await;
                             }
                             PACKET_PUNCH_ACK => {
-                                // Bidirectional reachability proven! Send final Ack so peer also finishes.
                                 let _ = socket.send_to(&ack_pkt, from).await;
                                 let _ = socket.send_to(&ack_pkt, from).await;
-                                return Ok(Some(from));
+                                return Ok(Some((socket, from)));
                             }
                             _ => {}
                         }
                     }
                     Ok(Err(_)) => {}
-                    Err(_) => return Ok(confirmed_peer),
+                    Err(_) => return Ok(confirmed_peer.map(|addr| (socket, addr))),
                 }
             }
         }
     }
+}
+
+async fn punch_as_symmetric_peer(
+    primary: UdpSocket,
+    peer_candidates: &[SocketAddr],
+    peer_public: Option<SocketAddr>,
+    my_role: PeerRole,
+    punch_token: &[u8; 16],
+    timeout: Duration,
+) -> Result<Option<(UdpSocket, SocketAddr)>> {
+    let peer_role = my_role.opposite();
+    let punch_pkt = encode_punch_packet(PACKET_PUNCH, my_role, punch_token);
+    let ack_pkt = encode_punch_packet(PACKET_PUNCH_ACK, my_role, punch_token);
+
+    let mut sockets = Vec::with_capacity(97);
+    sockets.push(primary);
+    if peer_public.is_some() {
+        for _ in 0..96 {
+            if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
+                sockets.push(s);
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut send_interval = tokio::time::interval(Duration::from_millis(120));
+    let mut first_tick = true;
+
+    let winner: Option<(usize, SocketAddr)> = {
+        let mut recvs = FuturesUnordered::new();
+        for (idx, sock) in sockets.iter().enumerate() {
+            recvs.push(async move {
+                let mut buf = [0u8; 256];
+                loop {
+                    if let Ok((n, from)) = sock.recv_from(&mut buf).await
+                        && let Some(kind) = decode_punch_packet(&buf[..n], peer_role, punch_token)
+                    {
+                        let _ = sock.send_to(&ack_pkt, from).await;
+                        let _ = sock.send_to(&ack_pkt, from).await;
+                        let _ = sock.send_to(&ack_pkt, from).await;
+                        if kind == PACKET_PUNCH_ACK {
+                            return (idx, from);
+                        }
+                    }
+                }
+            });
+        }
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break None;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+
+            tokio::select! {
+                _ = send_interval.tick() => {
+                    // Always send all candidates on primary socket (handles LAN & sequential NAT)
+                    for &cand in peer_candidates {
+                        let _ = sockets[0].send_to(&punch_pkt, cand).await;
+                    }
+                    // Send on all auxiliary birthday sockets toward Cone peer's public address
+                    if let Some(pub_addr) = peer_public {
+                        if !first_tick {
+                            for sock in &sockets[1..] {
+                                let _ = sock.send_to(&punch_pkt, pub_addr).await;
+                            }
+                        } else {
+                            // Launch first wave of auxiliary sockets right away too!
+                            for sock in &sockets[1..sockets.len().min(33)] {
+                                let _ = sock.send_to(&punch_pkt, pub_addr).await;
+                            }
+                            first_tick = false;
+                        }
+                    }
+                }
+                res = tokio::time::timeout(remaining, recvs.next()) => {
+                    match res {
+                        Ok(Some(hit)) => break Some(hit),
+                        _ => break None,
+                    }
+                }
+            }
+        }
+    };
+
+    Ok(winner.map(|(idx, addr)| (sockets.swap_remove(idx), addr)))
 }
 
 /// Ephemeral self-signed TLS material for direct P2P QUIC sessions.

@@ -17,7 +17,7 @@ pub struct RelayState {
     pub token: String,
     pub bin_dir: Option<PathBuf>,
     pub public_base_url: Option<String>,
-    pub udp_rendezvous_port: Option<u16>,
+    pub udp_rendezvous_ports: Vec<u16>,
     pub agents: RwLock<HashMap<String, RegisteredAgent>>,
     pub pending_tunnels: Mutex<HashMap<String, oneshot::Sender<WebSocket>>>,
 }
@@ -27,13 +27,13 @@ impl RelayState {
         token: String,
         bin_dir: Option<PathBuf>,
         public_base_url: Option<String>,
-        udp_rendezvous_port: Option<u16>,
+        udp_rendezvous_ports: Vec<u16>,
     ) -> Arc<Self> {
         Arc::new(Self {
             token,
             bin_dir,
             public_base_url,
-            udp_rendezvous_port,
+            udp_rendezvous_ports,
             agents: RwLock::new(HashMap::new()),
             pending_tunnels: Mutex::new(HashMap::new()),
         })

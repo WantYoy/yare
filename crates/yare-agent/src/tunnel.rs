@@ -11,8 +11,8 @@ use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use yare_protocol::{
-    AgentFrame, ClientFrame, E2eReceiver, E2eSender, P2pOffer, P2pSignal, PeerRole, RpcRequest,
-    RpcResponse, STREAM_KIND_PTY, STREAM_KIND_RPC, agent_respond_handshake,
+    AgentFrame, ClientFrame, E2eReceiver, E2eSender, NatType, P2pOffer, P2pSignal, PeerRole,
+    RpcRequest, RpcResponse, STREAM_KIND_PTY, STREAM_KIND_RPC, agent_respond_handshake,
     bind_and_discover_candidates, build_quic_server_config, create_quic_endpoint, decode_frame,
     derive_punch_token, encode_frame, generate_ephemeral_quic_cert, punch_udp_hole,
     random_nonce_16, read_quic_frame, write_quic_frame,
@@ -50,24 +50,27 @@ fn extract_ws_host(ws_url: &str) -> Option<String> {
     }
 }
 
-async fn resolve_relay_udp_addr(ws_url: &str, udp_port: Option<u16>) -> (Option<SocketAddr>, bool) {
+async fn resolve_relay_udp_addrs(ws_url: &str, udp_ports: &[u16]) -> (Vec<SocketAddr>, bool) {
     let host = extract_ws_host(ws_url).unwrap_or_default();
     let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
-    let Some(port) = udp_port else {
-        return (None, is_loopback);
-    };
-    if host.is_empty() {
-        return (None, is_loopback);
+    if host.is_empty() || udp_ports.is_empty() {
+        return (Vec::new(), is_loopback);
     }
-    let addr = tokio::time::timeout(
+    let ip_opt = tokio::time::timeout(
         Duration::from_millis(300),
-        tokio::net::lookup_host((host.as_str(), port)),
+        tokio::net::lookup_host((host.as_str(), udp_ports[0])),
     )
     .await
     .ok()
     .and_then(|r| r.ok())
-    .and_then(|mut it| it.find(|a| a.is_ipv4()));
-    (addr, is_loopback)
+    .and_then(|mut it| it.find(|a| a.is_ipv4()))
+    .map(|a| a.ip());
+
+    let addrs = match ip_opt {
+        Some(ip) => udp_ports.iter().map(|&p| SocketAddr::new(ip, p)).collect(),
+        None => Vec::new(),
+    };
+    (addrs, is_loopback)
 }
 
 struct DirectQuicStreams {
@@ -117,7 +120,7 @@ pub async fn handle_tunnel(
     relay_ws_base: String,
     token: String,
     session_id: String,
-    udp_rendezvous_port: Option<u16>,
+    udp_rendezvous_ports: Vec<u16>,
     default_root: String,
 ) -> Result<()> {
     let base = relay_ws_base.trim_end_matches('/');
@@ -152,27 +155,28 @@ pub async fn handle_tunnel(
 
     let (mut e2e_tx, mut e2e_rx) = session.split();
 
-    // 2. P2P Candidate Discovery + E2EE Offer Exchange
-    let (relay_udp_addr, is_loopback) =
-        resolve_relay_udp_addr(&relay_ws_base, udp_rendezvous_port).await;
+    // 2. P2P Candidate Discovery + NAT Classification + E2EE Offer Exchange
+    let (relay_udp_addrs, is_loopback) =
+        resolve_relay_udp_addrs(&relay_ws_base, &udp_rendezvous_ports).await;
     let cert_res = generate_ephemeral_quic_cert();
-    let cand_res = bind_and_discover_candidates(
+    let disc_res = bind_and_discover_candidates(
         &token,
-        relay_udp_addr,
+        &relay_udp_addrs,
         !is_loopback,
         is_loopback,
     )
     .await;
 
     let agent_nonce = random_nonce_16()?;
-    let (udp_sock_opt, candidates, cert_opt) = match (cand_res, cert_res) {
-        (Ok((sock, cands)), Ok(cert)) => (Some(sock), cands, Some(cert)),
-        _ => (None, Vec::new(), None),
+    let (udp_sock_opt, candidates, my_nat, cert_opt) = match (disc_res, cert_res) {
+        (Ok(disc), Ok(cert)) => (Some(disc.socket), disc.candidates, disc.nat_type, Some(cert)),
+        _ => (None, Vec::new(), NatType::Unknown, None),
     };
 
     let offer = P2pOffer {
         nonce: agent_nonce,
-        candidates,
+        candidates: candidates.clone(),
+        nat_type: my_nat,
         agent_cert_sha256: cert_opt.as_ref().map(|c| c.sha256),
     };
     send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &offer).await?;
@@ -186,19 +190,28 @@ pub async fn handle_tunnel(
     let client_offer: P2pOffer =
         decode_frame(&client_offer_bytes).context("invalid client P2P offer")?;
 
+    tracing::info!(
+        "session={session_id} P2P offers: agent_nat={my_nat:?} agent_cands={candidates:?} | client_nat={:?} client_cands={:?}",
+        client_offer.nat_type,
+        client_offer.candidates
+    );
+
     // 3. Attempt Simultaneous UDP Hole Punch + Direct Pinned QUIC (with automatic WS Relay fallback)
     let direct_streams = if let (Some(udp_sock), Some(cert)) = (udp_sock_opt, cert_opt)
         && !client_offer.candidates.is_empty()
     {
         let punch_token = derive_punch_token(&client_offer.nonce, &agent_nonce);
         let p2p_session_id = session_id.clone();
+        let peer_nat = client_offer.nat_type;
         let p2p_fut = async move {
-            let Some(peer_addr) = punch_udp_hole(
-                &udp_sock,
+            let Some((punched_sock, peer_addr)) = punch_udp_hole(
+                udp_sock,
                 &client_offer.candidates,
+                my_nat,
+                peer_nat,
                 PeerRole::Agent,
                 &punch_token,
-                Duration::from_millis(1600),
+                Duration::from_millis(2600),
             )
             .await?
             else {
@@ -209,7 +222,7 @@ pub async fn handle_tunnel(
             );
 
             let server_cfg = build_quic_server_config(&cert)?;
-            let endpoint = create_quic_endpoint(udp_sock, Some(server_cfg))?;
+            let endpoint = create_quic_endpoint(punched_sock, Some(server_cfg))?;
             let incoming = tokio::time::timeout(Duration::from_secs(3), endpoint.accept())
                 .await
                 .map_err(|_| anyhow!("QUIC accept timed out"))?

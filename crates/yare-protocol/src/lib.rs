@@ -11,8 +11,8 @@ pub use crypto::{
     agent_respond_handshake,
 };
 pub use p2p::{
-    EphemeralQuicCert, P2pOffer, P2pSignal, PeerRole, STREAM_KIND_PTY, STREAM_KIND_RPC,
-    bind_and_discover_candidates, build_quic_client_config, build_quic_server_config,
+    EphemeralQuicCert, NatType, P2pOffer, P2pSignal, PeerRole, STREAM_KIND_PTY, STREAM_KIND_RPC,
+    UdpDiscovery, bind_and_discover_candidates, build_quic_client_config, build_quic_server_config,
     create_quic_endpoint, decode_relay_probe_ack, decode_stun_binding_response,
     derive_punch_token, encode_relay_probe, encode_stun_binding_request,
     generate_ephemeral_quic_cert, handle_relay_udp_probe, punch_udp_hole, random_nonce_16,
@@ -145,9 +145,11 @@ mod tests {
         let cert_sha256 = cert.sha256;
 
         let agent_task = tokio::spawn(async move {
-            let peer = punch_udp_hole(
-                &agent_sock,
+            let (punched_sock, peer) = punch_udp_hole(
+                agent_sock,
                 &[client_addr],
+                NatType::Cone,
+                NatType::Cone,
                 PeerRole::Agent,
                 &punch_token,
                 std::time::Duration::from_secs(2),
@@ -158,7 +160,7 @@ mod tests {
             assert_eq!(peer, client_addr);
 
             let server_cfg = build_quic_server_config(&cert).unwrap();
-            let ep = create_quic_endpoint(agent_sock, Some(server_cfg)).unwrap();
+            let ep = create_quic_endpoint(punched_sock, Some(server_cfg)).unwrap();
             let conn = ep.accept().await.unwrap().await.unwrap();
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
             let payload = read_quic_frame(&mut recv).await.unwrap().unwrap();
@@ -170,9 +172,11 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         });
 
-        let peer = punch_udp_hole(
-            &client_sock,
+        let (punched_sock, peer) = punch_udp_hole(
+            client_sock,
             &[agent_addr],
+            NatType::Cone,
+            NatType::Cone,
             PeerRole::Client,
             &punch_token,
             std::time::Duration::from_secs(2),
@@ -183,7 +187,7 @@ mod tests {
         assert_eq!(peer, agent_addr);
 
         let client_cfg = build_quic_client_config(cert_sha256).unwrap();
-        let mut ep = create_quic_endpoint(client_sock, None).unwrap();
+        let mut ep = create_quic_endpoint(punched_sock, None).unwrap();
         ep.set_default_client_config(client_cfg);
         let conn = ep.connect(peer, "yare-agent").unwrap().await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
@@ -194,5 +198,53 @@ mod tests {
         assert_eq!(reply, b"pong-direct-quic");
 
         agent_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn symmetric_nat_swarm_punches_through_to_cone_peer() {
+        // Simulate a Symmetric NAT client whose advertised port is stale (+5 offset),
+        // punching against a Cone NAT agent via multi-socket swarm + port prediction!
+        let cone_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cone_addr = cone_sock.local_addr().unwrap();
+
+        let sym_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sym_real_port = sym_sock.local_addr().unwrap().port();
+        let stale_sym_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            sym_real_port.saturating_sub(3),
+        );
+        let punch_token = derive_punch_token(&[0xAA; 16], &[0xBB; 16]);
+
+        let cone_task = tokio::spawn(async move {
+            punch_udp_hole(
+                cone_sock,
+                &[stale_sym_addr],
+                NatType::Cone,
+                NatType::Symmetric { port_delta: 3 },
+                PeerRole::Agent,
+                &punch_token,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+            .expect("cone peer should punch through to symmetric peer")
+        });
+
+        let (sym_winner, peer_addr) = punch_udp_hole(
+            sym_sock,
+            &[cone_addr],
+            NatType::Symmetric { port_delta: 3 },
+            NatType::Cone,
+            PeerRole::Client,
+            &punch_token,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .expect("symmetric peer should punch through to cone peer");
+        assert_eq!(peer_addr, cone_addr);
+
+        let (_cone_winner, sym_observed) = cone_task.await.unwrap();
+        assert_eq!(sym_observed, sym_winner.local_addr().unwrap());
     }
 }

@@ -238,7 +238,7 @@ async fn handle_client_tunnel(state: Arc<RelayState>, machine_id: String, mut cl
     if agent_tx
         .send(RelayControlMsg::OpenTunnel {
             session_id: session_id.clone(),
-            udp_rendezvous_port: state.udp_rendezvous_port,
+            udp_rendezvous_ports: state.udp_rendezvous_ports.clone(),
         })
         .is_err()
     {
@@ -266,10 +266,10 @@ async fn handle_client_tunnel(state: Arc<RelayState>, machine_id: String, mut cl
         }
     };
 
-    // Advertise session ID & optional UDP rendezvous port to the client before E2EE binary frames
+    // Advertise session ID & UDP rendezvous ports to the client before E2EE binary frames
     let setup = ClientTunnelSetup {
         session_id: session_id.clone(),
-        udp_rendezvous_port: state.udp_rendezvous_port,
+        udp_rendezvous_ports: state.udp_rendezvous_ports.clone(),
     };
     if let Ok(json) = serde_json::to_string(&setup)
         && client_ws.send(Message::Text(json.into())).await.is_err()

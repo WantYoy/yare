@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use yare_protocol::{
     AgentFrame, ClientFrame, ClientHandshake, ClientTunnelSetup, E2eReceiver, E2eSender,
-    MachineInfo, P2pOffer, P2pSignal, PeerRole, RpcEntryKind, RpcRemoteEntry, RpcRequest,
+    MachineInfo, NatType, P2pOffer, P2pSignal, PeerRole, RpcEntryKind, RpcRemoteEntry, RpcRequest,
     RpcResponse, STREAM_KIND_PTY, STREAM_KIND_RPC, bind_and_discover_candidates,
     build_quic_client_config, create_quic_endpoint, decode_frame, derive_punch_token,
     encode_frame, punch_udp_hole, random_nonce_16, read_quic_frame, write_quic_frame,
@@ -328,23 +328,26 @@ where
     Ok(())
 }
 
-async fn resolve_relay_udp_addr(host: &str, udp_port: Option<u16>) -> (Option<SocketAddr>, bool) {
+async fn resolve_relay_udp_addrs(host: &str, udp_ports: &[u16]) -> (Vec<SocketAddr>, bool) {
     let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
-    let Some(port) = udp_port else {
-        return (None, is_loopback);
-    };
-    if host.is_empty() {
-        return (None, is_loopback);
+    if host.is_empty() || udp_ports.is_empty() {
+        return (Vec::new(), is_loopback);
     }
-    let addr = tokio::time::timeout(
+    let ip_opt = tokio::time::timeout(
         Duration::from_millis(300),
-        tokio::net::lookup_host((host, port)),
+        tokio::net::lookup_host((host, udp_ports[0])),
     )
     .await
     .ok()
     .and_then(|r| r.ok())
-    .and_then(|mut it| it.find(|a| a.is_ipv4()));
-    (addr, is_loopback)
+    .and_then(|mut it| it.find(|a| a.is_ipv4()))
+    .map(|a| a.ip());
+
+    let addrs = match ip_opt {
+        Some(ip) => udp_ports.iter().map(|&p| SocketAddr::new(ip, p)).collect(),
+        None => Vec::new(),
+    };
+    (addrs, is_loopback)
 }
 
 async fn dispatch_agent_frame(
@@ -567,24 +570,25 @@ impl RelayBackend {
             .map(|p| (p.host, p.port))
             .unwrap_or_else(|_| (relay_url.to_string(), 80));
 
-        // 2. P2P Candidate Discovery + E2EE Offer Exchange
+        // 2. P2P Candidate Discovery + NAT Classification + E2EE Offer Exchange
         let client_nonce = random_nonce_16()?;
-        let (udp_sock_opt, candidates) = if enable_p2p {
-            let (relay_udp_addr, is_loopback) =
-                resolve_relay_udp_addr(&parsed_host.0, setup.udp_rendezvous_port).await;
-            match bind_and_discover_candidates(token, relay_udp_addr, !is_loopback, is_loopback)
+        let (udp_sock_opt, candidates, my_nat) = if enable_p2p {
+            let (relay_udp_addrs, is_loopback) =
+                resolve_relay_udp_addrs(&parsed_host.0, &setup.udp_rendezvous_ports).await;
+            match bind_and_discover_candidates(token, &relay_udp_addrs, !is_loopback, is_loopback)
                 .await
             {
-                Ok((sock, cands)) => (Some(sock), cands),
-                Err(_) => (None, Vec::new()),
+                Ok(disc) => (Some(disc.socket), disc.candidates, disc.nat_type),
+                Err(_) => (None, Vec::new(), NatType::Unknown),
             }
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), NatType::Unknown)
         };
 
         let client_offer = P2pOffer {
             nonce: client_nonce,
-            candidates,
+            candidates: candidates.clone(),
+            nat_type: my_nat,
             agent_cert_sha256: None,
         };
         send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &client_offer).await?;
@@ -598,6 +602,13 @@ impl RelayBackend {
         let agent_offer: P2pOffer =
             decode_frame(&agent_offer_bytes).context("invalid agent P2P offer")?;
 
+        tracing::info!(
+            "P2P offers for `{}`: client_nat={my_nat:?} client_cands={candidates:?} | agent_nat={:?} agent_cands={:?}",
+            machine.name,
+            agent_offer.nat_type,
+            agent_offer.candidates
+        );
+
         // 3. Attempt Simultaneous UDP Hole Punch + Direct Pinned QUIC (fallback to E2EE WS seamlessly)
         let direct_quic = if enable_p2p
             && let (Some(udp_sock), Some(agent_cert_sha256)) =
@@ -605,13 +616,16 @@ impl RelayBackend {
             && !agent_offer.candidates.is_empty()
         {
             let punch_token = derive_punch_token(&client_nonce, &agent_offer.nonce);
+            let peer_nat = agent_offer.nat_type;
             let p2p_fut = async move {
-                let Some(peer_addr) = punch_udp_hole(
-                    &udp_sock,
+                let Some((punched_sock, peer_addr)) = punch_udp_hole(
+                    udp_sock,
                     &agent_offer.candidates,
+                    my_nat,
+                    peer_nat,
                     PeerRole::Client,
                     &punch_token,
-                    Duration::from_millis(1600),
+                    Duration::from_millis(2600),
                 )
                 .await?
                 else {
@@ -621,7 +635,7 @@ impl RelayBackend {
                 tokio::time::sleep(Duration::from_millis(25)).await;
 
                 let client_cfg = build_quic_client_config(agent_cert_sha256)?;
-                let mut endpoint = create_quic_endpoint(udp_sock, None)?;
+                let mut endpoint = create_quic_endpoint(punched_sock, None)?;
                 endpoint.set_default_client_config(client_cfg);
 
                 let connecting = endpoint

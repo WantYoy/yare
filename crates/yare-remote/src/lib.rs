@@ -504,13 +504,14 @@ Host prod-api !prod-bad
         std::fs::create_dir_all(&work_dir).unwrap();
         std::fs::write(work_dir.join("notes.txt"), "hello through relay\n").unwrap();
 
-        // 1. Start in-process yare-relay + UDP rendezvous server for P2P QUIC hole punching
-        let (udp_port, udp_task) =
-            yare_relay::spawn_udp_rendezvous("127.0.0.1:0".parse().unwrap(), token.to_string())
-                .await
-                .unwrap();
-        let relay_state =
-            yare_relay::RelayState::new(token.to_string(), None, None, Some(udp_port));
+        // 1. Start in-process yare-relay + dual-port UDP rendezvous server for P2P QUIC hole punching
+        let (udp_ports, udp_tasks) = yare_relay::spawn_dual_udp_rendezvous(
+            "127.0.0.1:0".parse().unwrap(),
+            token.to_string(),
+        )
+        .await
+        .unwrap();
+        let relay_state = yare_relay::RelayState::new(token.to_string(), None, None, udp_ports);
         let app = yare_relay::build_router(relay_state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -675,7 +676,9 @@ Host prod-api !prod-bad
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
         relay_task.abort();
-        udp_task.abort();
+        for t in udp_tasks {
+            t.abort();
+        }
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 

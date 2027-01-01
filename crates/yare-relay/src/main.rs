@@ -4,26 +4,22 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::net::TcpListener;
-use yare_relay::{RelayState, build_router, spawn_udp_rendezvous};
+use yare_relay::{RelayState, build_router, spawn_dual_udp_rendezvous};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "yare-relay",
     version,
-    about = "yare signaling, UDP rendezvous, and WebSocket fallback relay for NAT cloud computers"
+    about = "yare signaling, dual-port UDP rendezvous, and WebSocket fallback relay for NAT cloud computers"
 )]
 struct Args {
     /// HTTP/WebSocket listen address (bind to 127.0.0.1:7443 when behind Nginx)
     #[arg(long, env = "YARE_RELAY_LISTEN", default_value = "127.0.0.1:7443")]
     listen: SocketAddr,
 
-    /// Optional UDP rendezvous address for P2P NAT hole punching (e.g. 0.0.0.0:7444)
+    /// Primary UDP rendezvous address (automatically binds port & port+1 for Cone/Symmetric NAT detection)
     #[arg(long, env = "YARE_RELAY_UDP_LISTEN", default_value = "0.0.0.0:7444")]
     udp_listen: Option<SocketAddr>,
-
-    /// Optional public UDP port override advertised to peers (defaults to bound --udp-listen port)
-    #[arg(long, env = "YARE_RELAY_UDP_PUBLIC_PORT")]
-    udp_public_port: Option<u16>,
 
     /// Shared secret token authenticating agents and yare clients
     #[arg(long, env = "YARE_RELAY_TOKEN")]
@@ -52,17 +48,18 @@ async fn main() -> Result<()> {
         anyhow::bail!("YARE_RELAY_TOKEN must be at least 12 characters long");
     }
 
-    let mut advertised_udp_port = None;
-    let mut _udp_task = None;
+    let mut advertised_udp_ports = Vec::new();
+    let mut _udp_tasks = Vec::new();
     if let Some(udp_addr) = args.udp_listen {
-        match spawn_udp_rendezvous(udp_addr, args.token.clone()).await {
-            Ok((bound_port, handle)) => {
-                let pub_port = args.udp_public_port.unwrap_or(bound_port);
-                advertised_udp_port = Some(pub_port);
-                _udp_task = Some(handle);
+        match spawn_dual_udp_rendezvous(udp_addr, args.token.clone()).await {
+            Ok((ports, handles)) => {
                 tracing::info!(
-                    "yare-relay UDP P2P rendezvous listening on {udp_addr} (advertised port {pub_port})"
+                    "yare-relay UDP P2P rendezvous listening on {} ports {:?}",
+                    udp_addr.ip(),
+                    ports
                 );
+                advertised_udp_ports = ports;
+                _udp_tasks = handles;
             }
             Err(err) => {
                 tracing::warn!(
@@ -76,7 +73,7 @@ async fn main() -> Result<()> {
         args.token,
         args.bin_dir,
         args.public_url,
-        advertised_udp_port,
+        advertised_udp_ports,
     );
     let app = build_router(state);
 
