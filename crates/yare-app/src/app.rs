@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,10 +11,10 @@ use sweeteditor::{
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use yare_lsp::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspEvent, LspLanguageGroup, LspSeverity,
-    LspTextEdit, LspTransport, lsp_language_id, path_to_uri, resolve_local_server,
-    resolve_remote_server, uri_to_path,
+    LspClient, LspCompletionItem, LspDiagnostic, LspEvent, LspSeverity, LspTextEdit, LspTransport,
+    path_to_uri, uri_to_path,
 };
+use yare_plugin::{PluginRegistry, ResolvedLspPlugin, remove_plugin_at, save_plugin_manifest};
 use yare_remote::{
     ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
     PtyEvent, RelayBackend, RemoteBackend, RemoteEntry, SshBackend, YareConfig,
@@ -28,13 +28,14 @@ use crate::local_fs;
 use crate::state::{
     AppEvent, BottomPanelTab, CompletionPopupState, ConnectModalState, DialogKind, EditorTab,
     ExplorerMode, FileTreeState, FindBarState, HoverPopupState, LspKey, LspScope, LspServerSlot,
-    MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, QuickRunState, TabSource, TerminalTab,
-    ToastMessage, UnsavedClosePrompt,
+    MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState, QuickRunState,
+    SidebarView, TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
 use crate::ui::editor_view::{EguiTextMeasurer, extract_identifier_prefix, show_editor_view};
 use crate::ui::file_tree::{FileTreeAction, show_file_tree};
+use crate::ui::plugins_panel::{PluginsPanelAction, show_plugins_panel};
 use crate::ui::problems_panel::{ProblemEntry, show_problems_panel};
 use crate::ui::quick_run::{QuickRunAction, show_quick_run_modal};
 use crate::ui::tab_bar::{TabBarAction, show_tab_bar};
@@ -65,6 +66,7 @@ pub struct YareApp {
     next_terminal_id: u64,
 
     sidebar_visible: bool,
+    sidebar_view: SidebarView,
     terminal_visible: bool,
     bottom_panel_tab: BottomPanelTab,
     settings_open: bool,
@@ -75,7 +77,10 @@ pub struct YareApp {
     unsaved_prompt: Option<UnsavedClosePrompt>,
     toast: Option<ToastMessage>,
 
-    // Universal Local & Remote LSP state
+    // Plugin registry & plugin-driven Local/Remote LSP state (zero built-in probing)
+    plugins_dir: Option<PathBuf>,
+    plugins: PluginRegistry,
+    plugin_form: PluginFormState,
     lsp_servers: HashMap<LspKey, LspServerSlot>,
     workspace_diagnostics: HashMap<(LspScope, String), Vec<LspDiagnostic>>,
     completion: CompletionPopupState,
@@ -103,6 +108,9 @@ impl YareApp {
 
         let config = load_config();
         let ssh_config_hosts = load_ssh_config_hosts();
+        let plugins_dir = PluginRegistry::user_plugins_dir().ok();
+        let disabled_set: HashSet<String> = config.disabled_plugins.iter().cloned().collect();
+        let plugins = PluginRegistry::discover(plugins_dir.as_deref(), &[], &disabled_set);
 
         let mut connect_modal = ConnectModalState::default();
         if let Some(first) = config.hosts.first().or_else(|| ssh_config_hosts.first()) {
@@ -139,6 +147,7 @@ impl YareApp {
             active_terminal: None,
             next_terminal_id: 1,
             sidebar_visible: true,
+            sidebar_view: SidebarView::Explorer,
             // Collapse bottom panel by default until user opens it, gets diagnostics, or connects remotely
             terminal_visible: false,
             bottom_panel_tab: BottomPanelTab::Terminal,
@@ -149,6 +158,9 @@ impl YareApp {
             path_prompt: None,
             unsaved_prompt: None,
             toast: None,
+            plugins_dir,
+            plugins,
+            plugin_form: PluginFormState::default(),
             lsp_servers: HashMap::new(),
             workspace_diagnostics: HashMap::new(),
             completion: CompletionPopupState::default(),
@@ -241,6 +253,8 @@ impl YareApp {
                 self.local_tree.children.insert(dir_str.clone(), entries);
                 self.explorer_mode = ExplorerMode::Local;
                 self.sidebar_visible = true;
+                self.sidebar_view = SidebarView::Explorer;
+                self.reload_plugins();
                 self.show_toast(format!("Opened folder {dir_str}"), false);
             }
             Err(err) => {
@@ -955,7 +969,7 @@ impl YareApp {
                 }
                 AppEvent::TerminalOutput { id, bytes } => {
                     if let Some(term) = self.terminals.iter_mut().find(|t| t.id == id) {
-                        term.parser.process(&bytes);
+                        term.process_bytes(&bytes);
                     }
                 }
                 AppEvent::TerminalExited { id, exit_code } => {
@@ -972,6 +986,11 @@ impl YareApp {
                     client,
                     server_name,
                 } => {
+                    let scope_label = if key.0 == LspScope::Remote {
+                        "Remote"
+                    } else {
+                        "Local"
+                    };
                     self.lsp_servers.insert(
                         key,
                         LspServerSlot::Ready {
@@ -979,27 +998,21 @@ impl YareApp {
                             server_name: server_name.clone(),
                         },
                     );
-                    let scope_label = if key.0 == LspScope::Remote {
-                        "Remote"
-                    } else {
-                        "Local"
-                    };
                     self.show_toast(format!("{scope_label} LSP ready: {server_name}"), false);
                 }
-                AppEvent::LspServerUnavailable { key, install_hint } => {
-                    self.lsp_servers
-                        .insert(key, LspServerSlot::Unavailable { install_hint });
-                }
                 AppEvent::LspServerFailed { key, error } => {
+                    let plugin_id = key.1.clone();
                     self.lsp_servers
                         .insert(key, LspServerSlot::Failed(error.clone()));
-                    self.show_toast(format!("LSP failed ({}): {error}", key.1.config_key()), true);
+                    self.show_toast(format!("LSP failed ({plugin_id}): {error}"), true);
                 }
                 AppEvent::LspServerExited { key } => {
                     self.lsp_servers.remove(&key);
-                    for tab in &mut self.tabs {
-                        if tab_lsp_key(tab).map(|(k, _, _)| k) == Some(key) {
-                            tab.lsp_opened = false;
+                    for i in 0..self.tabs.len() {
+                        if self.tab_lsp_binding(&self.tabs[i]).map(|(k, _, _)| k)
+                            == Some(key.clone())
+                        {
+                            self.tabs[i].lsp_opened = false;
                         }
                     }
                 }
@@ -1231,22 +1244,143 @@ impl YareApp {
         }
     }
 
+    // --- Plugin Registry & Plugin-Driven LSP Orchestration ---
+
+    fn reload_plugins(&mut self) {
+        let disabled: HashSet<String> = self.config.disabled_plugins.iter().cloned().collect();
+        let mut ws_dirs = Vec::new();
+        if !self.local_tree.root_dir.is_empty() {
+            ws_dirs.push(
+                PathBuf::from(&self.local_tree.root_dir)
+                    .join(".yare")
+                    .join("plugins"),
+            );
+        }
+        self.plugins = PluginRegistry::discover(self.plugins_dir.as_deref(), &ws_dirs, &disabled);
+
+        // Shut down any running LSP servers whose owning plugin was disabled or uninstalled
+        let stale_keys: Vec<LspKey> = self
+            .lsp_servers
+            .keys()
+            .filter(|(_, plugin_id)| {
+                !self
+                    .plugins
+                    .get_plugin(plugin_id)
+                    .is_some_and(|p| p.enabled && p.manifest.lsp.is_some())
+            })
+            .cloned()
+            .collect();
+        for key in stale_keys {
+            if let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.remove(&key) {
+                self.rt.spawn(async move {
+                    client.shutdown().await;
+                });
+            }
+        }
+
+        // Clear diagnostics on tabs that no longer have an enabled plugin; launch newly matched ones
+        for i in 0..self.tabs.len() {
+            if self.tab_lsp_binding(&self.tabs[i]).is_none() {
+                self.tabs[i].lsp_opened = false;
+                if !self.tabs[i].diagnostics.is_empty() {
+                    self.tabs[i].diagnostics.clear();
+                    apply_diagnostics_to_tab(&mut self.tabs[i]);
+                }
+            } else {
+                self.ensure_lsp_for_tab(i);
+            }
+        }
+    }
+
+    fn handle_plugins_panel_action(&mut self, action: PluginsPanelAction) {
+        match action {
+            PluginsPanelAction::Reload => {
+                self.reload_plugins();
+                self.show_toast(
+                    format!("Reloaded {} plugin(s)", self.plugins.plugins().len()),
+                    false,
+                );
+            }
+            PluginsPanelAction::ToggleEnabled { id, enabled } => {
+                if enabled {
+                    self.config.disabled_plugins.retain(|d| d != &id);
+                } else if !self.config.disabled_plugins.contains(&id) {
+                    self.config.disabled_plugins.push(id.clone());
+                }
+                let _ = save_config(&self.config);
+                self.reload_plugins();
+                let verb = if enabled { "Enabled" } else { "Disabled" };
+                self.show_toast(format!("{verb} plugin `{id}`"), false);
+            }
+            PluginsPanelAction::RemovePlugin { id, manifest_path } => {
+                match remove_plugin_at(&manifest_path) {
+                    Ok(()) => {
+                        self.config.disabled_plugins.retain(|d| d != &id);
+                        let _ = save_config(&self.config);
+                        self.reload_plugins();
+                        self.show_toast(format!("Removed plugin `{id}`"), false);
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("Failed to remove plugin: {err:#}"), true);
+                    }
+                }
+            }
+            PluginsPanelAction::CreatePlugin(manifest) => {
+                let Some(dir) = self.plugins_dir.clone() else {
+                    self.plugin_form.error =
+                        Some("Unable to resolve platform plugins directory.".to_string());
+                    return;
+                };
+                match save_plugin_manifest(&dir, &manifest) {
+                    Ok(_) => {
+                        self.config.disabled_plugins.retain(|d| d != &manifest.id);
+                        let _ = save_config(&self.config);
+                        self.plugin_form = PluginFormState::default();
+                        self.reload_plugins();
+                        self.show_toast(format!("Installed plugin `{}`", manifest.name), false);
+                    }
+                    Err(err) => {
+                        self.plugin_form.error = Some(format!("{err:#}"));
+                    }
+                }
+            }
+            PluginsPanelAction::OpenPluginsFolder => {
+                if let Some(dir) = self.plugins_dir.clone() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    open_directory_in_os(&dir);
+                    self.show_toast(format!("Plugins folder: {}", dir.display()), false);
+                }
+            }
+        }
+    }
+
+    fn tab_lsp_binding(&self, tab: &EditorTab) -> Option<(LspKey, String, ResolvedLspPlugin)> {
+        let uri = tab.lsp_uri.clone()?;
+        let plugin = self.plugins.resolve_lsp_for_path(&tab.path)?;
+        let scope = if tab.source.is_remote() {
+            LspScope::Remote
+        } else {
+            LspScope::Local
+        };
+        Some(((scope, plugin.plugin_id.clone()), uri, plugin))
+    }
+
     fn ensure_lsp_for_tab(&mut self, tab_idx: usize) {
         let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
-        let Some((key, _, _)) = tab_lsp_key(tab) else {
+        let Some((key, _, plugin)) = self.tab_lsp_binding(tab) else {
             return;
         };
         if self.lsp_servers.contains_key(&key) {
             return;
         }
         let root_dir = self.workspace_root_for_tab(tab);
-        self.start_lsp_server(key, root_dir);
+        self.start_lsp_server(key, plugin, root_dir);
     }
 
-    fn start_lsp_server(&mut self, key: LspKey, root_dir: String) {
-        let (scope, group) = key;
+    fn start_lsp_server(&mut self, key: LspKey, plugin: ResolvedLspPlugin, root_dir: String) {
+        let scope = key.0;
         let backend_opt = if scope == LspScope::Remote {
             match self.backend.clone() {
                 Some(b) => Some(b),
@@ -1257,41 +1391,21 @@ impl YareApp {
         };
 
         self.lsp_servers.insert(
-            key,
+            key.clone(),
             LspServerSlot::Starting {
-                command_hint: group.config_key().to_string(),
+                plugin_name: plugin.plugin_name.clone(),
             },
         );
 
-        let overrides = self.config.lsp_servers.clone();
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
         let root_uri = path_to_uri(&root_dir, scope == LspScope::Remote);
+        let command = plugin.command;
+        let server_name = plugin.plugin_name;
+        let init_opts = plugin.initialization_options;
+        let extra_triggers = plugin.trigger_characters;
 
         self.rt.spawn(async move {
-            let resolved_cmd = match (&backend_opt, scope) {
-                (Some(backend), LspScope::Remote) => {
-                    resolve_remote_server(backend, group, &overrides, Some(&root_dir)).await
-                }
-                (_, LspScope::Local) => resolve_local_server(group, &overrides).await,
-                _ => None,
-            };
-
-            let Some(command) = resolved_cmd else {
-                let _ = tx.send(AppEvent::LspServerUnavailable {
-                    key,
-                    install_hint: group.install_hint().to_string(),
-                });
-                ctx.request_repaint();
-                return;
-            };
-
-            let server_name = command
-                .split_whitespace()
-                .next()
-                .unwrap_or(&command)
-                .to_string();
-
             let transport_res = match (&backend_opt, scope) {
                 (Some(backend), LspScope::Remote) => {
                     LspTransport::spawn_remote(backend, &command, Some(&root_dir)).await
@@ -1305,7 +1419,7 @@ impl YareApp {
                 Err(err) => {
                     let _ = tx.send(AppEvent::LspServerFailed {
                         key,
-                        error: format!("{err:#}"),
+                        error: format!("failed to launch `{command}`: {err:#}"),
                     });
                     ctx.request_repaint();
                     return;
@@ -1316,6 +1430,7 @@ impl YareApp {
             let tx_bridge = tx.clone();
             let ctx_bridge = ctx.clone();
             let server_name_log = server_name.clone();
+            let exited_key = key.clone();
             tokio::spawn(async move {
                 while let Some(ev) = lsp_ev_rx.recv().await {
                     match ev {
@@ -1328,7 +1443,9 @@ impl YareApp {
                             ctx_bridge.request_repaint();
                         }
                         LspEvent::Exited(_) => {
-                            let _ = tx_bridge.send(AppEvent::LspServerExited { key });
+                            let _ = tx_bridge.send(AppEvent::LspServerExited {
+                                key: exited_key.clone(),
+                            });
                             ctx_bridge.request_repaint();
                             break;
                         }
@@ -1339,7 +1456,16 @@ impl YareApp {
                 }
             });
 
-            match LspClient::start(transport, &root_uri, server_name.clone(), lsp_ev_tx).await {
+            match LspClient::start(
+                transport,
+                &root_uri,
+                server_name.clone(),
+                init_opts,
+                extra_triggers,
+                lsp_ev_tx,
+            )
+            .await
+            {
                 Ok(client) => {
                     let _ = tx.send(AppEvent::LspServerReady {
                         key,
@@ -1359,7 +1485,7 @@ impl YareApp {
     }
 
     fn ready_lsp_client(&self, tab: &EditorTab) -> Option<(LspKey, String, Arc<LspClient>)> {
-        let (key, uri, _) = tab_lsp_key(tab)?;
+        let (key, uri, _) = self.tab_lsp_binding(tab)?;
         if let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.get(&key) {
             Some((key, uri, Arc::clone(client)))
         } else {
@@ -1368,18 +1494,21 @@ impl YareApp {
     }
 
     fn sync_tabs_to_lsp(&mut self) {
-        for tab in &mut self.tabs {
-            let Some((key, uri, lang)) = tab_lsp_key(tab) else {
+        let mut need_repaint = false;
+        for i in 0..self.tabs.len() {
+            let Some((key, uri, plugin)) = self.tab_lsp_binding(&self.tabs[i]) else {
                 continue;
             };
             let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.get(&key) else {
                 continue;
             };
+            let client = Arc::clone(client);
+            let tab = &mut self.tabs[i];
             if !tab.lsp_opened {
                 if let Some(doc) = tab.editor.document() {
                     let text = doc.text_utf8();
                     if client
-                        .did_open(&uri, lsp_language_id(lang), tab.lsp_version, &text)
+                        .did_open(&uri, &plugin.language_id, tab.lsp_version, &text)
                         .is_ok()
                     {
                         tab.lsp_opened = true;
@@ -1392,8 +1521,7 @@ impl YareApp {
                     .map(|t| t.elapsed() >= Duration::from_millis(180))
                     .unwrap_or(true);
                 if !ready {
-                    self.egui_ctx
-                        .request_repaint_after(Duration::from_millis(190));
+                    need_repaint = true;
                     continue;
                 }
                 if let Some(doc) = tab.editor.document() {
@@ -1404,22 +1532,29 @@ impl YareApp {
                 }
             }
         }
+        if need_repaint {
+            self.egui_ctx
+                .request_repaint_after(Duration::from_millis(190));
+        }
     }
 
     fn flush_tab_lsp_sync(&mut self, tab_idx: usize) {
-        let Some(tab) = self.tabs.get_mut(tab_idx) else {
-            return;
-        };
-        let Some((key, uri, lang)) = tab_lsp_key(tab) else {
+        let Some((key, uri, plugin)) = self
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| self.tab_lsp_binding(t))
+        else {
             return;
         };
         let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.get(&key) else {
             return;
         };
+        let client = Arc::clone(client);
+        let tab = &mut self.tabs[tab_idx];
         if let Some(doc) = tab.editor.document() {
             let text = doc.text_utf8();
             if !tab.lsp_opened {
-                let _ = client.did_open(&uri, lsp_language_id(lang), tab.lsp_version, &text);
+                let _ = client.did_open(&uri, &plugin.language_id, tab.lsp_version, &text);
                 tab.lsp_opened = true;
                 tab.lsp_dirty_sync = false;
             } else if tab.lsp_dirty_sync {
@@ -1458,8 +1593,8 @@ impl YareApp {
         let keys: Vec<LspKey> = self
             .lsp_servers
             .keys()
-            .copied()
             .filter(|(s, _)| *s == scope)
+            .cloned()
             .collect();
         for key in keys {
             if let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.remove(&key) {
@@ -1966,6 +2101,7 @@ impl YareApp {
             ctrl_s,
             ctrl_shift_s,
             ctrl_w,
+            ctrl_shift_x,
             alt_z,
         ) = ctx.input(|i| {
             let ctrl = i.modifiers.ctrl || i.modifiers.command;
@@ -1983,6 +2119,7 @@ impl YareApp {
                 ctrl && !shift && i.key_pressed(Key::S),
                 ctrl && shift && i.key_pressed(Key::S),
                 ctrl && !shift && i.key_pressed(Key::W),
+                ctrl && shift && i.key_pressed(Key::X),
                 alt && !ctrl && i.key_pressed(Key::Z),
             )
         });
@@ -2019,6 +2156,14 @@ impl YareApp {
             && let Some(idx) = self.active_tab
         {
             self.request_close_tab(idx);
+        }
+        if ctrl_shift_x {
+            if self.sidebar_visible && self.sidebar_view == SidebarView::Plugins {
+                self.sidebar_visible = false;
+            } else {
+                self.sidebar_visible = true;
+                self.sidebar_view = SidebarView::Plugins;
+            }
         }
         if alt_z {
             self.toggle_word_wrap();
@@ -2338,33 +2483,28 @@ impl YareApp {
                             .color(theme::TEXT_PRIMARY),
                     );
 
-                    // Live LSP status indicator for the active tab's language
-                    if let Some((lsp_key, _, _)) = tab_lsp_key(tab) {
+                    // Live plugin-backed LSP status indicator (only displayed if an enabled plugin owns this file)
+                    if let Some((lsp_key, _, plugin)) = self.tab_lsp_binding(tab) {
                         let (lsp_label, lsp_color, lsp_tip) = match self.lsp_servers.get(&lsp_key) {
                             Some(LspServerSlot::Ready { server_name, .. }) => (
                                 format!("LSP: {server_name}"),
                                 theme::ACCENT_GREEN,
-                                "Language Server active (click to restart)".to_string(),
+                                format!("Plugin `{}` active (click to restart)", plugin.plugin_id),
                             ),
-                            Some(LspServerSlot::Starting { command_hint }) => (
-                                format!("LSP: starting ({command_hint})..."),
+                            Some(LspServerSlot::Starting { plugin_name }) => (
+                                format!("LSP: starting ({plugin_name})..."),
                                 theme::ACCENT_AMBER,
-                                "Starting language server...".to_string(),
-                            ),
-                            Some(LspServerSlot::Unavailable { install_hint }) => (
-                                "LSP: not installed".to_string(),
-                                theme::TEXT_MUTED,
-                                format!("Install on host: {install_hint}\n(Click to re-probe)"),
+                                format!("Starting `{}`...", plugin.command),
                             ),
                             Some(LspServerSlot::Failed(err)) => (
-                                "LSP: error".to_string(),
+                                format!("LSP: {} error", plugin.plugin_name),
                                 theme::ACCENT_RED,
                                 format!("{err}\n(Click to retry)"),
                             ),
                             None => (
-                                "LSP: idle".to_string(),
+                                format!("LSP: {}", plugin.plugin_name),
                                 theme::TEXT_MUTED,
-                                "Click to start language server".to_string(),
+                                format!("Click to start `{}`", plugin.command),
                             ),
                         };
                         if ui
@@ -2387,7 +2527,7 @@ impl YareApp {
                             } else {
                                 self.lsp_servers.remove(&lsp_key);
                             }
-                            self.start_lsp_server(lsp_key, root);
+                            self.start_lsp_server(lsp_key, plugin, root);
                         }
                     }
 
@@ -2585,6 +2725,7 @@ impl eframe::App for YareApp {
                 if let Some(act) = show_activity_bar(
                     ui,
                     self.sidebar_visible,
+                    self.sidebar_view,
                     self.find_bar.open,
                     self.connection_info.is_some(),
                     self.connect_modal.connecting,
@@ -2593,7 +2734,20 @@ impl eframe::App for YareApp {
                 ) {
                     match act {
                         ActivityBarAction::ToggleExplorer => {
-                            self.sidebar_visible = !self.sidebar_visible;
+                            if self.sidebar_visible && self.sidebar_view == SidebarView::Explorer {
+                                self.sidebar_visible = false;
+                            } else {
+                                self.sidebar_visible = true;
+                                self.sidebar_view = SidebarView::Explorer;
+                            }
+                        }
+                        ActivityBarAction::TogglePlugins => {
+                            if self.sidebar_visible && self.sidebar_view == SidebarView::Plugins {
+                                self.sidebar_visible = false;
+                            } else {
+                                self.sidebar_visible = true;
+                                self.sidebar_view = SidebarView::Plugins;
+                            }
                         }
                         ActivityBarAction::OpenSearch => {
                             if self.active_tab.is_some() {
@@ -2628,7 +2782,7 @@ impl eframe::App for YareApp {
                 }
             });
 
-        // 4. Primary Side Bar: Local & Remote File Explorer
+        // 4. Primary Side Bar: Local/Remote File Explorer OR Extensions/Plugins
         if self.sidebar_visible {
             egui::Panel::left("yare_file_explorer")
                 .resizable(true)
@@ -2640,27 +2794,39 @@ impl eframe::App for YareApp {
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
                 )
-                .show(ui, |ui| {
-                    let mode = self.explorer_mode;
-                    let remote_connected = self.connection_info.is_some();
-                    let remote_label = self
-                        .connection_info
-                        .as_ref()
-                        .map(|i| i.label.clone());
-                    let has_local_root = !self.local_tree.root_dir.is_empty();
-                    let active_tree = match mode {
-                        ExplorerMode::Local => &mut self.local_tree,
-                        ExplorerMode::Remote => &mut self.remote_tree,
-                    };
-                    if let Some(act) = show_file_tree(
-                        ui,
-                        active_tree,
-                        mode,
-                        remote_connected,
-                        remote_label.as_deref(),
-                        has_local_root,
-                    ) {
-                        self.handle_file_tree_action(act);
+                .show(ui, |ui| match self.sidebar_view {
+                    SidebarView::Explorer => {
+                        let mode = self.explorer_mode;
+                        let remote_connected = self.connection_info.is_some();
+                        let remote_label = self
+                            .connection_info
+                            .as_ref()
+                            .map(|i| i.label.clone());
+                        let has_local_root = !self.local_tree.root_dir.is_empty();
+                        let active_tree = match mode {
+                            ExplorerMode::Local => &mut self.local_tree,
+                            ExplorerMode::Remote => &mut self.remote_tree,
+                        };
+                        if let Some(act) = show_file_tree(
+                            ui,
+                            active_tree,
+                            mode,
+                            remote_connected,
+                            remote_label.as_deref(),
+                            has_local_root,
+                        ) {
+                            self.handle_file_tree_action(act);
+                        }
+                    }
+                    SidebarView::Plugins => {
+                        if let Some(act) = show_plugins_panel(
+                            ui,
+                            &self.plugins,
+                            self.plugins_dir.as_deref(),
+                            &mut self.plugin_form,
+                        ) {
+                            self.handle_plugins_panel_action(act);
+                        }
                     }
                 });
         }
@@ -3151,15 +3317,19 @@ fn panel_tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
     resp.clicked()
 }
 
-fn tab_lsp_key(tab: &EditorTab) -> Option<(LspKey, String, LanguageId)> {
-    let lang = tab.language?;
-    let uri = tab.lsp_uri.clone()?;
-    let scope = if tab.source.is_remote() {
-        LspScope::Remote
-    } else {
-        LspScope::Local
-    };
-    Some(((scope, LspLanguageGroup::from_language(lang)), uri, lang))
+fn open_directory_in_os(dir: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 fn paths_equivalent(a: &str, b: &str, is_remote: bool) -> bool {

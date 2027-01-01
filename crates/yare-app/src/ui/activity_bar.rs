@@ -1,10 +1,12 @@
 use egui::{Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
+use crate::state::SidebarView;
 use crate::ui::theme;
 
 pub enum ActivityBarAction {
     ToggleExplorer,
     OpenSearch,
+    TogglePlugins,
     OpenRemoteModal,
     OpenQuickRun,
     ToggleTerminal,
@@ -15,6 +17,7 @@ pub enum ActivityBarAction {
 pub fn show_activity_bar(
     ui: &mut egui::Ui,
     sidebar_visible: bool,
+    sidebar_view: SidebarView,
     find_open: bool,
     remote_connected: bool,
     remote_connecting: bool,
@@ -29,7 +32,7 @@ pub fn show_activity_bar(
 
         if activity_icon_button(
             ui,
-            sidebar_visible,
+            sidebar_visible && sidebar_view == SidebarView::Explorer,
             "Explorer (Ctrl+B)",
             None,
             draw_explorer_icon,
@@ -45,6 +48,16 @@ pub fn show_activity_bar(
             draw_search_icon,
         ) {
             action = Some(ActivityBarAction::OpenSearch);
+        }
+
+        if activity_icon_button(
+            ui,
+            sidebar_visible && sidebar_view == SidebarView::Plugins,
+            "Extensions & LSP Plugins (Ctrl+Shift+X)",
+            None,
+            draw_extensions_icon,
+        ) {
+            action = Some(ActivityBarAction::TogglePlugins);
         }
 
         let remote_badge = if remote_connected {
@@ -244,6 +257,43 @@ fn draw_terminal_icon(painter: &egui::Painter, r: Rect, color: Color32) {
             Pos2::new(box_rect.max.x - 4.0, cy + 3.0),
         ],
         stroke,
+    );
+}
+
+fn draw_extensions_icon(painter: &egui::Painter, r: Rect, color: Color32) {
+    // Classic VS Code 4-blocks Extensions icon (3 aligned squares + 1 offset top-right square)
+    let stroke = Stroke::new(1.4, color);
+    let s = 6.5;
+    let gap = 2.0;
+    let x0 = r.min.x + 2.0;
+    let y0 = r.min.y + 3.5;
+    // Bottom-left
+    painter.rect_stroke(
+        Rect::from_min_size(Pos2::new(x0, y0 + s + gap), Vec2::splat(s)),
+        1.0,
+        stroke,
+        StrokeKind::Inside,
+    );
+    // Bottom-right
+    painter.rect_stroke(
+        Rect::from_min_size(Pos2::new(x0 + s + gap, y0 + s + gap), Vec2::splat(s)),
+        1.0,
+        stroke,
+        StrokeKind::Inside,
+    );
+    // Top-left
+    painter.rect_stroke(
+        Rect::from_min_size(Pos2::new(x0, y0), Vec2::splat(s)),
+        1.0,
+        stroke,
+        StrokeKind::Inside,
+    );
+    // Offset top-right block
+    painter.rect_stroke(
+        Rect::from_min_size(Pos2::new(x0 + s + gap + 1.5, y0 - 2.0), Vec2::splat(s)),
+        1.0,
+        stroke,
+        StrokeKind::Inside,
     );
 }
 

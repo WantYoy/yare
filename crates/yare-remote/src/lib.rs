@@ -504,8 +504,13 @@ Host prod-api !prod-bad
         std::fs::create_dir_all(&work_dir).unwrap();
         std::fs::write(work_dir.join("notes.txt"), "hello through relay\n").unwrap();
 
-        // 1. Start in-process yare-relay
-        let relay_state = yare_relay::RelayState::new(token.to_string(), None, None);
+        // 1. Start in-process yare-relay + UDP rendezvous server for P2P QUIC hole punching
+        let (udp_port, udp_task) =
+            yare_relay::spawn_udp_rendezvous("127.0.0.1:0".parse().unwrap(), token.to_string())
+                .await
+                .unwrap();
+        let relay_state =
+            yare_relay::RelayState::new(token.to_string(), None, None, Some(udp_port));
         let app = yare_relay::build_router(relay_state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -541,10 +546,15 @@ Host prod-api !prod-bad
         assert_eq!(machines.len(), 1);
         assert_eq!(machines[0].id, "nat-cloud-box");
 
-        // 4. Connect RelayBackend through relay with E2EE X25519 + ChaCha20-Poly1305
+        // 4. Connect RelayBackend -> must upgrade to Direct P2P QUIC via UDP hole punching!
         let backend = RelayBackend::connect(&relay_url, token, &machines[0], None)
             .await
-            .expect("RelayBackend connect failed");
+            .expect("RelayBackend P2P QUIC connect failed");
+        assert!(
+            backend.connection_info().label.starts_with("⚡ P2P:"),
+            "expected Direct P2P QUIC upgrade, got label: {}",
+            backend.connection_info().label
+        );
 
         let root = backend.connection_info().root_dir;
         let entries = backend.list_dir(&root).await.unwrap();
@@ -644,9 +654,28 @@ Host prod-api !prod-bad
         stdio.writer.close();
 
         backend.disconnect().await.unwrap();
+
+        // 5. Verify seamless fallback to E2EE WebSocket Relay when P2P is unavailable/disabled
+        let fallback = RelayBackend::connect_with_p2p(&relay_url, token, &machines[0], None, false)
+            .await
+            .expect("RelayBackend WS fallback connect failed");
+        assert!(
+            fallback.connection_info().label.starts_with("⇄ Relay:"),
+            "expected Relay fallback label, got: {}",
+            fallback.connection_info().label
+        );
+        let fb_exec = fallback
+            .exec_command("echo yare_ws_fallback_ok", Some(&root))
+            .await
+            .unwrap();
+        assert_eq!(fb_exec.exit_status, Some(0));
+        assert!(String::from_utf8_lossy(&fb_exec.stdout).contains("yare_ws_fallback_ok"));
+        fallback.disconnect().await.unwrap();
+
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
         relay_task.abort();
+        udp_task.abort();
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 

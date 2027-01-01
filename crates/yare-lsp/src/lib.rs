@@ -1,14 +1,10 @@
 pub mod client;
 pub mod framing;
-pub mod registry;
 pub mod transport;
 pub mod types;
 
 pub use client::LspClient;
 pub use framing::{LspFrameDecoder, encode_lsp_message};
-pub use registry::{
-    LspLanguageGroup, lsp_language_id, resolve_local_server, resolve_remote_server,
-};
 pub use transport::LspTransport;
 pub use types::{
     LspCompletionItem, LspDiagnostic, LspEvent, LspHover, LspLocation, LspPosition, LspRange,
@@ -240,6 +236,8 @@ mod tests {
             transport,
             "file:///workspace",
             "mock-lsp".to_string(),
+            None,
+            Vec::new(),
             event_tx,
         )
         .await

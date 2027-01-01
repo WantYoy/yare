@@ -1,0 +1,25 @@
+id = "typescript"
+name = "TypeScript & JavaScript"
+version = "0.1.0"
+description = "TS/JS/TSX/JSX language intelligence via typescript-language-server."
+
+[[languages]]
+id = "typescript"
+extensions = ["ts", "mts", "cts"]
+
+[[languages]]
+id = "typescriptreact"
+extensions = ["tsx"]
+
+[[languages]]
+id = "javascript"
+extensions = ["js", "mjs", "cjs"]
+
+[[languages]]
+id = "javascriptreact"
+extensions = ["jsx"]
+
+[lsp]
+command = "typescript-language-server"
+args = ["--stdio"]
+trigger_characters = ["."]

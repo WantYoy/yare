@@ -1,0 +1,17 @@
+id = "clangd"
+name = "C / C++ (clangd)"
+version = "0.1.0"
+description = "C and C++ language intelligence via clangd."
+
+[[languages]]
+id = "c"
+extensions = ["c", "h"]
+
+[[languages]]
+id = "cpp"
+extensions = ["cc", "cpp", "cxx", "hpp", "hh", "hxx"]
+
+[lsp]
+command = "clangd"
+args = []
+trigger_characters = [".", ">", ":"]

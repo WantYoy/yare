@@ -6,8 +6,7 @@ use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState};
 use yare_lsp::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspHover, LspLanguageGroup, LspLocation,
-    LspSeverity, LspTextEdit,
+    LspClient, LspCompletionItem, LspDiagnostic, LspHover, LspLocation, LspSeverity, LspTextEdit,
 };
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
@@ -48,6 +47,24 @@ pub enum ExplorerMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarView {
+    #[default]
+    Explorer,
+    Plugins,
+}
+
+#[derive(Default)]
+pub struct PluginFormState {
+    pub open: bool,
+    pub id: String,
+    pub name: String,
+    pub language_id: String,
+    pub extensions: String,
+    pub command: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BottomPanelTab {
     Problems,
     #[default]
@@ -60,18 +77,16 @@ pub enum LspScope {
     Remote,
 }
 
-pub type LspKey = (LspScope, LspLanguageGroup);
+/// Unique key per running LSP instance: `(Local | Remote, plugin_id)`.
+pub type LspKey = (LspScope, String);
 
 pub enum LspServerSlot {
     Starting {
-        command_hint: String,
+        plugin_name: String,
     },
     Ready {
         client: Arc<LspClient>,
         server_name: String,
-    },
-    Unavailable {
-        install_hint: String,
     },
     Failed(String),
 }
@@ -181,10 +196,6 @@ pub enum AppEvent {
         client: Arc<LspClient>,
         server_name: String,
     },
-    LspServerUnavailable {
-        key: LspKey,
-        install_hint: String,
-    },
     LspServerFailed {
         key: LspKey,
         error: String,
@@ -243,6 +254,34 @@ pub struct EditorTab {
     pub diagnostics: Vec<LspDiagnostic>,
 }
 
+#[derive(Clone)]
+pub struct CachedBgRect {
+    pub row: u16,
+    pub col_start: u16,
+    pub col_span: u16,
+    pub color: egui::Color32,
+}
+
+#[derive(Clone)]
+pub struct CachedTextRun {
+    pub row: u16,
+    pub col_start: u16,
+    pub col_span: u16,
+    pub color: egui::Color32,
+    pub underline: bool,
+    pub galley: Arc<egui::Galley>,
+}
+
+#[derive(Default)]
+pub struct CachedTerminalGrid {
+    pub revision: u64,
+    pub rows: u16,
+    pub cols: u16,
+    pub font_size_bits: u32,
+    pub bg_rects: Vec<CachedBgRect>,
+    pub text_runs: Vec<CachedTextRun>,
+}
+
 pub struct TerminalTab {
     pub id: u64,
     pub title: String,
@@ -253,6 +292,11 @@ pub struct TerminalTab {
     pub exited: bool,
     pub exit_code: Option<u32>,
     pub scrollback_offset: usize,
+    pub render_revision: u64,
+    pub render_cache: CachedTerminalGrid,
+    pub initial_resize_sent: bool,
+    pub pending_remote_resize: Option<(u16, u16)>,
+    pub last_resize_at: Option<Instant>,
 }
 
 impl TerminalTab {
@@ -269,7 +313,20 @@ impl TerminalTab {
             exited: false,
             exit_code: None,
             scrollback_offset: 0,
+            render_revision: 1,
+            render_cache: CachedTerminalGrid::default(),
+            initial_resize_sent: false,
+            pending_remote_resize: None,
+            last_resize_at: None,
         }
+    }
+
+    pub fn process_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.parser.process(bytes);
+        self.render_revision = self.render_revision.wrapping_add(1);
     }
 }
 

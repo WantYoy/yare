@@ -36,10 +36,21 @@ pub enum RelayControlMsg {
     },
     OpenTunnel {
         session_id: String,
+        #[serde(default)]
+        udp_rendezvous_port: Option<u16>,
     },
     Error {
         message: String,
     },
+}
+
+/// First text/JSON message sent from `yare-relay` -> `yare` client on `/ws/client`
+/// before binary E2EE frames begin, advertising the session ID and optional UDP rendezvous port.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientTunnelSetup {
+    pub session_id: String,
+    #[serde(default)]
+    pub udp_rendezvous_port: Option<u16>,
 }
 
 /// Constant-time token comparison to avoid timing side-channels.

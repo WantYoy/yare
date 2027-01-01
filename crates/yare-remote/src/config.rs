@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -127,10 +126,9 @@ pub struct YareConfig {
     pub editor: EditorPreferences,
     #[serde(default = "default_quick_run_presets")]
     pub quick_run: Vec<QuickRunPreset>,
-    /// Optional per-language LSP command overrides (e.g. `rust = "rust-analyzer"`,
-    /// `python = "basedpyright-langserver --stdio"`).
+    /// Plugin IDs explicitly disabled by the user.
     #[serde(default)]
-    pub lsp_servers: BTreeMap<String, String>,
+    pub disabled_plugins: Vec<String>,
 }
 
 impl Default for YareConfig {
@@ -140,7 +138,7 @@ impl Default for YareConfig {
             relay: RelayPreferences::default(),
             editor: EditorPreferences::default(),
             quick_run: default_quick_run_presets(),
-            lsp_servers: BTreeMap::new(),
+            disabled_plugins: Vec::new(),
         }
     }
 }

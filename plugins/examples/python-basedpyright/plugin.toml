@@ -1,0 +1,13 @@
+id = "python-basedpyright"
+name = "Python (BasedPyright)"
+version = "0.1.0"
+description = "Python type checking, completion, hover, and go-to-definition via basedpyright-langserver."
+
+[[languages]]
+id = "python"
+extensions = ["py", "pyi"]
+
+[lsp]
+command = "basedpyright-langserver"
+args = ["--stdio"]
+trigger_characters = ["."]

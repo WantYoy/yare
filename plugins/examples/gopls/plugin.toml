@@ -1,0 +1,13 @@
+id = "gopls"
+name = "Go (gopls)"
+version = "0.1.0"
+description = "Go language intelligence via gopls."
+
+[[languages]]
+id = "go"
+extensions = ["go"]
+
+[lsp]
+command = "gopls"
+args = []
+trigger_characters = ["."]

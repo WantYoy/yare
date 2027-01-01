@@ -1,0 +1,13 @@
+id = "rust-analyzer"
+name = "Rust Analyzer"
+version = "0.1.0"
+description = "Rust language intelligence (completion, diagnostics, hover, goto, formatting) via rust-analyzer."
+
+[[languages]]
+id = "rust"
+extensions = ["rs"]
+
+[lsp]
+command = "rust-analyzer"
+args = []
+trigger_characters = [".", ":"]

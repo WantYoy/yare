@@ -34,6 +34,8 @@ impl LspClient {
         mut transport: LspTransport,
         root_uri: &str,
         server_name: String,
+        initialization_options: Option<Value>,
+        extra_trigger_chars: Vec<String>,
         event_tx: mpsc::UnboundedSender<LspEvent>,
     ) -> Result<Arc<Self>> {
         let stdin_tx = transport.stdin_tx.clone();
@@ -104,7 +106,7 @@ impl LspClient {
             _closer: Mutex::new(Some(closer)),
         };
 
-        let init_params = json!({
+        let mut init_params = json!({
             "processId": std::process::id(),
             "clientInfo": {
                 "name": "yare",
@@ -155,6 +157,11 @@ impl LspClient {
                 }
             }
         });
+        if let Some(opts) = initialization_options
+            && let Some(obj) = init_params.as_object_mut()
+        {
+            obj.insert("initializationOptions".to_string(), opts);
+        }
 
         let init_res = client
             .request_with_timeout("initialize", init_params, Duration::from_secs(20))
@@ -179,6 +186,11 @@ impl LspClient {
             if let Some(fmt_cap) = caps.get("documentFormattingProvider") {
                 client.supports_formatting =
                     !fmt_cap.is_null() && fmt_cap.as_bool() != Some(false);
+            }
+        }
+        for ch in extra_trigger_chars {
+            if !ch.is_empty() && !client.trigger_chars.contains(&ch) {
+                client.trigger_chars.push(ch);
             }
         }
 

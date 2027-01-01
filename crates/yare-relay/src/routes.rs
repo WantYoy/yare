@@ -11,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
-use yare_protocol::{AgentControlMsg, RelayControlMsg};
+use yare_protocol::{AgentControlMsg, ClientTunnelSetup, RelayControlMsg};
 
 use crate::state::RelayState;
 
@@ -238,6 +238,7 @@ async fn handle_client_tunnel(state: Arc<RelayState>, machine_id: String, mut cl
     if agent_tx
         .send(RelayControlMsg::OpenTunnel {
             session_id: session_id.clone(),
+            udp_rendezvous_port: state.udp_rendezvous_port,
         })
         .is_err()
     {
@@ -264,6 +265,17 @@ async fn handle_client_tunnel(state: Arc<RelayState>, machine_id: String, mut cl
             return;
         }
     };
+
+    // Advertise session ID & optional UDP rendezvous port to the client before E2EE binary frames
+    let setup = ClientTunnelSetup {
+        session_id: session_id.clone(),
+        udp_rendezvous_port: state.udp_rendezvous_port,
+    };
+    if let Ok(json) = serde_json::to_string(&setup)
+        && client_ws.send(Message::Text(json.into())).await.is_err()
+    {
+        return;
+    }
 
     tracing::info!("tunnel paired: machine={machine_id} session={session_id}");
     splice_websockets(client_ws, agent_ws).await;

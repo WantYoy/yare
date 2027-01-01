@@ -19,6 +19,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 sweeteditor = { path = "../sweeteditor" }
 yare-lsp = { path = "../yare-lsp" }
+yare-plugin = { path = "../yare-plugin" }
 yare-remote = { path = "../yare-remote" }
 yare-syntax = { path = "../yare-syntax" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard", "x11", "wayland"] }

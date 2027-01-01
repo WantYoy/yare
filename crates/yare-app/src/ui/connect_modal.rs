@@ -146,7 +146,7 @@ pub fn show_connect_modal(
                 if ui
                     .selectable_label(
                         state.mode == ConnectMode::RelayTunnel,
-                        RichText::new("  Relay Tunnel (No Public IP / NAT)  ").size(13.0),
+                        RichText::new("  P2P Direct / Relay (No Public IP / NAT)  ").size(13.0),
                     )
                     .clicked()
                 {

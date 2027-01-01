@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -11,12 +12,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_rustls::TlsConnector;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use yare_protocol::{
-    AgentFrame, ClientFrame, ClientHandshake, MachineInfo, RpcEntryKind, RpcRemoteEntry,
-    RpcRequest, RpcResponse, decode_frame, encode_frame,
+    AgentFrame, ClientFrame, ClientHandshake, ClientTunnelSetup, E2eReceiver, E2eSender,
+    MachineInfo, P2pOffer, P2pSignal, PeerRole, RpcEntryKind, RpcRemoteEntry, RpcRequest,
+    RpcResponse, STREAM_KIND_PTY, STREAM_KIND_RPC, bind_and_discover_candidates,
+    build_quic_client_config, create_quic_endpoint, decode_frame, derive_punch_token,
+    encode_frame, punch_udp_hole, random_nonce_16, read_quic_frame, write_quic_frame,
 };
 
 use crate::backend::RemoteBackend;
@@ -281,12 +285,197 @@ pub struct RelayBackend {
     info: ConnectionInfo,
 }
 
+struct DirectClientQuic {
+    _endpoint: quinn::Endpoint,
+    _conn: quinn::Connection,
+    pty_tx: quinn::SendStream,
+    pty_rx: quinn::RecvStream,
+    rpc_tx: quinn::SendStream,
+    rpc_rx: quinn::RecvStream,
+}
+
+async fn recv_e2e_ws_binary<S>(ws_rx: &mut S, e2e_rx: &mut E2eReceiver) -> Result<Vec<u8>>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        match ws_rx.next().await {
+            Some(Ok(Message::Binary(ct))) => {
+                return e2e_rx
+                    .decrypt(&ct)
+                    .map_err(|e| anyhow!("E2EE decrypt failed: {e}"));
+            }
+            Some(Ok(Message::Close(_))) | None => return Err(anyhow!("relay tunnel closed")),
+            Some(Err(e)) => return Err(anyhow!("relay WS error: {e}")),
+            _ => {}
+        }
+    }
+}
+
+async fn send_e2e_ws_frame<S, T: serde::Serialize>(
+    ws_tx: &mut S,
+    e2e_tx: &mut E2eSender,
+    value: &T,
+) -> Result<()>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let plain = encode_frame(value)?;
+    let ct = e2e_tx
+        .encrypt(&plain)
+        .map_err(|e| anyhow!("E2EE encrypt failed: {e}"))?;
+    ws_tx.send(Message::Binary(ct.into())).await?;
+    Ok(())
+}
+
+async fn resolve_relay_udp_addr(host: &str, udp_port: Option<u16>) -> (Option<SocketAddr>, bool) {
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    let Some(port) = udp_port else {
+        return (None, is_loopback);
+    };
+    if host.is_empty() {
+        return (None, is_loopback);
+    }
+    let addr = tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .and_then(|mut it| it.find(|a| a.is_ipv4()));
+    (addr, is_loopback)
+}
+
+async fn dispatch_agent_frame(
+    frame: AgentFrame,
+    pending: &PendingMap,
+    ptys: &PtyMap,
+    stdios: &StdioMap,
+) {
+    match frame {
+        AgentFrame::Response { id, result } => {
+            if let Some(tx) = pending.lock().await.remove(&id) {
+                let _ = tx.send(result);
+            }
+        }
+        AgentFrame::PtyOutput { pty_id, data } => {
+            let mut map = ptys.lock().await;
+            match map.get_mut(&pty_id) {
+                Some(PtySlot::Active(tx)) => {
+                    let _ = tx.send(PtyEvent::Output(data));
+                }
+                Some(PtySlot::Buffered(buf)) => {
+                    if buf.len() < 256 {
+                        buf.push(PtyEvent::Output(data));
+                    }
+                }
+                None => {
+                    map.insert(pty_id, PtySlot::Buffered(vec![PtyEvent::Output(data)]));
+                }
+            }
+        }
+        AgentFrame::PtyExited { pty_id, exit_code } => {
+            let mut map = ptys.lock().await;
+            match map.remove(&pty_id) {
+                Some(PtySlot::Active(tx)) => {
+                    let _ = tx.send(PtyEvent::Exited(exit_code));
+                }
+                Some(PtySlot::Buffered(mut buf)) => {
+                    buf.push(PtyEvent::Exited(exit_code));
+                    map.insert(pty_id, PtySlot::Buffered(buf));
+                }
+                None => {
+                    map.insert(pty_id, PtySlot::Buffered(vec![PtyEvent::Exited(exit_code)]));
+                }
+            }
+        }
+        AgentFrame::Pong => {}
+        AgentFrame::StdioStdout { proc_id, data } => {
+            let mut map = stdios.lock().await;
+            match map.get_mut(&proc_id) {
+                Some(StdioSlot::Active(tx)) => {
+                    let _ = tx.send(StdioEvent::Stdout(data));
+                }
+                Some(StdioSlot::Buffered(buf)) => {
+                    if buf.len() < 256 {
+                        buf.push(StdioEvent::Stdout(data));
+                    }
+                }
+                None => {
+                    map.insert(proc_id, StdioSlot::Buffered(vec![StdioEvent::Stdout(data)]));
+                }
+            }
+        }
+        AgentFrame::StdioStderr { proc_id, data } => {
+            let mut map = stdios.lock().await;
+            match map.get_mut(&proc_id) {
+                Some(StdioSlot::Active(tx)) => {
+                    let _ = tx.send(StdioEvent::Stderr(data));
+                }
+                Some(StdioSlot::Buffered(buf)) => {
+                    if buf.len() < 256 {
+                        buf.push(StdioEvent::Stderr(data));
+                    }
+                }
+                None => {
+                    map.insert(proc_id, StdioSlot::Buffered(vec![StdioEvent::Stderr(data)]));
+                }
+            }
+        }
+        AgentFrame::StdioExited { proc_id, exit_code } => {
+            let mut map = stdios.lock().await;
+            match map.remove(&proc_id) {
+                Some(StdioSlot::Active(tx)) => {
+                    let _ = tx.send(StdioEvent::Exited(exit_code));
+                }
+                Some(StdioSlot::Buffered(mut buf)) => {
+                    buf.push(StdioEvent::Exited(exit_code));
+                    map.insert(proc_id, StdioSlot::Buffered(buf));
+                }
+                None => {
+                    map.insert(
+                        proc_id,
+                        StdioSlot::Buffered(vec![StdioEvent::Exited(exit_code)]),
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn fail_all_pending(pending: &PendingMap, ptys: &PtyMap, stdios: &StdioMap) {
+    for (_, tx) in pending.lock().await.drain() {
+        let _ = tx.send(Err("remote tunnel disconnected".to_string()));
+    }
+    for (_, slot) in ptys.lock().await.drain() {
+        if let PtySlot::Active(tx) = slot {
+            let _ = tx.send(PtyEvent::Exited(None));
+        }
+    }
+    for (_, slot) in stdios.lock().await.drain() {
+        if let StdioSlot::Active(tx) = slot {
+            let _ = tx.send(StdioEvent::Exited(None));
+        }
+    }
+}
+
 impl RelayBackend {
     pub async fn connect(
         relay_url: &str,
         token: &str,
         machine: &MachineInfo,
         override_root: Option<&str>,
+    ) -> Result<Self> {
+        Self::connect_with_p2p(relay_url, token, machine, override_root, true).await
+    }
+
+    pub async fn connect_with_p2p(
+        relay_url: &str,
+        token: &str,
+        machine: &MachineInfo,
+        override_root: Option<&str>,
+        enable_p2p: bool,
     ) -> Result<Self> {
         ensure_rustls_ring();
         let ws_base = normalize_relay_ws_url(relay_url);
@@ -302,11 +491,41 @@ impl RelayBackend {
             .context("invalid characters in relay token")?;
         req.headers_mut().insert("Authorization", auth_val);
 
-        let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(req))
-            .await
-            .map_err(|_| anyhow!("timed out connecting to relay `{ws_url}`"))?
-            .with_context(|| format!("failed to connect to relay `{ws_url}`"))?;
+        let (ws_stream, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            connect_async_with_config(req, None, true),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out connecting to relay `{ws_url}`"))?
+        .with_context(|| format!("failed to connect to relay `{ws_url}`"))?;
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+        // 0. Receive initial ClientTunnelSetup (session_id + optional UDP rendezvous port)
+        let setup: ClientTunnelSetup = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match ws_rx.next().await {
+                    Some(Ok(Message::Text(txt))) => {
+                        return serde_json::from_str::<ClientTunnelSetup>(&txt)
+                            .context("invalid ClientTunnelSetup JSON from relay");
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ws_tx.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        let reason = frame
+                            .map(|f| f.reason.to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "tunnel closed by relay".to_string());
+                        return Err(anyhow!(reason));
+                    }
+                    Some(Err(e)) => return Err(anyhow!("relay tunnel error: {e}")),
+                    None => return Err(anyhow!("relay closed before tunnel setup")),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for relay tunnel setup"))??;
 
         // 1. E2EE X25519 + PSK Handshake directly with cloud PC's yare-agent
         let (client_hs, client_hello) =
@@ -344,172 +563,301 @@ impl RelayBackend {
             .context("E2EE handshake verification failed")?;
         let (mut e2e_tx, mut e2e_rx) = e2e.split();
 
+        let parsed_host = parse_http_url(&normalize_relay_http_url(relay_url))
+            .map(|p| (p.host, p.port))
+            .unwrap_or_else(|_| (relay_url.to_string(), 80));
+
+        // 2. P2P Candidate Discovery + E2EE Offer Exchange
+        let client_nonce = random_nonce_16()?;
+        let (udp_sock_opt, candidates) = if enable_p2p {
+            let (relay_udp_addr, is_loopback) =
+                resolve_relay_udp_addr(&parsed_host.0, setup.udp_rendezvous_port).await;
+            match bind_and_discover_candidates(token, relay_udp_addr, !is_loopback, is_loopback)
+                .await
+            {
+                Ok((sock, cands)) => (Some(sock), cands),
+                Err(_) => (None, Vec::new()),
+            }
+        } else {
+            (None, Vec::new())
+        };
+
+        let client_offer = P2pOffer {
+            nonce: client_nonce,
+            candidates,
+            agent_cert_sha256: None,
+        };
+        send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &client_offer).await?;
+
+        let agent_offer_bytes = tokio::time::timeout(
+            Duration::from_secs(10),
+            recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out waiting for agent P2P offer"))??;
+        let agent_offer: P2pOffer =
+            decode_frame(&agent_offer_bytes).context("invalid agent P2P offer")?;
+
+        // 3. Attempt Simultaneous UDP Hole Punch + Direct Pinned QUIC (fallback to E2EE WS seamlessly)
+        let direct_quic = if enable_p2p
+            && let (Some(udp_sock), Some(agent_cert_sha256)) =
+                (udp_sock_opt, agent_offer.agent_cert_sha256)
+            && !agent_offer.candidates.is_empty()
+        {
+            let punch_token = derive_punch_token(&client_nonce, &agent_offer.nonce);
+            let p2p_fut = async move {
+                let Some(peer_addr) = punch_udp_hole(
+                    &udp_sock,
+                    &agent_offer.candidates,
+                    PeerRole::Client,
+                    &punch_token,
+                    Duration::from_millis(1600),
+                )
+                .await?
+                else {
+                    return Err(anyhow!("UDP hole punch timed out"));
+                };
+                // Brief pause so agent transitions its bound UDP socket into QUIC server mode
+                tokio::time::sleep(Duration::from_millis(25)).await;
+
+                let client_cfg = build_quic_client_config(agent_cert_sha256)?;
+                let mut endpoint = create_quic_endpoint(udp_sock, None)?;
+                endpoint.set_default_client_config(client_cfg);
+
+                let connecting = endpoint
+                    .connect(peer_addr, "yare-agent")
+                    .context("failed to initiate QUIC connection")?;
+                let conn = tokio::time::timeout(Duration::from_secs(3), connecting)
+                    .await
+                    .map_err(|_| anyhow!("QUIC handshake timed out"))??;
+
+                // Open dedicated Stream 0 (interactive PTY) + Stream 1 (RPC / LSP stdio)
+                let (mut pty_tx, pty_rx) = conn.open_bi().await?;
+                pty_tx.write_all(&[STREAM_KIND_PTY]).await?;
+
+                let (mut rpc_tx, mut rpc_rx) = conn.open_bi().await?;
+                rpc_tx.write_all(&[STREAM_KIND_RPC]).await?;
+
+                // Wait for agent's 1-byte stream ack proving both streams are wired
+                let mut ack = [0u8; 1];
+                tokio::time::timeout(Duration::from_secs(3), rpc_rx.read_exact(&mut ack))
+                    .await
+                    .map_err(|_| anyhow!("timed out waiting for QUIC stream ack"))??;
+
+                Ok::<DirectClientQuic, anyhow::Error>(DirectClientQuic {
+                    _endpoint: endpoint,
+                    _conn: conn,
+                    pty_tx,
+                    pty_rx,
+                    rpc_tx,
+                    rpc_rx,
+                })
+            };
+
+            tokio::pin!(p2p_fut);
+            tokio::select! {
+                p2p_res = &mut p2p_fut => {
+                    match p2p_res {
+                        Ok(quic) => {
+                            let _ = send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &P2pSignal::UseDirect).await;
+                            let _ = ws_tx.send(Message::Close(None)).await;
+                            tracing::info!(
+                                "connected to `{}` via Direct P2P QUIC (session={})",
+                                machine.name,
+                                setup.session_id
+                            );
+                            Some(quic)
+                        }
+                        Err(err) => {
+                            tracing::info!(
+                                "P2P direct failed for `{}` ({err:#}); seamlessly using E2EE WS relay",
+                                machine.name
+                            );
+                            let _ = send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &P2pSignal::UseRelay).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx),
+                            ).await?;
+                            None
+                        }
+                    }
+                }
+                ws_sig = recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx) => {
+                    let _ = ws_sig?;
+                    // Agent signaled early fallback; echo UseRelay and stay on WS immediately
+                    let _ = send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &P2pSignal::UseRelay).await;
+                    None
+                }
+            }
+        } else {
+            let _ = send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &P2pSignal::UseRelay).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx),
+            )
+            .await??;
+            None
+        };
+
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientFrame>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let ptys: PtyMap = Arc::new(Mutex::new(HashMap::new()));
         let stdios: StdioMap = Arc::new(Mutex::new(HashMap::new()));
 
-        let writer_tx = out_tx.clone();
-        tokio::spawn(async move {
-            let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
-            ping_interval.tick().await;
-            loop {
+        let is_direct_p2p = direct_quic.is_some();
+
+        if let Some(quic) = direct_quic {
+            let DirectClientQuic {
+                _endpoint,
+                _conn,
+                mut pty_tx,
+                mut pty_rx,
+                mut rpc_tx,
+                mut rpc_rx,
+            } = quic;
+
+            let (pty_out_tx, mut pty_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (rpc_out_tx, mut rpc_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+            let writer_tx = out_tx.clone();
+            tokio::spawn(async move {
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+                ping_interval.tick().await;
+                loop {
+                    tokio::select! {
+                        frame = out_rx.recv() => {
+                            let Some(frame) = frame else { break };
+                            let is_pty = matches!(
+                                frame,
+                                ClientFrame::PtyInput { .. }
+                                    | ClientFrame::PtyResize { .. }
+                                    | ClientFrame::PtyClose { .. }
+                            );
+                            let Ok(bytes) = encode_frame(&frame) else { continue };
+                            if is_pty {
+                                if pty_out_tx.send(bytes).is_err() { break; }
+                            } else if rpc_out_tx.send(bytes).is_err() {
+                                break;
+                            }
+                        }
+                        _ = ping_interval.tick() => {
+                            let _ = writer_tx.send(ClientFrame::Ping);
+                        }
+                    }
+                }
+            });
+
+            tokio::spawn(async move {
+                while let Some(bytes) = pty_out_rx.recv().await {
+                    if write_quic_frame(&mut pty_tx, &bytes).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = pty_tx.finish();
+            });
+
+            tokio::spawn(async move {
+                while let Some(bytes) = rpc_out_rx.recv().await {
+                    if write_quic_frame(&mut rpc_tx, &bytes).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = rpc_tx.finish();
+            });
+
+            let pending_r = Arc::clone(&pending);
+            let ptys_r = Arc::clone(&ptys);
+            let stdios_r = Arc::clone(&stdios);
+            tokio::spawn(async move {
+                let pty_reader = {
+                    let pending = Arc::clone(&pending_r);
+                    let ptys = Arc::clone(&ptys_r);
+                    let stdios = Arc::clone(&stdios_r);
+                    async move {
+                        while let Ok(Some(bytes)) = read_quic_frame(&mut pty_rx).await {
+                            if let Ok(frame) = decode_frame::<AgentFrame>(&bytes) {
+                                dispatch_agent_frame(frame, &pending, &ptys, &stdios).await;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                };
+                let rpc_reader = {
+                    let pending = Arc::clone(&pending_r);
+                    let ptys = Arc::clone(&ptys_r);
+                    let stdios = Arc::clone(&stdios_r);
+                    async move {
+                        while let Ok(Some(bytes)) = read_quic_frame(&mut rpc_rx).await {
+                            if let Ok(frame) = decode_frame::<AgentFrame>(&bytes) {
+                                dispatch_agent_frame(frame, &pending, &ptys, &stdios).await;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                };
                 tokio::select! {
-                    frame = out_rx.recv() => {
-                        let Some(frame) = frame else { break };
-                        let Ok(plain) = encode_frame(&frame) else { continue };
-                        let Ok(ct) = e2e_tx.encrypt(&plain) else { break };
-                        if ws_tx.send(Message::Binary(ct.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ = ping_interval.tick() => {
-                        let _ = writer_tx.send(ClientFrame::Ping);
-                    }
+                    _ = pty_reader => {}
+                    _ = rpc_reader => {}
                 }
-            }
-            let _ = ws_tx.send(Message::Close(None)).await;
-        });
-
-        let pending_reader = Arc::clone(&pending);
-        let ptys_reader = Arc::clone(&ptys);
-        let stdios_reader = Arc::clone(&stdios);
-        tokio::spawn(async move {
-            while let Some(msg) = ws_rx.next().await {
-                match msg {
-                    Ok(Message::Binary(ct)) => {
-                        let Ok(plain) = e2e_rx.decrypt(&ct) else {
-                            tracing::warn!("relay tunnel E2EE decrypt failed; closing session");
-                            break;
-                        };
-                        let Ok(frame) = decode_frame::<AgentFrame>(&plain) else {
-                            tracing::warn!("relay tunnel RPC decode failed; closing session");
-                            break;
-                        };
-                        match frame {
-                            AgentFrame::Response { id, result } => {
-                                if let Some(tx) = pending_reader.lock().await.remove(&id) {
-                                    let _ = tx.send(result);
-                                }
-                            }
-                            AgentFrame::PtyOutput { pty_id, data } => {
-                                let mut map = ptys_reader.lock().await;
-                                match map.get_mut(&pty_id) {
-                                    Some(PtySlot::Active(tx)) => {
-                                        let _ = tx.send(PtyEvent::Output(data));
-                                    }
-                                    Some(PtySlot::Buffered(buf)) => {
-                                        if buf.len() < 256 {
-                                            buf.push(PtyEvent::Output(data));
-                                        }
-                                    }
-                                    None => {
-                                        map.insert(
-                                            pty_id,
-                                            PtySlot::Buffered(vec![PtyEvent::Output(data)]),
-                                        );
-                                    }
-                                }
-                            }
-                            AgentFrame::PtyExited { pty_id, exit_code } => {
-                                let mut map = ptys_reader.lock().await;
-                                match map.remove(&pty_id) {
-                                    Some(PtySlot::Active(tx)) => {
-                                        let _ = tx.send(PtyEvent::Exited(exit_code));
-                                    }
-                                    Some(PtySlot::Buffered(mut buf)) => {
-                                        buf.push(PtyEvent::Exited(exit_code));
-                                        map.insert(pty_id, PtySlot::Buffered(buf));
-                                    }
-                                    None => {
-                                        map.insert(
-                                            pty_id,
-                                            PtySlot::Buffered(vec![PtyEvent::Exited(exit_code)]),
-                                        );
-                                    }
-                                }
-                            }
-                            AgentFrame::Pong => {}
-                            AgentFrame::StdioStdout { proc_id, data } => {
-                                let mut map = stdios_reader.lock().await;
-                                match map.get_mut(&proc_id) {
-                                    Some(StdioSlot::Active(tx)) => {
-                                        let _ = tx.send(StdioEvent::Stdout(data));
-                                    }
-                                    Some(StdioSlot::Buffered(buf)) => {
-                                        if buf.len() < 256 {
-                                            buf.push(StdioEvent::Stdout(data));
-                                        }
-                                    }
-                                    None => {
-                                        map.insert(
-                                            proc_id,
-                                            StdioSlot::Buffered(vec![StdioEvent::Stdout(data)]),
-                                        );
-                                    }
-                                }
-                            }
-                            AgentFrame::StdioStderr { proc_id, data } => {
-                                let mut map = stdios_reader.lock().await;
-                                match map.get_mut(&proc_id) {
-                                    Some(StdioSlot::Active(tx)) => {
-                                        let _ = tx.send(StdioEvent::Stderr(data));
-                                    }
-                                    Some(StdioSlot::Buffered(buf)) => {
-                                        if buf.len() < 256 {
-                                            buf.push(StdioEvent::Stderr(data));
-                                        }
-                                    }
-                                    None => {
-                                        map.insert(
-                                            proc_id,
-                                            StdioSlot::Buffered(vec![StdioEvent::Stderr(data)]),
-                                        );
-                                    }
-                                }
-                            }
-                            AgentFrame::StdioExited { proc_id, exit_code } => {
-                                let mut map = stdios_reader.lock().await;
-                                match map.remove(&proc_id) {
-                                    Some(StdioSlot::Active(tx)) => {
-                                        let _ = tx.send(StdioEvent::Exited(exit_code));
-                                    }
-                                    Some(StdioSlot::Buffered(mut buf)) => {
-                                        buf.push(StdioEvent::Exited(exit_code));
-                                        map.insert(proc_id, StdioSlot::Buffered(buf));
-                                    }
-                                    None => {
-                                        map.insert(
-                                            proc_id,
-                                            StdioSlot::Buffered(vec![StdioEvent::Exited(
-                                                exit_code,
-                                            )]),
-                                        );
-                                    }
-                                }
+                _conn.close(0u32.into(), b"client closed");
+                drop(_endpoint);
+                fail_all_pending(&pending_r, &ptys_r, &stdios_r).await;
+            });
+        } else {
+            let writer_tx = out_tx.clone();
+            tokio::spawn(async move {
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+                ping_interval.tick().await;
+                loop {
+                    tokio::select! {
+                        frame = out_rx.recv() => {
+                            let Some(frame) = frame else { break };
+                            let Ok(plain) = encode_frame(&frame) else { continue };
+                            let Ok(ct) = e2e_tx.encrypt(&plain) else { break };
+                            if ws_tx.send(Message::Binary(ct.into())).await.is_err() {
+                                break;
                             }
                         }
+                        _ = ping_interval.tick() => {
+                            let _ = writer_tx.send(ClientFrame::Ping);
+                        }
                     }
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    _ => {}
                 }
-            }
+                let _ = ws_tx.send(Message::Close(None)).await;
+            });
 
-            // Fail all in-flight RPCs and notify open PTYs / stdio procs on tunnel disconnect
-            for (_, tx) in pending_reader.lock().await.drain() {
-                let _ = tx.send(Err("relay tunnel disconnected".to_string()));
-            }
-            for (_, slot) in ptys_reader.lock().await.drain() {
-                if let PtySlot::Active(tx) = slot {
-                    let _ = tx.send(PtyEvent::Exited(None));
+            let pending_reader = Arc::clone(&pending);
+            let ptys_reader = Arc::clone(&ptys);
+            let stdios_reader = Arc::clone(&stdios);
+            tokio::spawn(async move {
+                while let Some(msg) = ws_rx.next().await {
+                    match msg {
+                        Ok(Message::Binary(ct)) => {
+                            let Ok(plain) = e2e_rx.decrypt(&ct) else {
+                                tracing::warn!("relay tunnel E2EE decrypt failed; closing session");
+                                break;
+                            };
+                            let Ok(frame) = decode_frame::<AgentFrame>(&plain) else {
+                                tracing::warn!("relay tunnel RPC decode failed; closing session");
+                                break;
+                            };
+                            dispatch_agent_frame(
+                                frame,
+                                &pending_reader,
+                                &ptys_reader,
+                                &stdios_reader,
+                            )
+                            .await;
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
                 }
-            }
-            for (_, slot) in stdios_reader.lock().await.drain() {
-                if let StdioSlot::Active(tx) = slot {
-                    let _ = tx.send(StdioEvent::Exited(None));
-                }
-            }
-        });
+                fail_all_pending(&pending_reader, &ptys_reader, &stdios_reader).await;
+            });
+        }
 
         let root_dir = override_root
             .map(str::trim)
@@ -517,12 +865,14 @@ impl RelayBackend {
             .map(String::from)
             .unwrap_or_else(|| machine.default_root.clone());
 
-        let parsed_host = parse_http_url(&normalize_relay_http_url(relay_url))
-            .map(|p| (p.host, p.port))
-            .unwrap_or_else(|_| (relay_url.to_string(), 80));
+        let label = if is_direct_p2p {
+            format!("⚡ P2P: {}", machine.name)
+        } else {
+            format!("⇄ Relay: {}", machine.name)
+        };
 
         let info = ConnectionInfo {
-            label: format!("Relay: {}", machine.name),
+            label,
             host: parsed_host.0,
             port: parsed_host.1,
             username: format!("{}/{}", machine.os, machine.arch),

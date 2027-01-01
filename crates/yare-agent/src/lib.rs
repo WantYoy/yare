@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use yare_protocol::{AgentControlMsg, RelayControlMsg};
 
@@ -78,7 +78,7 @@ async fn run_control_once(
 ) -> Result<()> {
     let url = format!("{relay_ws}/ws/agent");
     let req = tunnel::build_ws_request(&url, &cfg.token)?;
-    let (ws_stream, _) = connect_async(req)
+    let (ws_stream, _) = connect_async_with_config(req, None, true)
         .await
         .with_context(|| format!("failed to connect control WS to `{url}`"))?;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
@@ -124,16 +124,20 @@ async fn run_control_once(
                                     machine.default_root
                                 );
                             }
-                            Ok(RelayControlMsg::OpenTunnel { session_id }) => {
+                            Ok(RelayControlMsg::OpenTunnel {
+                                session_id,
+                                udp_rendezvous_port,
+                            }) => {
                                 let relay_ws = relay_ws.to_string();
                                 let token = cfg.token.clone();
                                 let default_root = cfg.default_root.clone();
                                 tokio::spawn(async move {
-                                    tracing::info!("opening E2EE data tunnel session={session_id}");
+                                    tracing::info!("opening E2EE/P2P tunnel session={session_id}");
                                     if let Err(err) = tunnel::handle_tunnel(
                                         relay_ws,
                                         token,
                                         session_id.clone(),
+                                        udp_rendezvous_port,
                                         default_root,
                                     ).await {
                                         tracing::warn!("tunnel session={session_id} ended with error: {err:#}");

@@ -1,8 +1,9 @@
 use std::num::NonZeroU16;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, Event, FontId, Id, ImeEvent, Key, Modifiers, Pos2, Rect, RichText, Sense, Vec2};
 
-use crate::state::TerminalTab;
+use crate::state::{CachedBgRect, CachedTerminalGrid, CachedTextRun, TerminalTab};
 use crate::ui::theme;
 
 pub enum TerminalPanelAction {
@@ -174,49 +175,83 @@ pub fn show_terminal_panel(
             (NonZeroU16::new(desired_rows), NonZeroU16::new(desired_cols))
         {
             term.parser.set_size(nz_rows, nz_cols);
+            term.render_revision = term.render_revision.wrapping_add(1);
         }
-        let _ = term
-            .writer
-            .resize(u32::from(desired_cols), u32::from(desired_rows));
+        term.pending_remote_resize = Some((desired_cols, desired_rows));
+        term.last_resize_at = Some(Instant::now());
+    }
+
+    // Debounce remote SIGWINCH/ConPTY resize so dragging the window or splitter never floods
+    // the remote shell with dozens of queued full-screen reflow repaints.
+    if let Some((pending_cols, pending_rows)) = term.pending_remote_resize {
+        let any_pointer_down = ui.input(|i| i.pointer.any_down());
+        let elapsed = term
+            .last_resize_at
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::MAX);
+        let ready = if !term.initial_resize_sent && !any_pointer_down {
+            true
+        } else if !any_pointer_down {
+            elapsed >= Duration::from_millis(85)
+        } else {
+            elapsed >= Duration::from_millis(260)
+        };
+        if ready {
+            term.pending_remote_resize = None;
+            term.initial_resize_sent = true;
+            let _ = term
+                .writer
+                .resize(u32::from(pending_cols), u32::from(pending_rows));
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(90));
+        }
     }
 
     // Mouse wheel scrollback
     if response.hovered() {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 1.0 {
+            let prev = term.scrollback_offset;
             let max_sb = term.parser.screen().scrollback_len();
             if scroll_y > 0.0 {
                 term.scrollback_offset = (term.scrollback_offset + 3).min(max_sb);
             } else {
                 term.scrollback_offset = term.scrollback_offset.saturating_sub(3);
             }
-            term.parser.screen_mut().set_scrollback(term.scrollback_offset);
+            if term.scrollback_offset != prev {
+                term.parser.screen_mut().set_scrollback(term.scrollback_offset);
+                term.render_revision = term.render_revision.wrapping_add(1);
+            }
         }
     }
 
     // Forward keyboard & paste input to remote PTY when focused
     if has_focus && !term.exited {
+        let reset_scrollback = |term: &mut TerminalTab| {
+            if term.scrollback_offset != 0 {
+                term.scrollback_offset = 0;
+                term.parser.screen_mut().set_scrollback(0);
+                term.render_revision = term.render_revision.wrapping_add(1);
+            }
+        };
         let events = ui.input(|i| i.events.clone());
         for ev in events {
             match ev {
                 Event::Paste(text) => {
                     if !text.is_empty() {
-                        term.scrollback_offset = 0;
-                        term.parser.screen_mut().set_scrollback(0);
+                        reset_scrollback(term);
                         let _ = term.writer.write_bytes(text.into_bytes());
                     }
                 }
                 Event::Text(text) => {
                     if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
-                        term.scrollback_offset = 0;
-                        term.parser.screen_mut().set_scrollback(0);
+                        reset_scrollback(term);
                         let _ = term.writer.write_bytes(text.into_bytes());
                     }
                 }
                 Event::Ime(ImeEvent::Commit(text)) => {
                     if !text.is_empty() {
-                        term.scrollback_offset = 0;
-                        term.parser.screen_mut().set_scrollback(0);
+                        reset_scrollback(term);
                         let _ = term.writer.write_bytes(text.into_bytes());
                     }
                 }
@@ -232,8 +267,7 @@ pub fn show_terminal_panel(
                         continue;
                     }
                     if let Some(bytes) = encode_terminal_key(key, modifiers) {
-                        term.scrollback_offset = 0;
-                        term.parser.screen_mut().set_scrollback(0);
+                        reset_scrollback(term);
                         let _ = term.writer.write_bytes(bytes);
                     }
                 }
@@ -242,77 +276,91 @@ pub fn show_terminal_panel(
         }
     }
 
-    // Paint terminal background & VT100 cell grid
+    // Paint terminal background & cached run-batched VT100 grid
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme::BG_TERMINAL);
 
-    let screen = term.parser.screen();
-    let (rows_nz, cols_nz) = screen.size();
-    let rows = rows_nz.get();
-    let cols = cols_nz.get();
-    let (cur_row, cur_col) = screen.cursor_position();
-    let show_cursor = !screen.hide_cursor() && term.scrollback_offset == 0 && !term.exited;
+    let (rows, cols, cur_row, cur_col, show_cursor) = {
+        let screen = term.parser.screen();
+        let (rows_nz, cols_nz) = screen.size();
+        let (cr, cc) = screen.cursor_position();
+        let sc = !screen.hide_cursor() && term.scrollback_offset == 0 && !term.exited;
+        (rows_nz.get(), cols_nz.get(), cr, cc, sc)
+    };
+
+    let font_size_bits = font_size.to_bits();
+    if term.render_cache.revision != term.render_revision
+        || term.render_cache.rows != rows
+        || term.render_cache.cols != cols
+        || term.render_cache.font_size_bits != font_size_bits
+    {
+        rebuild_terminal_cache(
+            ui.ctx(),
+            term.parser.screen(),
+            &font_id,
+            font_size_bits,
+            term.render_revision,
+            &mut term.render_cache,
+        );
+    }
 
     let origin = rect.min + Vec2::new(pad_x, pad_y);
 
-    for row in 0..rows {
-        let y = origin.y + f32::from(row) * cell_h;
-        for col in 0..cols {
-            let Some(cell) = screen.cell(row, col) else {
-                continue;
-            };
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let x = origin.x + f32::from(col) * cell_w;
-            let width_cells = if cell.is_wide() { 2.0 } else { 1.0 };
+    // 1. Batched non-default cell background rectangles
+    for bg in &term.render_cache.bg_rects {
+        let x = origin.x + f32::from(bg.col_start) * cell_w;
+        let y = origin.y + f32::from(bg.row) * cell_h;
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(x, y), Vec2::new(f32::from(bg.col_span) * cell_w, cell_h)),
+            0.0,
+            bg.color,
+        );
+    }
 
-            let mut fg = vt100_color_to_color32(cell.fgcolor(), true);
-            let mut bg = vt100_color_to_color32(cell.bgcolor(), false);
-            if cell.inverse() {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if cell.dim() {
-                fg = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 160);
-            }
+    // 2. Cached row-batched text galleys + underlines
+    for run in &term.render_cache.text_runs {
+        let x = origin.x + f32::from(run.col_start) * cell_w;
+        let y = origin.y + f32::from(run.row) * cell_h;
+        painter.galley(Pos2::new(x, y), run.galley.clone(), run.color);
+        if run.underline {
+            painter.line_segment(
+                [
+                    Pos2::new(x, y + cell_h - 1.5),
+                    Pos2::new(x + f32::from(run.col_span) * cell_w, y + cell_h - 1.5),
+                ],
+                egui::Stroke::new(1.0, run.color),
+            );
+        }
+    }
 
-            let is_cursor_cell = show_cursor && row == cur_row && col == cur_col;
-            if is_cursor_cell {
-                let cursor_fill = if has_focus {
-                    theme::ACCENT_BLUE
-                } else {
-                    theme::BORDER_STRONG
-                };
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w * width_cells, cell_h)),
-                    0.0,
-                    cursor_fill,
-                );
-                fg = theme::BG_TERMINAL;
-            } else if bg != theme::BG_TERMINAL {
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w * width_cells, cell_h)),
-                    0.0,
-                    bg,
-                );
-            }
-
+    // 3. Cursor overlay painted independently so focus/blink never invalidates the grid cache
+    if show_cursor && cur_row < rows && cur_col < cols {
+        let screen = term.parser.screen();
+        let cursor_cell = screen.cell(cur_row, cur_col);
+        let width_cells = if cursor_cell.is_some_and(|c| c.is_wide()) {
+            2.0
+        } else {
+            1.0
+        };
+        let cx = origin.x + f32::from(cur_col) * cell_w;
+        let cy = origin.y + f32::from(cur_row) * cell_h;
+        let cursor_fill = if has_focus {
+            theme::ACCENT_BLUE
+        } else {
+            theme::BORDER_STRONG
+        };
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w * width_cells, cell_h)),
+            0.0,
+            cursor_fill,
+        );
+        if let Some(cell) = cursor_cell {
             let text = cell.contents();
             if !text.is_empty() && text != " " {
-                let galley = ui
-                    .ctx()
-                    .fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), fg));
-                painter.galley(Pos2::new(x, y), galley, fg);
-            }
-
-            if cell.underline() {
-                painter.line_segment(
-                    [
-                        Pos2::new(x, y + cell_h - 1.5),
-                        Pos2::new(x + cell_w * width_cells, y + cell_h - 1.5),
-                    ],
-                    egui::Stroke::new(1.0, fg),
-                );
+                let galley = ui.ctx().fonts_mut(|f| {
+                    f.layout_no_wrap(text.to_string(), font_id.clone(), theme::BG_TERMINAL)
+                });
+                painter.galley(Pos2::new(cx, cy), galley, theme::BG_TERMINAL);
             }
         }
     }
@@ -349,6 +397,210 @@ pub fn show_terminal_panel(
     }
 
     action
+}
+
+/// Rebuilds the cached, run-batched background rects and shaped text galleys for the VT100 grid.
+///
+/// Consecutive printable ASCII cells with identical `(fg, underline)` (including single spaces
+/// between words) are coalesced into a single `Galley` per run — reducing text shaping calls by
+/// ~100x on wide terminals while still placing wide/CJK/Unicode glyphs at exact column positions.
+fn rebuild_terminal_cache(
+    ctx: &egui::Context,
+    screen: &vt100::Screen,
+    font_id: &FontId,
+    font_size_bits: u32,
+    revision: u64,
+    cache: &mut CachedTerminalGrid,
+) {
+    let (rows_nz, cols_nz) = screen.size();
+    let rows = rows_nz.get();
+    let cols = cols_nz.get();
+
+    cache.revision = revision;
+    cache.rows = rows;
+    cache.cols = cols;
+    cache.font_size_bits = font_size_bits;
+    cache.bg_rects.clear();
+    cache.text_runs.clear();
+
+    struct PendingTextRun {
+        row: u16,
+        col_start: u16,
+        col_span: u16,
+        color: Color32,
+        underline: bool,
+        text: String,
+    }
+
+    let mut pending_runs: Vec<PendingTextRun> = Vec::with_capacity(usize::from(rows) * 2);
+
+    for row in 0..rows {
+        let mut active_bg: Option<(u16, u16, Color32)> = None;
+        let mut active_ascii: Option<(u16, Color32, bool, String, usize)> = None;
+
+        let flush_ascii = |active: &mut Option<(u16, Color32, bool, String, usize)>,
+                           out: &mut Vec<PendingTextRun>| {
+            if let Some((col_start, color, underline, mut text, trailing_spaces)) = active.take() {
+                if !underline && trailing_spaces > 0 {
+                    let keep = text.len().saturating_sub(trailing_spaces);
+                    text.truncate(keep);
+                }
+                if !text.is_empty() {
+                    let col_span = text.len() as u16;
+                    out.push(PendingTextRun {
+                        row,
+                        col_start,
+                        col_span,
+                        color,
+                        underline,
+                        text,
+                    });
+                }
+            }
+        };
+
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                flush_ascii(&mut active_ascii, &mut pending_runs);
+                if let Some((start, span, color)) = active_bg.take() {
+                    cache.bg_rects.push(CachedBgRect {
+                        row,
+                        col_start: start,
+                        col_span: span,
+                        color,
+                    });
+                }
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+
+            let width_u16: u16 = if cell.is_wide() { 2 } else { 1 };
+            let mut fg = vt100_color_to_color32(cell.fgcolor(), true);
+            let mut bg = vt100_color_to_color32(cell.bgcolor(), false);
+            if cell.inverse() {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.dim() {
+                fg = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 160);
+            }
+            let underline = cell.underline();
+
+            // Merge adjacent non-default background fills on the same row
+            if bg != theme::BG_TERMINAL {
+                match &mut active_bg {
+                    Some((start, span, prev_color))
+                        if *prev_color == bg && *start + *span == col =>
+                    {
+                        *span += width_u16;
+                    }
+                    other => {
+                        if let Some((start, span, color)) = other.take() {
+                            cache.bg_rects.push(CachedBgRect {
+                                row,
+                                col_start: start,
+                                col_span: span,
+                                color,
+                            });
+                        }
+                        *other = Some((col, width_u16, bg));
+                    }
+                }
+            } else if let Some((start, span, color)) = active_bg.take() {
+                cache.bg_rects.push(CachedBgRect {
+                    row,
+                    col_start: start,
+                    col_span: span,
+                    color,
+                });
+            }
+
+            let text = cell.contents();
+            let is_blank = text.is_empty() || text == " ";
+            if is_blank {
+                if let Some((start, run_fg, run_ul, run_text, trailing_spaces)) = &mut active_ascii
+                {
+                    let expected_col = *start + run_text.len() as u16;
+                    if expected_col == col && (*run_ul == underline) && (!underline || *run_fg == fg)
+                    {
+                        // Bridge small gaps of spaces inside a run so a whole sentence becomes 1 galley
+                        if *trailing_spaces < 4 || underline {
+                            run_text.push(' ');
+                            *trailing_spaces += 1;
+                            continue;
+                        }
+                    }
+                    flush_ascii(&mut active_ascii, &mut pending_runs);
+                }
+                if underline {
+                    active_ascii = Some((col, fg, true, " ".to_string(), 0));
+                }
+                continue;
+            }
+
+            let bytes = text.as_bytes();
+            let is_single_ascii = !cell.is_wide() && bytes.len() == 1 && bytes[0].is_ascii_graphic();
+            if is_single_ascii {
+                let ch = bytes[0] as char;
+                let can_extend = matches!(
+                    &active_ascii,
+                    Some((start, run_fg, run_ul, run_text, _))
+                        if *run_fg == fg
+                            && *run_ul == underline
+                            && *start + run_text.len() as u16 == col
+                );
+                if can_extend {
+                    if let Some((_, _, _, run_text, trailing_spaces)) = &mut active_ascii {
+                        run_text.push(ch);
+                        *trailing_spaces = 0;
+                    }
+                } else {
+                    flush_ascii(&mut active_ascii, &mut pending_runs);
+                    let mut buf = String::with_capacity(32);
+                    buf.push(ch);
+                    active_ascii = Some((col, fg, underline, buf, 0));
+                }
+            } else {
+                // Non-ASCII / wide / grapheme cell: anchor at exact column so monospace grid stays crisp
+                flush_ascii(&mut active_ascii, &mut pending_runs);
+                pending_runs.push(PendingTextRun {
+                    row,
+                    col_start: col,
+                    col_span: width_u16,
+                    color: fg,
+                    underline,
+                    text: text.to_string(),
+                });
+            }
+        }
+
+        flush_ascii(&mut active_ascii, &mut pending_runs);
+        if let Some((start, span, color)) = active_bg.take() {
+            cache.bg_rects.push(CachedBgRect {
+                row,
+                col_start: start,
+                col_span: span,
+                color,
+            });
+        }
+    }
+
+    // Shape all runs under a single fonts lock acquisition
+    ctx.fonts_mut(|f| {
+        cache.text_runs.reserve(pending_runs.len());
+        for run in pending_runs {
+            let galley = f.layout_no_wrap(run.text, font_id.clone(), run.color);
+            cache.text_runs.push(CachedTextRun {
+                row: run.row,
+                col_start: run.col_start,
+                col_span: run.col_span,
+                color: run.color,
+                underline: run.underline,
+                galley,
+            });
+        }
+    });
 }
 
 /// Translates egui key + modifiers into raw VT100/xterm bytes for the remote PTY.
@@ -703,5 +955,87 @@ mod tests {
             false,
         );
         assert!(!focused, "clicking outside should surrender terminal focus");
+    }
+
+    #[test]
+    fn terminal_panel_debounces_drag_resizes_and_caches_batched_runs() {
+        use yare_remote::{PtyCommand, PtyWriter};
+
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_terminal_debounce_cache");
+        let (writer, mut rx) = PtyWriter::channel();
+        let mut terminals = vec![TerminalTab::new(1, "Shell #1".to_string(), writer, 80, 24)];
+        terminals[0].process_bytes(b"hello world from yare terminal line\r\n");
+
+        let run_at_width = |terminals: &mut [TerminalTab], width: f32, pointer_down: bool| {
+            let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 360.0));
+            let mut events = Vec::new();
+            if pointer_down {
+                events.push(Event::PointerButton {
+                    pos: Pos2::new(width - 4.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                });
+            } else {
+                events.push(Event::PointerButton {
+                    pos: Pos2::new(width - 4.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::bottom("test_term_debounce_panel")
+                        .exact_size(200.0)
+                        .show(ui, |ui| {
+                            show_terminal_panel(ui, terminals, Some(0), true, focus_id, false);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        // Initial render flushes initial resize & builds batched row cache (1 run for the whole ASCII line!)
+        run_at_width(&mut terminals, 720.0, false);
+        assert_eq!(
+            terminals[0].render_cache.text_runs.len(),
+            1,
+            "entire ASCII sentence should be batched into 1 galley instead of per-cell galleys"
+        );
+        while rx.try_recv().is_ok() {}
+
+        // Simulate dragging the window across 4 widths while pointer is held down: ZERO remote resizes sent!
+        for w in [760.0, 820.0, 880.0, 960.0] {
+            run_at_width(&mut terminals, w, true);
+        }
+        let mut mid_drag_resizes = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, PtyCommand::Resize { .. }) {
+                mid_drag_resizes += 1;
+            }
+        }
+        assert_eq!(
+            mid_drag_resizes, 0,
+            "dragging resize must be debounced rather than flooding SIGWINCH every frame"
+        );
+
+        // Once debounce settles after release, exactly ONE final resize is emitted
+        std::thread::sleep(Duration::from_millis(95));
+        run_at_width(&mut terminals, 960.0, false);
+        let mut final_resizes = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let PtyCommand::Resize { cols, rows } = cmd {
+                final_resizes.push((cols, rows));
+            }
+        }
+        assert_eq!(final_resizes.len(), 1, "expected exactly 1 coalesced resize");
+        assert_eq!(final_resizes[0].0, u32::from(terminals[0].cols));
     }
 }

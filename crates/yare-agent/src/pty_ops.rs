@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use std::sync::Condvar;
@@ -15,6 +16,8 @@ pub struct LocalPty {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    pending_resize: Mutex<Option<(u32, u32)>>,
+    resize_in_flight: AtomicBool,
 }
 
 impl LocalPty {
@@ -69,7 +72,7 @@ impl LocalPty {
         std::thread::Builder::new()
             .name(format!("yare-pty-{pty_id}"))
             .spawn(move || {
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 32768];
                 #[cfg(windows)]
                 let mut dsr_state = 0usize;
                 #[cfg(windows)]
@@ -146,6 +149,8 @@ impl LocalPty {
             master: Mutex::new(pair.master),
             writer,
             child: child_arc,
+            pending_resize: Mutex::new(None),
+            resize_in_flight: AtomicBool::new(false),
         })
     }
 
@@ -165,6 +170,44 @@ impl LocalPty {
                 pixel_height: 0,
             });
         }
+    }
+
+    /// Coalesces rapid resize requests and executes them off the async reactor so
+    /// ConPTY / SIGWINCH redraws never stall the transport loop.
+    pub fn schedule_resize(self: &Arc<Self>, cols: u32, rows: u32) {
+        if let Ok(mut slot) = self.pending_resize.lock() {
+            *slot = Some((cols, rows));
+        }
+        if self
+            .resize_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            loop {
+                let next = this.pending_resize.lock().ok().and_then(|mut s| s.take());
+                match next {
+                    Some((c, r)) => this.resize(c, r),
+                    None => {
+                        this.resize_in_flight.store(false, Ordering::Release);
+                        // Re-check in case another resize raced before storing false
+                        let raced = this.pending_resize.lock().ok().is_some_and(|s| s.is_some());
+                        if raced
+                            && this
+                                .resize_in_flight
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     pub fn kill(&self) {
