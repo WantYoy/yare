@@ -11,3 +11,6 @@ extensions = ["go"]
 command = "gopls"
 args = []
 trigger_characters = ["."]
+
+[lsp.initialization_options]
+semanticTokens = true

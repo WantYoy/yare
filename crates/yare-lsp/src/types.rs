@@ -116,6 +116,25 @@ pub struct LspFoldingRange {
     pub kind: Option<String>,
 }
 
+/// Legend advertised by an LSP server's `semanticTokensProvider`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LspSemanticTokensLegend {
+    pub token_types: Vec<String>,
+    pub token_modifiers: Vec<String>,
+}
+
+/// Decoded semantic highlight token returned by an LSP plugin (`textDocument/semanticTokens/full`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSemanticToken {
+    pub line: u32,
+    /// 0-based UTF-16 code unit offset on `line`.
+    pub start_char: u32,
+    /// Length in UTF-16 code units.
+    pub length: u32,
+    pub token_type: String,
+    pub modifiers: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum LspEvent {
     Diagnostics {
@@ -424,4 +443,52 @@ pub(crate) fn parse_folding_range(v: &Value) -> Option<LspFoldingRange> {
         end_line,
         kind,
     })
+}
+
+/// Decodes LSP 3.16+ relative 5-integer semantic tokens payload (`[deltaLine, deltaStart, len, type, mods]`).
+pub fn decode_semantic_tokens(
+    data: &[u64],
+    legend: &LspSemanticTokensLegend,
+) -> Vec<LspSemanticToken> {
+    let mut out = Vec::with_capacity(data.len() / 5);
+    let mut cur_line: u32 = 0;
+    let mut cur_char: u32 = 0;
+
+    for chunk in data.as_chunks::<5>().0 {
+        let delta_line = chunk[0] as u32;
+        let delta_start = chunk[1] as u32;
+        let length = chunk[2] as u32;
+        let type_idx = chunk[3] as usize;
+        let mod_bits = chunk[4];
+
+        if delta_line > 0 {
+            cur_line = cur_line.saturating_add(delta_line);
+            cur_char = delta_start;
+        } else {
+            cur_char = cur_char.saturating_add(delta_start);
+        }
+
+        if length == 0 {
+            continue;
+        }
+        let Some(token_type) = legend.token_types.get(type_idx) else {
+            continue;
+        };
+
+        let mut modifiers = Vec::new();
+        for (bit_idx, name) in legend.token_modifiers.iter().enumerate() {
+            if bit_idx < 64 && (mod_bits & (1u64 << bit_idx)) != 0 {
+                modifiers.push(name.clone());
+            }
+        }
+
+        out.push(LspSemanticToken {
+            line: cur_line,
+            start_char: cur_char,
+            length,
+            token_type: token_type.clone(),
+            modifiers,
+        });
+    }
+    out
 }

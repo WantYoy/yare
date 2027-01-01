@@ -1,4 +1,6 @@
-use sweeteditor::{FONT_STYLE_BOLD, FONT_STYLE_ITALIC, FONT_STYLE_NORMAL, TextStyle};
+use sweeteditor::{
+    FONT_STYLE_BOLD, FONT_STYLE_ITALIC, FONT_STYLE_NORMAL, FONT_STYLE_STRIKETHROUGH, TextStyle,
+};
 
 /// Ordered list of Tree-sitter capture names recognized by `yare-syntax`.
 /// Index `i` maps to SweetEditor style ID `(i + 1) as u32`.
@@ -57,6 +59,13 @@ pub fn dark_syntax_styles() -> Vec<(u32, TextStyle)> {
         (argb(0xFF, 0xD4, 0xD4, 0xD4), FONT_STYLE_NORMAL), // 20: punctuation.delimiter (#D4D4D4)
         (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_ITALIC), // 21: label (#C586C0)
         (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 22: constructor (#4EC9B0)
+        // Extended styles for LSP semantic tokens & declarative plugin highlighters
+        (argb(0xFF, 0x4E, 0xC9, 0xB0), FONT_STYLE_NORMAL), // 23: namespace (#4EC9B0)
+        (argb(0xFF, 0x9C, 0xDC, 0xFE), FONT_STYLE_NORMAL), // 24: variable (#9CDCFE)
+        (argb(0xFF, 0x4F, 0xC1, 0xFF), FONT_STYLE_NORMAL), // 25: enumMember / readonly (#4FC1FF)
+        (argb(0xFF, 0xC5, 0x86, 0xC0), FONT_STYLE_NORMAL), // 26: decorator / modifier (#C586C0)
+        (argb(0xFF, 0x9D, 0x9D, 0x9D), FONT_STYLE_STRIKETHROUGH), // 27: deprecated
+        (argb(0xFF, 0xD1, 0x69, 0x69), FONT_STYLE_NORMAL), // 28: regexp (#D16969)
     ];
 
     entries
@@ -73,4 +82,43 @@ pub fn dark_syntax_styles() -> Vec<(u32, TextStyle)> {
             )
         })
         .collect()
+}
+
+/// Maps an LSP semantic token type (plus modifiers) or a declarative plugin scope name
+/// into a SweetEditor style ID registered by `dark_syntax_styles()`.
+pub fn style_id_for_scope(scope: &str, modifiers: &[String]) -> Option<u32> {
+    if modifiers.iter().any(|m| m.eq_ignore_ascii_case("deprecated")) {
+        return Some(27);
+    }
+    let is_readonly = modifiers.iter().any(|m| m.eq_ignore_ascii_case("readonly"));
+
+    match scope.to_ascii_lowercase().as_str() {
+        "comment" => Some(1),
+        "keyword" => Some(2),
+        "modifier" => Some(2),
+        "type" | "class" | "enum" | "interface" | "struct" | "typeparameter" => Some(3),
+        "type.builtin" => Some(4),
+        "function" => Some(5),
+        "function.builtin" => Some(6),
+        "method" | "function.method" => Some(7),
+        "macro" | "function.macro" => Some(8),
+        "string" => Some(9),
+        "escape" => Some(10),
+        "number" => Some(11),
+        "constant" | "enummember" => Some(12),
+        "constant.builtin" => Some(13),
+        "property" => Some(14),
+        "operator" => Some(15),
+        "attribute" | "decorator" => Some(16),
+        "variable.builtin" => Some(17),
+        "parameter" | "variable.parameter" => Some(18),
+        "punctuation.bracket" => Some(19),
+        "punctuation.delimiter" => Some(20),
+        "label" => Some(21),
+        "constructor" => Some(22),
+        "namespace" | "module" => Some(23),
+        "variable" | "event" => Some(if is_readonly { 25 } else { 24 }),
+        "regexp" => Some(28),
+        _ => None,
+    }
 }

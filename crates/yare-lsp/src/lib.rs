@@ -8,8 +8,8 @@ pub use framing::{LspFrameDecoder, encode_lsp_message};
 pub use transport::LspTransport;
 pub use types::{
     LspCompletionItem, LspDiagnostic, LspEvent, LspFoldingRange, LspHover, LspLocation,
-    LspPosition, LspRange, LspSeverity, LspTextEdit, path_to_uri, strip_snippet_placeholders,
-    uri_to_path,
+    LspPosition, LspRange, LspSemanticToken, LspSemanticTokensLegend, LspSeverity, LspTextEdit,
+    decode_semantic_tokens, path_to_uri, strip_snippet_placeholders, uri_to_path,
 };
 
 #[cfg(test)]
@@ -102,7 +102,14 @@ mod tests {
                                             "hoverProvider": true,
                                             "definitionProvider": true,
                                             "documentFormattingProvider": true,
-                                            "foldingRangeProvider": true
+                                            "foldingRangeProvider": true,
+                                            "semanticTokensProvider": {
+                                                "legend": {
+                                                    "tokenTypes": ["keyword", "function", "variable", "type"],
+                                                    "tokenModifiers": ["declaration", "readonly", "deprecated"]
+                                                },
+                                                "full": true
+                                            }
                                         }
                                     }
                                 }),
@@ -232,6 +239,25 @@ mod tests {
                                 }),
                             );
                         }
+                        "textDocument/semanticTokens/full" => {
+                            // Line 0 col 0 len 3 -> keyword (0), mods=0
+                            // Line 0 col 4 len 5 -> function (1), mods=0b101 (declaration|deprecated)
+                            // Line 2 col 2 len 4 -> variable (2), mods=0b010 (readonly)
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "data": [
+                                            0, 0, 3, 0, 0,
+                                            0, 4, 5, 1, 5,
+                                            2, 2, 4, 2, 2
+                                        ]
+                                    }
+                                }),
+                            );
+                        }
                         "shutdown" => {
                             send(
                                 &server_out_tx,
@@ -323,6 +349,22 @@ mod tests {
         assert_eq!(folds[0].kind.as_deref(), Some("imports"));
         assert_eq!(folds[1].start_line, 6);
         assert_eq!(folds[1].end_line, 18);
+
+        // Plugin-provided semantic highlighting (`textDocument/semanticTokens/full`)
+        assert!(client.supports_semantic_tokens());
+        let sem = client
+            .semantic_tokens_full("file:///workspace/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(sem.len(), 3);
+        assert_eq!((sem[0].line, sem[0].start_char, sem[0].length), (0, 0, 3));
+        assert_eq!(sem[0].token_type, "keyword");
+        assert_eq!((sem[1].line, sem[1].start_char, sem[1].length), (0, 4, 5));
+        assert_eq!(sem[1].token_type, "function");
+        assert!(sem[1].modifiers.iter().any(|m| m == "deprecated"));
+        assert_eq!((sem[2].line, sem[2].start_char, sem[2].length), (2, 2, 4));
+        assert_eq!(sem[2].token_type, "variable");
+        assert!(sem[2].modifiers.iter().any(|m| m == "readonly"));
 
         client.shutdown().await;
         let _ = mock_server.await;

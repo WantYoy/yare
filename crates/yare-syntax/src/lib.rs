@@ -1,12 +1,14 @@
 pub mod folding;
 pub mod highlighter;
 pub mod language;
+pub mod plugin_highlight;
 pub mod theme;
 
 pub use folding::{StructureAnalysis, analyze_structure};
 pub use highlighter::SyntaxEngine;
 pub use language::LanguageId;
-pub use theme::{HIGHLIGHT_NAMES, dark_syntax_styles};
+pub use plugin_highlight::{CustomHighlightRules, highlight_with_custom_rules};
+pub use theme::{HIGHLIGHT_NAMES, dark_syntax_styles, style_id_for_scope};
 
 #[cfg(test)]
 mod tests {
@@ -107,5 +109,36 @@ jobs:
             "expected nested YAML fold (1..=4), got {:?}",
             yaml.fold_regions
         );
+    }
+
+    #[test]
+    fn highlights_source_with_plugin_declarative_rules_and_utf16_columns() {
+        let rules = CustomHighlightRules {
+            line_comments: vec!["//".to_string()],
+            block_comment: Some(("/*".to_string(), "*/".to_string())),
+            string_delimiters: vec!['"', '`'],
+            keywords: vec!["func".to_string(), "return".to_string()],
+            types: vec!["int".to_string(), "string".to_string()],
+            constants: vec!["nil".to_string()],
+            prefix_rules: vec![("@".to_string(), "attribute".to_string())],
+            case_insensitive: false,
+        };
+        let src = "@route\nfunc greet(s string) int {\n    /* multi\n       comment */\n    return 42 // 你好\n}\n";
+        let lines = highlight_with_custom_rules(src, &rules);
+        // Line 0: `@route` -> attribute (style 16)
+        assert!(lines[0].1.iter().any(|s| s.column == 0 && s.length == 6 && s.style_id == 16));
+        // Line 1: `func` (keyword=2), `greet` (function=5), `string` (type=3), `int` (type=3)
+        let l1 = &lines.iter().find(|(l, _)| *l == 1).unwrap().1;
+        assert!(l1.iter().any(|s| s.column == 0 && s.length == 4 && s.style_id == 2));
+        assert!(l1.iter().any(|s| s.column == 5 && s.length == 5 && s.style_id == 5));
+        assert!(l1.iter().any(|s| s.column == 13 && s.length == 6 && s.style_id == 3));
+        // Line 2 & 3: multi-line block comment (comment=1)
+        assert!(lines.iter().any(|(l, s)| *l == 2 && s[0].style_id == 1));
+        assert!(lines.iter().any(|(l, s)| *l == 3 && s[0].style_id == 1));
+        // Line 4: `return` (keyword=2), `42` (number=11), `// 你好` (comment=1)
+        let l4 = &lines.iter().find(|(l, _)| *l == 4).unwrap().1;
+        assert!(l4.iter().any(|s| s.style_id == 2));
+        assert!(l4.iter().any(|s| s.style_id == 11));
+        assert!(l4.iter().any(|s| s.style_id == 1));
     }
 }

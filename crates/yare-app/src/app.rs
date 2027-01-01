@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, RichText, Stroke, Vec2, Window};
 use sweeteditor::{
     AutoIndentMode, CurrentLineRenderMode, DiagnosticSeverity, DiagnosticSpan, Document, Editor,
-    EditorOptions, FoldArrowMode, FoldRegion, ScrollbarConfig, SpanLayer, WrapMode,
+    EditorOptions, FoldArrowMode, FoldRegion, ScrollbarConfig, SpanLayer, StyleSpan, WrapMode,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -14,14 +14,20 @@ use yare_lsp::{
     LspClient, LspCompletionItem, LspDiagnostic, LspEvent, LspSeverity, LspTextEdit, LspTransport,
     path_to_uri, uri_to_path,
 };
-use yare_plugin::{PluginRegistry, ResolvedLspPlugin, remove_plugin_at, save_plugin_manifest};
+use yare_plugin::{
+    PluginHighlightConfig, PluginRegistry, ResolvedLspPlugin, remove_plugin_at,
+    save_plugin_manifest,
+};
 use yare_remote::{
     ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
     PtyEvent, RelayBackend, RemoteBackend, RemoteEntry, SshBackend, YareConfig,
     list_online_machines, load_config, load_ssh_config_hosts, parent_remote_path,
     remote_file_name, save_config,
 };
-use yare_syntax::{LanguageId, SyntaxEngine, analyze_structure, dark_syntax_styles};
+use yare_syntax::{
+    CustomHighlightRules, LanguageId, SyntaxEngine, analyze_structure, dark_syntax_styles,
+    highlight_with_custom_rules, style_id_for_scope,
+};
 
 use crate::dialogs::{self, DialogOutcome};
 use crate::local_fs;
@@ -363,6 +369,7 @@ impl YareApp {
                 if uri_changed {
                     tab.lsp_opened = false;
                     tab.lsp_folding_active = false;
+                    let _ = tab.editor.clear_highlights_layer(SpanLayer::Semantic);
                 }
 
                 let parent_dir = local_fs::parent_local_path(&path_str);
@@ -721,7 +728,8 @@ impl YareApp {
     }
 
     fn create_editor_tab(&mut self, source: TabSource, content: String, initial_dirty: bool) {
-        let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+        let egui_ctx = self.egui_ctx.clone();
+        let mut measurer = EguiTextMeasurer::new(&egui_ctx, self.config.editor.font_size);
         let mut editor = Editor::new(&EditorOptions::default(), &mut measurer);
         let _ = editor.set_render_colors(&theme::editor_render_colors());
         let _ = editor.set_range_effect_styles(&theme::editor_range_effect_styles());
@@ -780,11 +788,9 @@ impl YareApp {
             TabSource::Untitled { .. } => None,
             TabSource::Local(_) | TabSource::Remote(_) => LanguageId::from_path(&path),
         };
-        if let Some(lang) = language {
-            let spans = self.syntax.highlight(lang, &content);
-            if !spans.is_empty() {
-                let _ = editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
-            }
+        let spans = self.compute_base_syntax_spans(&path, language, &content);
+        if !spans.is_empty() {
+            let _ = editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
         }
 
         let lsp_uri = match &source {
@@ -1063,6 +1069,10 @@ impl YareApp {
                             == Some(key.clone())
                         {
                             self.tabs[i].lsp_opened = false;
+                            let _ = self.tabs[i]
+                                .editor
+                                .clear_highlights_layer(SpanLayer::Semantic);
+                            self.tabs[i].render_model = None;
                             if self.tabs[i].lsp_folding_active {
                                 self.tabs[i].lsp_folding_active = false;
                                 self.tabs[i].needs_highlight = true;
@@ -1198,17 +1208,78 @@ impl YareApp {
                         }
                     }
                 }
+                AppEvent::LspSemanticTokens {
+                    scope,
+                    uri,
+                    version,
+                    tokens,
+                } => {
+                    let is_remote = scope == LspScope::Remote;
+                    let path = uri_to_path(&uri, is_remote);
+                    let mut by_line: HashMap<u32, Vec<StyleSpan>> = HashMap::new();
+                    for tok in &tokens {
+                        if let Some(style_id) = style_id_for_scope(&tok.token_type, &tok.modifiers) {
+                            by_line.entry(tok.line).or_default().push(StyleSpan {
+                                column: tok.start_char,
+                                length: tok.length,
+                                style_id,
+                            });
+                        }
+                    }
+                    let mut batch: Vec<(u32, Vec<StyleSpan>)> = by_line
+                        .into_iter()
+                        .map(|(line, mut spans)| {
+                            spans.sort_by_key(|s| s.column);
+                            (line, spans)
+                        })
+                        .collect();
+                    batch.sort_by_key(|(line, _)| *line);
+
+                    for tab in &mut self.tabs {
+                        if tab.source.is_remote() == is_remote
+                            && tab.lsp_version == version
+                            && (tab.lsp_uri.as_deref() == Some(uri.as_str())
+                                || paths_equivalent(&tab.path, &path, is_remote))
+                        {
+                            let _ = tab.editor.clear_highlights_layer(SpanLayer::Semantic);
+                            if !batch.is_empty() {
+                                let _ = tab
+                                    .editor
+                                    .set_batch_line_spans(SpanLayer::Semantic, &batch);
+                            }
+                            tab.render_model = None;
+                        }
+                    }
+                }
             }
         }
     }
 
+    /// Computes base lexical syntax spans (`SpanLayer::Syntax`), prioritizing any installed &
+    /// enabled plugin's declarative `[highlight]` rules ahead of built-in Tree-sitter highlighting.
+    fn compute_base_syntax_spans(
+        &mut self,
+        path: &str,
+        language: Option<LanguageId>,
+        text: &str,
+    ) -> Vec<(u32, Vec<StyleSpan>)> {
+        if let Some(plugin_hl) = self.plugins.resolve_highlight_for_path(path) {
+            let rules = plugin_highlight_to_rules(&plugin_hl.config);
+            return highlight_with_custom_rules(text, &rules);
+        }
+        if let Some(lang) = language {
+            return self.syntax.highlight(lang, text);
+        }
+        Vec::new()
+    }
+
     fn refresh_debounced_syntax(&mut self) {
         let tab_size = usize::from(self.config.editor.tab_size);
-        for tab in &mut self.tabs {
-            if !tab.needs_highlight {
+        for i in 0..self.tabs.len() {
+            if !self.tabs[i].needs_highlight {
                 continue;
             }
-            let ready = tab
+            let ready = self.tabs[i]
                 .last_edit_at
                 .map(|t| t.elapsed() >= Duration::from_millis(120))
                 .unwrap_or(true);
@@ -1217,24 +1288,26 @@ impl YareApp {
                     .request_repaint_after(Duration::from_millis(130));
                 continue;
             }
-            tab.needs_highlight = false;
-            if let Some(doc) = tab.editor.document() {
-                let text = doc.text_utf8();
-                if let Some(lang) = tab.language {
-                    let spans = self.syntax.highlight(lang, &text);
-                    let _ = tab.editor.clear_highlights_layer(SpanLayer::Syntax);
-                    if !spans.is_empty() {
-                        let _ = tab.editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
-                    }
-                }
-                let structure = analyze_structure(&text, tab_size);
-                // Only apply language-agnostic indentation folding when no LSP plugin owns folding
-                if !tab.lsp_folding_active {
-                    let _ = tab.editor.set_fold_regions(&structure.fold_regions);
-                }
-                let _ = tab.editor.set_indent_guides(&structure.indent_guides);
-                tab.render_model = None;
+            self.tabs[i].needs_highlight = false;
+            let Some(text) = self.tabs[i].editor.document().map(|d| d.text_utf8()) else {
+                continue;
+            };
+            let path = self.tabs[i].path.clone();
+            let lang = self.tabs[i].language;
+            let spans = self.compute_base_syntax_spans(&path, lang, &text);
+            let structure = analyze_structure(&text, tab_size);
+
+            let tab = &mut self.tabs[i];
+            let _ = tab.editor.clear_highlights_layer(SpanLayer::Syntax);
+            if !spans.is_empty() {
+                let _ = tab.editor.set_batch_line_spans(SpanLayer::Syntax, &spans);
             }
+            // Only apply language-agnostic indentation folding when no LSP plugin owns folding
+            if !tab.lsp_folding_active {
+                let _ = tab.editor.set_fold_regions(&structure.fold_regions);
+            }
+            let _ = tab.editor.set_indent_guides(&structure.indent_guides);
+            tab.render_model = None;
         }
     }
 
@@ -1367,14 +1440,15 @@ impl YareApp {
             }
         }
 
-        // Clear diagnostics on tabs that no longer have an enabled plugin; launch newly matched ones
+        // Refresh highlighting & diagnostics on open tabs after plugin install/enable/disable
         for i in 0..self.tabs.len() {
+            self.tabs[i].needs_highlight = true;
             if self.tab_lsp_binding(&self.tabs[i]).is_none() {
                 self.tabs[i].lsp_opened = false;
-                if self.tabs[i].lsp_folding_active {
-                    self.tabs[i].lsp_folding_active = false;
-                    self.tabs[i].needs_highlight = true;
-                }
+                let _ = self.tabs[i]
+                    .editor
+                    .clear_highlights_layer(SpanLayer::Semantic);
+                self.tabs[i].lsp_folding_active = false;
                 if !self.tabs[i].diagnostics.is_empty() {
                     self.tabs[i].diagnostics.clear();
                     apply_diagnostics_to_tab(&mut self.tabs[i]);
@@ -1606,24 +1680,15 @@ impl YareApp {
                     {
                         tab.lsp_opened = true;
                         tab.lsp_dirty_sync = false;
-                        if client.supports_folding_range() {
-                            let scope = key.0;
-                            let version = tab.lsp_version;
-                            let tx = self.event_tx.clone();
-                            let ctx = self.egui_ctx.clone();
-                            let uri_req = uri.clone();
-                            self.rt.spawn(async move {
-                                if let Ok(ranges) = client.folding_ranges(&uri_req).await {
-                                    let _ = tx.send(AppEvent::LspFoldingRanges {
-                                        scope,
-                                        uri: uri_req,
-                                        version,
-                                        ranges,
-                                    });
-                                    ctx.request_repaint();
-                                }
-                            });
-                        }
+                        spawn_lsp_document_enhancements(
+                            &self.rt,
+                            Arc::clone(&client),
+                            key.0,
+                            uri.clone(),
+                            tab.lsp_version,
+                            self.event_tx.clone(),
+                            self.egui_ctx.clone(),
+                        );
                     }
                 }
             } else if tab.lsp_dirty_sync {
@@ -1640,24 +1705,15 @@ impl YareApp {
                     let text = doc.text_utf8();
                     let _ = client.did_change(&uri, tab.lsp_version, &text);
                     tab.lsp_dirty_sync = false;
-                    if client.supports_folding_range() {
-                        let scope = key.0;
-                        let version = tab.lsp_version;
-                        let tx = self.event_tx.clone();
-                        let ctx = self.egui_ctx.clone();
-                        let uri_req = uri.clone();
-                        self.rt.spawn(async move {
-                            if let Ok(ranges) = client.folding_ranges(&uri_req).await {
-                                let _ = tx.send(AppEvent::LspFoldingRanges {
-                                    scope,
-                                    uri: uri_req,
-                                    version,
-                                    ranges,
-                                });
-                                ctx.request_repaint();
-                            }
-                        });
-                    }
+                    spawn_lsp_document_enhancements(
+                        &self.rt,
+                        Arc::clone(&client),
+                        key.0,
+                        uri.clone(),
+                        tab.lsp_version,
+                        self.event_tx.clone(),
+                        self.egui_ctx.clone(),
+                    );
                 }
             }
         }
@@ -3533,4 +3589,65 @@ fn apply_diagnostics_to_tab(tab: &mut EditorTab) {
     let batch: Vec<(u32, Vec<DiagnosticSpan>)> = by_line.into_iter().collect();
     let _ = tab.editor.set_batch_line_diagnostics(&batch);
     tab.render_model = None;
+}
+
+fn plugin_highlight_to_rules(cfg: &PluginHighlightConfig) -> CustomHighlightRules {
+    CustomHighlightRules {
+        line_comments: cfg.line_comments.clone(),
+        block_comment: cfg
+            .block_comment
+            .as_ref()
+            .map(|[open, close]| (open.clone(), close.clone())),
+        string_delimiters: cfg.string_delimiters.clone(),
+        keywords: cfg.keywords.clone(),
+        types: cfg.types.clone(),
+        constants: cfg.constants.clone(),
+        prefix_rules: cfg
+            .prefix_rules
+            .iter()
+            .map(|r| (r.prefix.clone(), r.scope.clone()))
+            .collect(),
+        case_insensitive: cfg.case_insensitive,
+    }
+}
+
+fn spawn_lsp_document_enhancements(
+    rt: &Runtime,
+    client: Arc<LspClient>,
+    scope: LspScope,
+    uri: String,
+    version: i32,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    if client.supports_folding_range() {
+        let client_f = Arc::clone(&client);
+        let uri_f = uri.clone();
+        let tx_f = tx.clone();
+        let ctx_f = ctx.clone();
+        rt.spawn(async move {
+            if let Ok(ranges) = client_f.folding_ranges(&uri_f).await {
+                let _ = tx_f.send(AppEvent::LspFoldingRanges {
+                    scope,
+                    uri: uri_f,
+                    version,
+                    ranges,
+                });
+                ctx_f.request_repaint();
+            }
+        });
+    }
+    if client.supports_semantic_tokens() {
+        rt.spawn(async move {
+            if let Ok(tokens) = client.semantic_tokens_full(&uri).await {
+                let _ = tx.send(AppEvent::LspSemanticTokens {
+                    scope,
+                    uri,
+                    version,
+                    tokens,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
 }

@@ -10,7 +10,7 @@ pub enum PluginsPanelAction {
     Reload,
     ToggleEnabled { id: String, enabled: bool },
     RemovePlugin { id: String, manifest_path: std::path::PathBuf },
-    CreatePlugin(PluginManifest),
+    CreatePlugin(Box<PluginManifest>),
     OpenPluginsFolder,
 }
 
@@ -195,7 +195,7 @@ pub fn show_plugins_panel(
                                     .to_string(),
                             );
                         } else {
-                            action = Some(PluginsPanelAction::CreatePlugin(PluginManifest {
+                            action = Some(PluginsPanelAction::CreatePlugin(Box::new(PluginManifest {
                                 id,
                                 name,
                                 version: "0.1.0".to_string(),
@@ -212,7 +212,8 @@ pub fn show_plugins_panel(
                                     initialization_options: None,
                                     trigger_characters: Vec::new(),
                                 }),
-                            }));
+                                highlight: None,
+                            })));
                         }
                     }
                     if ui.button("Cancel").clicked() {

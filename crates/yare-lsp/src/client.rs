@@ -11,9 +11,10 @@ use yare_remote::StdioEvent;
 use crate::framing::{LspFrameDecoder, encode_lsp_message};
 use crate::transport::LspTransport;
 use crate::types::{
-    LspCompletionItem, LspEvent, LspFoldingRange, LspHover, LspLocation, LspTextEdit,
-    extract_markup_text, parse_completion_item, parse_diagnostic, parse_folding_range,
-    parse_locations, parse_range, parse_text_edit,
+    LspCompletionItem, LspEvent, LspFoldingRange, LspHover, LspLocation, LspSemanticToken,
+    LspSemanticTokensLegend, LspTextEdit, decode_semantic_tokens, extract_markup_text,
+    parse_completion_item, parse_diagnostic, parse_folding_range, parse_locations, parse_range,
+    parse_text_edit,
 };
 
 type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
@@ -27,6 +28,7 @@ pub struct LspClient {
     trigger_chars: Vec<String>,
     supports_formatting: bool,
     supports_folding_range: bool,
+    semantic_tokens_legend: Option<LspSemanticTokensLegend>,
     _closer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -106,6 +108,7 @@ impl LspClient {
             trigger_chars: vec![".".to_string(), ":".to_string()],
             supports_formatting: true,
             supports_folding_range: false,
+            semantic_tokens_legend: None,
             _closer: Mutex::new(Some(closer)),
         };
 
@@ -154,6 +157,26 @@ impl LspClient {
                         "dynamicRegistration": false,
                         "lineFoldingOnly": true
                     },
+                    "semanticTokens": {
+                        "dynamicRegistration": false,
+                        "requests": {
+                            "range": false,
+                            "full": { "delta": false }
+                        },
+                        "tokenTypes": [
+                            "namespace", "type", "class", "enum", "interface", "struct",
+                            "typeParameter", "parameter", "variable", "property", "enumMember",
+                            "event", "function", "method", "macro", "keyword", "modifier",
+                            "comment", "string", "number", "regexp", "operator", "decorator"
+                        ],
+                        "tokenModifiers": [
+                            "declaration", "definition", "readonly", "static", "deprecated",
+                            "abstract", "async", "modification", "documentation", "defaultLibrary"
+                        ],
+                        "formats": ["relative"],
+                        "overlappingTokenSupport": false,
+                        "multilineTokenSupport": false
+                    },
                     "publishDiagnostics": {
                         "relatedInformation": false
                     }
@@ -198,6 +221,43 @@ impl LspClient {
                 client.supports_folding_range =
                     !fold_cap.is_null() && fold_cap.as_bool() != Some(false);
             }
+            if let Some(sem_cap) = caps.get("semanticTokensProvider")
+                && !sem_cap.is_null()
+            {
+                let full_enabled = sem_cap
+                    .get("full")
+                    .is_none_or(|f| !f.is_null() && f.as_bool() != Some(false));
+                if full_enabled
+                    && let Some(legend) = sem_cap.get("legend")
+                {
+                    let token_types = legend
+                        .get("tokenTypes")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(String::from)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let token_modifiers = legend
+                        .get("tokenModifiers")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(String::from)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if !token_types.is_empty() {
+                        client.semantic_tokens_legend = Some(LspSemanticTokensLegend {
+                            token_types,
+                            token_modifiers,
+                        });
+                    }
+                }
+            }
         }
         for ch in extra_trigger_chars {
             if !ch.is_empty() && !client.trigger_chars.contains(&ch) {
@@ -223,6 +283,10 @@ impl LspClient {
 
     pub fn supports_folding_range(&self) -> bool {
         self.supports_folding_range
+    }
+
+    pub fn supports_semantic_tokens(&self) -> bool {
+        self.semantic_tokens_legend.is_some()
     }
 
     pub fn did_open(&self, uri: &str, language_id: &str, version: i32, text: &str) -> Result<()> {
@@ -402,6 +466,28 @@ impl LspClient {
         let mut ranges: Vec<LspFoldingRange> = arr.iter().filter_map(parse_folding_range).collect();
         ranges.sort_by_key(|r| (r.start_line, r.end_line));
         Ok(ranges)
+    }
+
+    /// Requests full semantic highlight tokens from the language plugin (`textDocument/semanticTokens/full`).
+    pub async fn semantic_tokens_full(&self, uri: &str) -> Result<Vec<LspSemanticToken>> {
+        let Some(legend) = &self.semantic_tokens_legend else {
+            return Ok(Vec::new());
+        };
+        let params = json!({
+            "textDocument": { "uri": uri },
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/semanticTokens/full",
+                params,
+                Duration::from_secs(6),
+            )
+            .await?;
+        let Some(raw) = val.get("data").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        let nums: Vec<u64> = raw.iter().filter_map(Value::as_u64).collect();
+        Ok(decode_semantic_tokens(&nums, legend))
     }
 
     pub async fn shutdown(&self) {

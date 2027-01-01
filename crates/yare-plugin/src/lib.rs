@@ -24,6 +24,10 @@ pub struct PluginManifest {
     pub languages: Vec<PluginLanguage>,
     #[serde(default)]
     pub lsp: Option<PluginLspConfig>,
+    /// Optional declarative syntax highlighting rules; when present on an enabled plugin,
+    /// overrides the IDE's built-in syntax highlighting for all matched languages.
+    #[serde(default)]
+    pub highlight: Option<PluginHighlightConfig>,
 }
 
 fn default_version() -> String {
@@ -55,6 +59,51 @@ pub struct PluginLspConfig {
     /// Optional extra completion trigger characters.
     #[serde(default)]
     pub trigger_characters: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PluginHighlightConfig {
+    /// Single-line comment prefixes (e.g. `["//"]`, `["#"]`, `["--"]`).
+    #[serde(default)]
+    pub line_comments: Vec<String>,
+    /// Optional block comment `[open, close]` pair (e.g. `["/*", "*/"]`).
+    #[serde(default)]
+    pub block_comment: Option<[String; 2]>,
+    /// String quote delimiters (defaults to `['"', '\'']` when empty).
+    #[serde(default)]
+    pub string_delimiters: Vec<char>,
+    /// Keywords highlighted with `keyword` scope.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Built-in/primitive types highlighted with `type` scope.
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// Built-in constants (`true`, `false`, `nil`, `null`, etc.).
+    #[serde(default)]
+    pub constants: Vec<String>,
+    /// Optional prefix rules mapping prefixed tokens (e.g. `@decorator`, `$VAR`) to a scope.
+    #[serde(default)]
+    pub prefix_rules: Vec<PluginPrefixHighlightRule>,
+    /// Match keywords/types/constants case-insensitively (useful for SQL, etc.).
+    #[serde(default)]
+    pub case_insensitive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPrefixHighlightRule {
+    pub prefix: String,
+    pub scope: String,
+}
+
+impl PluginHighlightConfig {
+    pub fn is_empty(&self) -> bool {
+        self.line_comments.is_empty()
+            && self.block_comment.is_none()
+            && self.keywords.is_empty()
+            && self.types.is_empty()
+            && self.constants.is_empty()
+            && self.prefix_rules.is_empty()
+    }
 }
 
 impl PluginLspConfig {
@@ -106,6 +155,14 @@ pub struct ResolvedLspPlugin {
     pub command: String,
     pub initialization_options: Option<Value>,
     pub trigger_characters: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedHighlightPlugin {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub language_id: String,
+    pub config: PluginHighlightConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -240,6 +297,48 @@ impl PluginRegistry {
         }
         None
     }
+
+    /// Resolves the enabled plugin's declarative `[highlight]` rules (if any) matching `path`.
+    /// When present, plugin highlighting takes priority over the IDE's built-in syntax layer.
+    pub fn resolve_highlight_for_path(&self, path: &str) -> Option<ResolvedHighlightPlugin> {
+        let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let filename_lower = filename.to_ascii_lowercase();
+        let ext_lower = filename
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase());
+
+        for plugin in &self.plugins {
+            if !plugin.enabled {
+                continue;
+            }
+            let Some(hl) = &plugin.manifest.highlight else {
+                continue;
+            };
+            if hl.is_empty() {
+                continue;
+            }
+            for lang in &plugin.manifest.languages {
+                let name_hit = lang
+                    .filenames
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(&filename_lower));
+                let ext_hit = ext_lower.as_deref().is_some_and(|ext| {
+                    lang.extensions
+                        .iter()
+                        .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+                });
+                if name_hit || ext_hit {
+                    return Some(ResolvedHighlightPlugin {
+                        plugin_id: plugin.manifest.id.clone(),
+                        plugin_name: plugin.manifest.name.clone(),
+                        language_id: lang.id.clone(),
+                        config: hl.clone(),
+                    });
+                }
+            }
+        }
+        None
+    }
 }
 
 pub fn load_manifest(path: &Path) -> Result<PluginManifest> {
@@ -338,6 +437,11 @@ mod tests {
                 })),
                 trigger_characters: vec![".".to_string(), ":".to_string()],
             }),
+            highlight: Some(PluginHighlightConfig {
+                line_comments: vec!["//".to_string()],
+                keywords: vec!["fn".to_string(), "let".to_string()],
+                ..Default::default()
+            }),
         };
         let path = save_plugin_manifest(&tmp, &manifest).unwrap();
         assert!(path.is_file());
@@ -350,11 +454,16 @@ mod tests {
         assert_eq!(resolved.initialization_options.unwrap()["checkOnSave"], true);
         assert!(reg.resolve_lsp_for_path("/repo/app.py").is_none());
 
-        // Disabling the plugin stops LSP resolution immediately
+        let hl = reg.resolve_highlight_for_path(r"C:\src\lib.rs").unwrap();
+        assert_eq!(hl.plugin_id, "rust-analyzer");
+        assert_eq!(hl.config.keywords, vec!["fn", "let"]);
+
+        // Disabling the plugin stops both LSP and custom highlight resolution immediately
         let mut disabled = HashSet::new();
         disabled.insert("rust-analyzer".to_string());
         let reg_disabled = PluginRegistry::discover(Some(&tmp), &[], &disabled);
         assert!(reg_disabled.resolve_lsp_for_path("/repo/main.rs").is_none());
+        assert!(reg_disabled.resolve_highlight_for_path("/repo/main.rs").is_none());
 
         remove_plugin_at(&path).unwrap();
         assert!(!path.exists());

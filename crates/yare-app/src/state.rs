@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState};
 use yare_lsp::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspFoldingRange, LspHover, LspLocation, LspSeverity,
-    LspTextEdit,
+    LspClient, LspCompletionItem, LspDiagnostic, LspFoldingRange, LspHover, LspLocation,
+    LspSemanticToken, LspSeverity, LspTextEdit,
 };
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
@@ -235,6 +235,12 @@ pub enum AppEvent {
         uri: String,
         version: i32,
         ranges: Vec<LspFoldingRange>,
+    },
+    LspSemanticTokens {
+        scope: LspScope,
+        uri: String,
+        version: i32,
+        tokens: Vec<LspSemanticToken>,
     },
 }
 
