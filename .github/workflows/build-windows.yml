@@ -81,6 +81,12 @@ jobs:
           name: yare-linux-relay-and-agents
           path: dist-linux/*
 
+      - name: Upload External SweetLine .yare Plugins
+        uses: actions/upload-artifact@v7
+        with:
+          name: yare-sweetline-plugins
+          path: plugins/dist/*.yare
+
   windows-build-and-package:
     name: Windows MSVC Build, NSIS Installer & Windows Agent
     runs-on: windows-latest

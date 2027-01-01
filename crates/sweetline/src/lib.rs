@@ -19,6 +19,17 @@ pub enum SweetLineError {
     InvalidString,
 }
 
+impl SweetLineError {
+    /// Returns `true` when compilation failed solely because an `importSyntax` target is not
+    /// currently loaded in the engine.
+    pub fn is_import_syntax_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Compile { code, .. } if *code == sys::SL_ERR_IMPORT_SYNTAX_NOT_FOUND
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, SweetLineError>;
 
 /// Inline style entry returned by `SweetLineEngine::get_palette`.

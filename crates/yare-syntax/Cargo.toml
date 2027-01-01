@@ -13,3 +13,6 @@ sweeteditor = { path = "../sweeteditor" }
 sweetline = { path = "../sweetline" }
 syntect.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+yare-plugin = { path = "../yare-plugin" }

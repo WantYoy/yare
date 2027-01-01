@@ -6689,6 +6689,7 @@ dependencies = [
  "sweetline",
  "syntect",
  "tracing",
+ "yare-plugin",
 ]
 
 [[package]]

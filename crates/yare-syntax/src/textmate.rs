@@ -461,7 +461,9 @@ fn build_configured_sweetline_engine(
     Ok(engine)
 }
 
-/// Multi-pass compiler so SweetLine grammars using `importSyntax` compile cleanly in dependency order.
+/// Multi-pass compiler so SweetLine grammars using `importSyntax` compile cleanly in dependency
+/// order, and gracefully degrade any optional `importSyntax` targets whose external plugins are
+/// not installed.
 fn compile_sweetline_batch<'a>(
     engine: &mut SweetLineEngine,
     specs: &[&'a ExternalGrammarSpec],
@@ -469,8 +471,11 @@ fn compile_sweetline_batch<'a>(
 ) -> Vec<&'a ExternalGrammarSpec> {
     let mut pending: Vec<&'a ExternalGrammarSpec> = specs.to_vec();
     let mut compiled: Vec<&'a ExternalGrammarSpec> = Vec::new();
-    let mut last_errors: HashMap<String, String> = HashMap::new();
+    let mut compiled_names: HashSet<String> = HashSet::new();
+    let mut last_errors: HashMap<String, (bool, String)> = HashMap::new();
 
+    // Pass 1..N: compile all grammars natively in dependency order so installed `importSyntax`
+    // targets are always linked before composite grammars (e.g. Markdown/HTML).
     for _pass in 0..=pending.len().min(8) {
         if pending.is_empty() {
             break;
@@ -482,11 +487,66 @@ fn compile_sweetline_batch<'a>(
             match engine.compile_file(&spec.path, spec.inline_style) {
                 Ok(()) => {
                     compiled.push(spec);
+                    compiled_names.insert(spec.syntax_key.clone());
                     last_errors.remove(&spec.id);
                     progressed = true;
                 }
                 Err(err) => {
-                    last_errors.insert(spec.id.clone(), format!("SweetLine {}: {err}", spec.path.display()));
+                    let missing_import = err.is_import_syntax_not_found();
+                    last_errors.insert(
+                        spec.id.clone(),
+                        (
+                            missing_import,
+                            format!("SweetLine {}: {err}", spec.path.display()),
+                        ),
+                    );
+                    next_pending.push(spec);
+                }
+            }
+        }
+        pending = next_pending;
+        if !progressed {
+            break;
+        }
+    }
+
+    // Fallback pass: if a composite grammar (such as Markdown fenced code blocks) references
+    // optional `importSyntax` languages that the user has not installed yet, keep every installed
+    // `importSyntax` target intact and replace only the missing ones with a plain `code` fallback.
+    for _pass in 0..=pending.len().min(4) {
+        if pending.is_empty() {
+            break;
+        }
+        let mut next_pending = Vec::new();
+        let mut progressed = false;
+
+        for spec in pending {
+            let missing_import = last_errors
+                .get(&spec.id)
+                .map(|(flag, _)| *flag)
+                .unwrap_or(false);
+            if !missing_import {
+                next_pending.push(spec);
+                continue;
+            }
+            match compile_sweetline_with_pruned_imports(engine, spec, &compiled_names) {
+                Ok(true) => {
+                    compiled.push(spec);
+                    compiled_names.insert(spec.syntax_key.clone());
+                    last_errors.remove(&spec.id);
+                    progressed = true;
+                }
+                Ok(false) => {
+                    next_pending.push(spec);
+                }
+                Err(err) => {
+                    last_errors.insert(
+                        spec.id.clone(),
+                        (
+                            err.is_import_syntax_not_found(),
+                            format!("SweetLine {}: {err}", spec.path.display()),
+                        ),
+                    );
                     next_pending.push(spec);
                 }
             }
@@ -498,12 +558,74 @@ fn compile_sweetline_batch<'a>(
     }
 
     for spec in pending {
-        if let Some(msg) = last_errors.remove(&spec.id) {
+        if let Some((_, msg)) = last_errors.remove(&spec.id) {
             tracing::warn!("skipping external SweetLine grammar: {msg}");
             warnings.push(msg);
         }
     }
     compiled
+}
+
+fn compile_sweetline_with_pruned_imports(
+    engine: &mut SweetLineEngine,
+    spec: &ExternalGrammarSpec,
+    compiled_names: &HashSet<String>,
+) -> sweetline::Result<bool> {
+    let Ok(raw) = fs::read_to_string(&spec.path) else {
+        return Ok(false);
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(false);
+    };
+    if !prune_unresolved_sweetline_imports(&mut val, compiled_names) {
+        return Ok(false);
+    }
+    let Ok(pruned) = serde_json::to_string(&val) else {
+        return Ok(false);
+    };
+    engine.compile_json(&pruned, spec.inline_style)?;
+    Ok(true)
+}
+
+fn prune_unresolved_sweetline_imports(val: &mut Value, compiled_names: &HashSet<String>) -> bool {
+    let Some(states) = val.get_mut("states").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for state_val in states.values_mut() {
+        let Some(rules) = state_val.as_array_mut() else {
+            continue;
+        };
+        let has_direct_match_rule = rules.iter().any(|r| {
+            r.as_object().is_some_and(|obj| {
+                obj.contains_key("pattern")
+                    || obj.contains_key("keywords")
+                    || obj.contains_key("useKeywords")
+                    || obj.contains_key("useDelimited")
+            })
+        });
+        let mut rewritten = Vec::with_capacity(rules.len());
+        for rule in rules.drain(..) {
+            if let Some(target) = rule
+                .as_object()
+                .and_then(|obj| obj.get("importSyntax"))
+                .and_then(Value::as_str)
+                && !compiled_names.contains(target)
+            {
+                changed = true;
+                if !has_direct_match_rule {
+                    rewritten.push(serde_json::json!({
+                        "pattern": "[^\\n]+",
+                        "style": "code"
+                    }));
+                }
+                continue;
+            }
+            rewritten.push(rule);
+        }
+        *rules = rewritten;
+    }
+    changed
 }
 
 fn register_inline_palette(

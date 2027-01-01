@@ -158,6 +158,118 @@ mod tests {
     }
 
     #[test]
+    fn sweetline_prunes_missing_optional_import_syntax_while_preserving_installed_ones() {
+        let pid = std::process::id();
+        let sub_path = std::env::temp_dir().join(format!("yare-sl-sub-{pid}.json"));
+        let host_path = std::env::temp_dir().join(format!("yare-sl-host-{pid}.json"));
+
+        std::fs::write(
+            &sub_path,
+            r#"{
+                "name": "sublang",
+                "fileSuffixes": [".sub"],
+                "keywords": { "keyword": ["fn"] },
+                "states": {
+                    "default": [{ "useKeywords": "keyword" }]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &host_path,
+            r#"{
+                "name": "hostdoc",
+                "fileSuffixes": [".hdoc"],
+                "fragments": {
+                    "close": [{ "pattern": "^```$", "style": "punctuation", "state": "default" }]
+                },
+                "states": {
+                    "default": [
+                        { "pattern": "^```sub$", "style": "annotation", "state": "inSub" },
+                        { "pattern": "^```missing$", "style": "annotation", "state": "inMissing" },
+                        { "pattern": "^#.*$", "style": "heading" }
+                    ],
+                    "inSub": [
+                        { "include": "close" },
+                        { "importSyntax": "sublang" }
+                    ],
+                    "inMissing": [
+                        { "include": "close" },
+                        { "importSyntax": "not_installed_lang" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let palette = TokenPalette::neutral_fallback();
+        let sub_spec = ExternalGrammarSpec {
+            id: "ext.sub::sweetline::sublang".into(),
+            backend: GrammarBackend::SweetLine,
+            language_id: Some("sublang".into()),
+            syntax_key: "sublang".into(),
+            path: sub_path.clone(),
+            inline_style: false,
+            macros: vec![],
+            extensions: vec!["sub".into()],
+            filenames: vec![],
+        };
+        let host_spec = ExternalGrammarSpec {
+            id: "ext.host::sweetline::hostdoc".into(),
+            backend: GrammarBackend::SweetLine,
+            language_id: Some("hostdoc".into()),
+            syntax_key: "hostdoc".into(),
+            path: host_path.clone(),
+            inline_style: false,
+            macros: vec![],
+            extensions: vec!["hdoc".into()],
+            filenames: vec![],
+        };
+
+        let sample = "# Title\n```sub\nfn main\n```\n```missing\nraw code\n```\n";
+
+        // 1. Host installed ALONE (neither `sublang` nor `not_installed_lang` installed) -> compiles cleanly!
+        let mut alone = SyntaxEngine::new();
+        let warns_alone = alone.rebuild(std::slice::from_ref(&host_spec), &palette);
+        assert!(warns_alone.is_empty(), "standalone warnings: {warns_alone:?}");
+        let spans_alone = alone.highlight_with_grammar(&host_spec.id, sample, &palette);
+        let code_style = palette.style_id_for_sweetline_style("code").unwrap();
+        assert!(
+            spans_alone
+                .iter()
+                .any(|(ln, s)| *ln == 2 && s.iter().any(|sp| sp.style_id == code_style)),
+            "expected fallback code style on line 2 when sublang is absent: {spans_alone:?}"
+        );
+
+        // 2. Host + Sublang installed together -> `sublang` is linked via real `importSyntax`, while
+        //    `not_installed_lang` still gracefully falls back to `code`!
+        let mut combined = SyntaxEngine::new();
+        let warns_combined = combined.rebuild(&[host_spec.clone(), sub_spec], &palette);
+        assert!(
+            warns_combined.is_empty(),
+            "combined warnings: {warns_combined:?}"
+        );
+        let spans_combined = combined.highlight_with_grammar(&host_spec.id, sample, &palette);
+        let kw_style = palette.style_id_for_sweetline_style("keyword").unwrap();
+        assert!(
+            spans_combined
+                .iter()
+                .any(|(ln, s)| *ln == 2 && s.iter().any(|sp| sp.column == 0 && sp.length == 2 && sp.style_id == kw_style)),
+            "expected embedded sublang `fn` keyword on line 2: {spans_combined:?}"
+        );
+        assert!(
+            spans_combined
+                .iter()
+                .any(|(ln, s)| *ln == 5 && s.iter().any(|sp| sp.style_id == code_style)),
+            "expected fallback code style on line 5 for uninstalled language: {spans_combined:?}"
+        );
+
+        let _ = std::fs::remove_file(&sub_path);
+        let _ = std::fs::remove_file(&host_path);
+    }
+
+    #[test]
     fn analyzes_language_agnostic_indentation_folding_and_guides() {
         let yaml_src = "\
 jobs:
