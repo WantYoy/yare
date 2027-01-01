@@ -2405,4 +2405,63 @@ mod tests {
             "Ctrl+Shift+] should unfold region and restore inner lines"
         );
     }
+
+    #[test]
+    fn folded_json_block_hides_inner_line_without_projecting_it_after_ellipsis() {
+        let ctx = egui::Context::default();
+        let src = "{\n  \"category\": \"rust-analyzer\"\n}\n";
+        let mut tab = make_test_tab(&ctx, src);
+        let structure = yare_syntax::analyze_structure(src, 2);
+        assert_eq!(structure.fold_regions.len(), 1);
+        assert_eq!(structure.fold_regions[0].start_line, 0);
+        assert_eq!(structure.fold_regions[0].end_line, 1);
+
+        let mut measurer = EguiTextMeasurer::new(&ctx, 14.0);
+        tab.editor.set_viewport(640, 340, &mut measurer).unwrap();
+        tab.editor
+            .set_fold_regions(&structure.fold_regions)
+            .unwrap();
+        tab.editor.fold_at(0).unwrap();
+
+        assert!(tab.editor.is_line_visible(0));
+        assert!(!tab.editor.is_line_visible(1));
+        assert!(tab.editor.is_line_visible(2));
+
+        let model = tab.editor.build_render_model(&mut measurer).unwrap();
+        let line0 = model
+            .lines
+            .iter()
+            .find(|l| l.logical_line == 0)
+            .expect("folded header line 0 should render");
+        let line2 = model
+            .lines
+            .iter()
+            .find(|l| l.logical_line == 2)
+            .expect("closing brace line 2 should render");
+
+        // Line 0 should contain `{` and the `…` placeholder, and NEVER project line 1's body text
+        assert!(line0.runs.iter().any(|r| r.text.contains('{')));
+        assert!(
+            line0
+                .runs
+                .iter()
+                .any(|r| r.run_type == VisualRunType::FoldPlaceholder)
+        );
+        let line0_text: String = line0
+            .runs
+            .iter()
+            .filter(|r| r.run_type != VisualRunType::FoldPlaceholder)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(
+            line0_text.trim(),
+            "{",
+            "collapsed line 0 must NOT leak folded body text after `...`; got runs={:?}",
+            line0.runs
+        );
+
+        // Line 2 remains visible below as `}`
+        let line2_text: String = line2.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(line2_text.trim(), "}");
+    }
 }
