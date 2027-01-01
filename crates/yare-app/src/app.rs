@@ -3883,13 +3883,13 @@ impl eframe::App for YareApp {
             self.toast = None;
         }
 
-        // 1. Top Title / Menu Bar (30px VS Code Dark Modern chrome)
+        // 1. Integrated Custom Title / Menu Bar (32px frameless VS Code chrome)
         egui::Panel::top("yare_top_bar")
+            .exact_size(32.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::bg_chrome())
-                    .inner_margin(egui::Margin::symmetric(8, 4))
-                    .stroke(Stroke::new(1.0, theme::border_subtle())),
+                    .inner_margin(egui::Margin::ZERO),
             )
             .show(ui, |ui| {
                 let active_tab_ref = self.active_tab.and_then(|i| self.tabs.get(i));
@@ -4448,6 +4448,7 @@ impl eframe::App for YareApp {
         self.show_settings_window(&ctx);
         self.show_path_prompt_dialog(&ctx);
         self.show_unsaved_close_dialog(&ctx);
+        handle_frameless_window_frame(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -4638,6 +4639,90 @@ fn panel_tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
         );
     }
     resp.clicked()
+}
+
+fn handle_frameless_window_frame(ctx: &egui::Context) {
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_maximized {
+        return;
+    }
+
+    let rect = ctx.viewport_rect();
+    // Subtle 1px outer frame so a pure-black floating window keeps crisp edges against dark desktops
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::unique("yare_frameless_outer_border"),
+    ));
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        0.0,
+        Stroke::new(1.0, theme::border_strong()),
+        egui::StrokeKind::Inside,
+    );
+
+    if ctx.egui_is_using_pointer() {
+        return;
+    }
+
+    let (hover_pos, primary_pressed) =
+        ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
+    let Some(pos) = hover_pos else {
+        return;
+    };
+
+    const EDGE: f32 = 4.0;
+    const CORNER: f32 = 10.0;
+
+    let on_left = pos.x <= rect.min.x + EDGE;
+    let on_right = pos.x >= rect.max.x - EDGE;
+    let on_top = pos.y <= rect.min.y + EDGE;
+    let on_bottom = pos.y >= rect.max.y - EDGE;
+
+    let near_left = pos.x <= rect.min.x + CORNER;
+    let near_right = pos.x >= rect.max.x - CORNER;
+    let near_top = pos.y <= rect.min.y + CORNER;
+    let near_bottom = pos.y >= rect.max.y - CORNER;
+
+    let dir = if (on_left && near_top) || (on_top && near_left) {
+        Some(egui::ResizeDirection::NorthWest)
+    } else if (on_right && near_top) || (on_top && near_right) {
+        Some(egui::ResizeDirection::NorthEast)
+    } else if (on_left && near_bottom) || (on_bottom && near_left) {
+        Some(egui::ResizeDirection::SouthWest)
+    } else if (on_right && near_bottom) || (on_bottom && near_right) {
+        Some(egui::ResizeDirection::SouthEast)
+    } else if on_left {
+        Some(egui::ResizeDirection::West)
+    } else if on_right {
+        Some(egui::ResizeDirection::East)
+    } else if on_top {
+        Some(egui::ResizeDirection::North)
+    } else if on_bottom {
+        Some(egui::ResizeDirection::South)
+    } else {
+        None
+    };
+
+    if let Some(dir) = dir {
+        let icon = match dir {
+            egui::ResizeDirection::North | egui::ResizeDirection::South => {
+                egui::CursorIcon::ResizeVertical
+            }
+            egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+                egui::CursorIcon::ResizeNwSe
+            }
+            egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+                egui::CursorIcon::ResizeNeSw
+            }
+        };
+        ctx.set_cursor_icon(icon);
+        if primary_pressed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
 }
 
 fn open_directory_in_os(dir: &Path) {

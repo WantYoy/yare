@@ -27,6 +27,7 @@ fn main() -> eframe::Result {
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("yare — Code Editor")
+            .with_decorations(false)
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([840.0, 520.0]),
         ..Default::default()

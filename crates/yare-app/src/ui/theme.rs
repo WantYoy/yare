@@ -99,13 +99,13 @@ impl UiTheme {
             bg_current_line: Color32::from_rgb(0x0A, 0x0D, 0x12),
             bg_list_active: Color32::from_rgb(0x13, 0x29, 0x44),
             bg_tab_inactive: Color32::from_rgb(0x00, 0x00, 0x00),
-            border_subtle: Color32::from_rgb(0x1C, 0x1F, 0x26),
-            border_strong: Color32::from_rgb(0x26, 0x2B, 0x36),
+            border_subtle: Color32::from_rgb(0x22, 0x27, 0x30),
+            border_strong: Color32::from_rgb(0x34, 0x3C, 0x4A),
             text_bright: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             text_on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            text_primary: Color32::from_rgb(0xD8, 0xDE, 0xE9),
-            text_secondary: Color32::from_rgb(0x8B, 0x94, 0xA3),
-            text_muted: Color32::from_rgb(0x4B, 0x53, 0x63),
+            text_primary: Color32::from_rgb(0xE2, 0xE8, 0xF0),
+            text_secondary: Color32::from_rgb(0xB4, 0xBF, 0xCE),
+            text_muted: Color32::from_rgb(0x8E, 0x9A, 0xAF),
             accent_blue: Color32::from_rgb(0x2F, 0x81, 0xF7),
             accent_focus: Color32::from_rgb(0x3B, 0x8E, 0xEA),
             accent_remote: Color32::from_rgb(0x13, 0x7A, 0x55),
@@ -113,11 +113,11 @@ impl UiTheme {
             accent_amber: Color32::from_rgb(0xF2, 0xB8, 0x4B),
             accent_red: Color32::from_rgb(0xFF, 0x6B, 0x6B),
             accent_cyan: Color32::from_rgb(0x56, 0xD4, 0xDD),
-            editor_foreground: Color32::from_rgb(0xE6, 0xEA, 0xF0),
+            editor_foreground: Color32::from_rgb(0xEE, 0xF2, 0xF7),
             editor_selection_bg: argb(0xB8, 0x1D, 0x42, 0x73),
             editor_caret: Color32::from_rgb(0x58, 0xA6, 0xFF),
-            editor_line_number: Color32::from_rgb(0x4B, 0x53, 0x63),
-            editor_line_number_active: Color32::from_rgb(0xC8, 0xD0, 0xDC),
+            editor_line_number: Color32::from_rgb(0x76, 0x82, 0x96),
+            editor_line_number_active: Color32::from_rgb(0xD8, 0xE0, 0xEC),
             scrollbar_track: Color32::TRANSPARENT,
             scrollbar_thumb: rgba_const(0x6E, 0x76, 0x81, 0x48),
             scrollbar_thumb_hover: rgba_const(0x8B, 0x94, 0x9E, 0x80),
@@ -145,9 +145,9 @@ impl UiTheme {
             border_strong: Color32::from_rgb(0xC8, 0xD1, 0xDC),
             text_bright: Color32::from_rgb(0x11, 0x11, 0x11),
             text_on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            text_primary: Color32::from_rgb(0x24, 0x29, 0x2F),
-            text_secondary: Color32::from_rgb(0x57, 0x60, 0x6A),
-            text_muted: Color32::from_rgb(0x8C, 0x95, 0x9F),
+            text_primary: Color32::from_rgb(0x1B, 0x21, 0x29),
+            text_secondary: Color32::from_rgb(0x3E, 0x47, 0x52),
+            text_muted: Color32::from_rgb(0x59, 0x63, 0x70),
             accent_blue: Color32::from_rgb(0x09, 0x69, 0xDA),
             accent_focus: Color32::from_rgb(0x09, 0x69, 0xDA),
             accent_remote: Color32::from_rgb(0x11, 0x7A, 0x54),
@@ -155,11 +155,11 @@ impl UiTheme {
             accent_amber: Color32::from_rgb(0x9A, 0x67, 0x00),
             accent_red: Color32::from_rgb(0xCF, 0x22, 0x2E),
             accent_cyan: Color32::from_rgb(0x0B, 0x72, 0x85),
-            editor_foreground: Color32::from_rgb(0x14, 0x18, 0x1F),
+            editor_foreground: Color32::from_rgb(0x11, 0x15, 0x1C),
             editor_selection_bg: argb(0x80, 0x9C, 0xD0, 0xFF),
             editor_caret: Color32::from_rgb(0x09, 0x69, 0xDA),
-            editor_line_number: Color32::from_rgb(0x8C, 0x95, 0x9F),
-            editor_line_number_active: Color32::from_rgb(0x1F, 0x23, 0x28),
+            editor_line_number: Color32::from_rgb(0x66, 0x70, 0x7D),
+            editor_line_number_active: Color32::from_rgb(0x1B, 0x21, 0x29),
             scrollbar_track: Color32::TRANSPARENT,
             scrollbar_thumb: rgba_const(0x6E, 0x77, 0x81, 0x44),
             scrollbar_thumb_hover: rgba_const(0x57, 0x60, 0x6A, 0x78),
@@ -299,16 +299,25 @@ impl UiTheme {
             t.text_primary = c;
         }
         if let Some(c) = pick_opaque(&["descriptionForeground"], t.bg_sidebar) {
-            t.text_secondary = c;
+            t.text_secondary = ensure_min_contrast(c, t.bg_sidebar, t.text_primary, 7.0);
         } else {
-            t.text_secondary = blend_lerp(t.text_primary, t.bg_sidebar, 0.30);
+            t.text_secondary = ensure_min_contrast(
+                blend_lerp(t.text_primary, t.bg_sidebar, 0.22),
+                t.bg_sidebar,
+                t.text_primary,
+                7.0,
+            );
         }
+        // Keep `text_muted` clearly legible on both pure-black and light surfaces instead of
+        // inheriting overly dim `editorLineNumber.foreground` values.
+        let muted_seed = blend_lerp(t.text_primary, t.bg_sidebar, 0.36);
+        t.text_muted = ensure_min_contrast(muted_seed, t.bg_sidebar, t.text_primary, 5.5);
+
         if let Some(c) = pick_opaque(&["editorLineNumber.foreground"], t.bg_editor) {
-            t.editor_line_number = c;
-            t.text_muted = c;
+            t.editor_line_number = ensure_min_contrast(c, t.bg_editor, t.editor_foreground, 4.5);
         } else {
-            t.text_muted = blend_lerp(t.text_primary, t.bg_sidebar, 0.50);
-            t.editor_line_number = t.text_muted;
+            t.editor_line_number =
+                ensure_min_contrast(t.text_muted, t.bg_editor, t.editor_foreground, 4.5);
         }
         if let Some(c) = pick_opaque(&["editorLineNumber.activeForeground"], t.bg_editor) {
             t.editor_line_number_active = c;
@@ -444,6 +453,7 @@ impl UiTheme {
         visuals.window_fill = self.bg_elevated;
         visuals.extreme_bg_color = self.bg_input;
         visuals.faint_bg_color = self.bg_current_line;
+        visuals.weak_text_color = Some(self.text_muted);
         visuals.window_stroke = Stroke::new(1.0, self.border_strong);
         visuals.window_corner_radius = CornerRadius::same(6);
         visuals.menu_corner_radius = CornerRadius::same(4);
@@ -623,6 +633,51 @@ fn shift_luma(c: Color32, delta: i16) -> Color32 {
     Color32::from_rgb(clamp(r), clamp(g), clamp(b))
 }
 
+fn srgb_channel_to_linear(c: u8) -> f32 {
+    let v = c as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(c: Color32) -> f32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    0.2126 * srgb_channel_to_linear(r)
+        + 0.7152 * srgb_channel_to_linear(g)
+        + 0.0722 * srgb_channel_to_linear(b)
+}
+
+pub fn contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Nudges `fg` toward `target` (typically primary text) until it meets at least `min_ratio`
+/// WCAG 2.1 contrast against `bg`, preventing eye-straining low-contrast labels on any theme.
+fn ensure_min_contrast(fg: Color32, bg: Color32, target: Color32, min_ratio: f32) -> Color32 {
+    if contrast_ratio(fg, bg) >= min_ratio || contrast_ratio(target, bg) <= contrast_ratio(fg, bg) {
+        return fg;
+    }
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut best = target;
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi);
+        let cand = blend_lerp(fg, target, mid);
+        if contrast_ratio(cand, bg) >= min_ratio {
+            best = cand;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
+}
+
 // Live theme color accessors used across all UI widgets so switching any `.vsix` theme
 // repaints the entire workbench instantaneously.
 pub fn bg_chrome() -> Color32 { current().bg_chrome }
@@ -693,5 +748,57 @@ mod tests {
         assert!(light.is_light);
         assert_eq!(light.bg_editor, Color32::from_rgb(0xEF, 0xF1, 0xF5));
         assert_eq!(light.editor_foreground, Color32::from_rgb(0x4C, 0x4F, 0x69));
+    }
+
+    #[test]
+    fn enforces_comfortable_wcag_contrast_for_muted_and_secondary_text() {
+        let dark = UiTheme::default_neutral();
+        assert_eq!(dark.bg_editor, Color32::from_rgb(0, 0, 0));
+        assert!(
+            contrast_ratio(dark.text_muted, dark.bg_sidebar) >= 5.5,
+            "dark text_muted contrast too low: {}",
+            contrast_ratio(dark.text_muted, dark.bg_sidebar)
+        );
+        assert!(
+            contrast_ratio(dark.text_secondary, dark.bg_sidebar) >= 7.0,
+            "dark text_secondary contrast too low: {}",
+            contrast_ratio(dark.text_secondary, dark.bg_sidebar)
+        );
+        assert!(
+            contrast_ratio(dark.editor_line_number, dark.bg_editor) >= 4.5,
+            "dark line number contrast too low: {}",
+            contrast_ratio(dark.editor_line_number, dark.bg_editor)
+        );
+
+        let light = UiTheme::default_light_base();
+        assert!(
+            contrast_ratio(light.text_muted, light.bg_sidebar) >= 5.5,
+            "light text_muted contrast too low: {}",
+            contrast_ratio(light.text_muted, light.bg_sidebar)
+        );
+        assert!(
+            contrast_ratio(light.text_secondary, light.bg_sidebar) >= 7.0,
+            "light text_secondary contrast too low: {}",
+            contrast_ratio(light.text_secondary, light.bg_sidebar)
+        );
+
+        // Even an external theme with an intentionally ultra-dim `#333333` line number must still
+        // lift UI `text_muted` and `descriptionForeground` to comfortable contrast!
+        let mut dim_colors = HashMap::new();
+        dim_colors.insert("editor.background".into(), "#000000".into());
+        dim_colors.insert("sideBar.background".into(), "#000000".into());
+        dim_colors.insert("editor.foreground".into(), "#E6EAF0".into());
+        dim_colors.insert("descriptionForeground".into(), "#383838".into());
+        dim_colors.insert("editorLineNumber.foreground".into(), "#2D2D2D".into());
+        let lifted = UiTheme::from_vscode_theme(&LoadedVscodeTheme {
+            id: "ext::Dim".into(),
+            label: "Dim".into(),
+            ui_theme: "vs-dark".into(),
+            colors: dim_colors,
+            token_colors: Vec::new(),
+        });
+        assert!(contrast_ratio(lifted.text_muted, lifted.bg_sidebar) >= 5.5);
+        assert!(contrast_ratio(lifted.text_secondary, lifted.bg_sidebar) >= 7.0);
+        assert!(contrast_ratio(lifted.editor_line_number, lifted.bg_editor) >= 4.5);
     }
 }
