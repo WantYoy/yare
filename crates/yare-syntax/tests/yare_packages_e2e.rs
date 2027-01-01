@@ -255,6 +255,9 @@ int count = 0;
 ```cpp
 class Engine {};
 ```
+```markdown
+> 我是markdown
+```
 ```java
 class Uninstalled {}
 ```
@@ -263,6 +266,7 @@ class Uninstalled {}
     let md_gid = reg.matching_grammars_for_path("README.md")[0].id.clone();
     let spans = engine.highlight_with_grammar(&md_gid, md, &palette);
     let kw_style = palette.style_id_for_sweetline_style("keyword").unwrap();
+    let cmt_style = palette.style_id_for_sweetline_style("comment").unwrap();
     let code_style = palette.style_id_for_sweetline_style("code").unwrap();
 
     let has_style_at = |line: u32, col: u32, len: u32, style: u32| -> bool {
@@ -284,9 +288,17 @@ class Uninstalled {}
     assert!(has_style_at(12, 0, 3, kw_style), "C embed failed: {spans:?}");
     // Line 15: `class Engine {};` -> `class` highlighted as C++ keyword!
     assert!(has_style_at(15, 0, 5, kw_style), "C++ embed failed: {spans:?}");
-    // Line 18: `class Uninstalled {}` -> uninstalled `java` gracefully falls back to `code` style!
+    // Line 18: `> 我是markdown` inside ```markdown -> `>` keyword + `我是markdown` comment!
     assert!(
-        spans.iter().any(|(ln, row)| *ln == 18 && row.iter().any(|sp| sp.style_id == code_style)),
+        has_style_at(18, 0, 1, kw_style)
+            && spans
+                .iter()
+                .any(|(ln, row)| *ln == 18 && row.iter().any(|sp| sp.style_id == cmt_style)),
+        "Nested ```markdown embed failed: {spans:?}"
+    );
+    // Line 21: `class Uninstalled {}` -> uninstalled `java` gracefully falls back to `code` style!
+    assert!(
+        spans.iter().any(|(ln, row)| *ln == 21 && row.iter().any(|sp| sp.style_id == code_style)),
         "Uninstalled language fallback failed: {spans:?}"
     );
 

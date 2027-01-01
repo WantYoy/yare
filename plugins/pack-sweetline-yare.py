@@ -309,6 +309,49 @@ def render_readme(spec: YarePluginSpec) -> str:
     )
 
 
+def enhance_markdown_syntax(data: dict) -> dict:
+    """Add `codeBlockMarkdown` so ```markdown / ```md fenced blocks highlight Markdown syntax.
+
+    Upstream SweetLine `markdown.json` covers 24 external languages via `importSyntax` but omits
+    self-highlighting `markdown|md` because a syntax cannot `importSyntax` itself during compile.
+    """
+    states = data.get("states")
+    if not isinstance(states, dict) or "default" not in states or "codeBlockMarkdown" in states:
+        return data
+
+    default_rules = states["default"]
+    if not isinstance(default_rules, list):
+        return data
+
+    # Build `codeBlockMarkdown` from Markdown's own inline/block rules without sub-block or table
+    # state transitions that could escape the fenced block before closing ```.
+    nested_rules: list[dict] = [{"include": "fencedCodeBlockCloseRule"}]
+    for rule in default_rules:
+        if not isinstance(rule, dict):
+            continue
+        target_state = rule.get("state")
+        if isinstance(target_state, str) and target_state.startswith("codeBlock"):
+            continue
+        if target_state == "table":
+            cloned = {k: v for k, v in rule.items() if k != "state"}
+            nested_rules.append(cloned)
+            continue
+        nested_rules.append(rule)
+
+    md_fence_rule = {
+        "pattern": "^(```)${whiteSpace}*(markdown|md)${whiteSpace}*$",
+        "styles": [1, "punctuation", 2, "annotation"],
+        "state": "codeBlockMarkdown",
+    }
+    insert_at = next(
+        (i for i, r in enumerate(default_rules) if isinstance(r, dict) and r.get("state") == "codeBlockPlain"),
+        len(default_rules),
+    )
+    default_rules.insert(insert_at, md_fence_rule)
+    states["codeBlockMarkdown"] = nested_rules
+    return data
+
+
 def build_plugin(spec: YarePluginSpec) -> pathlib.Path:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     out_path = DIST_DIR / spec.filename
@@ -328,9 +371,13 @@ def build_plugin(spec: YarePluginSpec) -> pathlib.Path:
             src = SYNTAX_DIR / grammar.source_json
             if not src.is_file():
                 raise FileNotFoundError(f"Missing SweetLine syntax file: {src}")
-            # Validate JSON before packing
-            json.loads(src.read_text(encoding="utf-8"))
-            add_zip_bytes(zf, f"syntaxes/{grammar.source_json}", src.read_bytes())
+            parsed = json.loads(src.read_text(encoding="utf-8"))
+            if grammar.source_json == "markdown.json":
+                parsed = enhance_markdown_syntax(parsed)
+                payload = (json.dumps(parsed, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            else:
+                payload = src.read_bytes()
+            add_zip_bytes(zf, f"syntaxes/{grammar.source_json}", payload)
 
     return out_path
 
