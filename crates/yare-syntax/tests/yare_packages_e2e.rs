@@ -169,6 +169,13 @@ fn all_five_sweetline_yare_packages_install_and_highlight_standalone() {
             .iter()
             .flat_map(|(_, row)| row.iter().map(|s| s.style_id))
             .collect();
+        assert!(
+            !seen_styles.contains(&palette.deprecated_style_id()),
+            "{}: unmapped SweetLine style collided with deprecated/strikethrough style ID {}: {:?}",
+            case.archive,
+            palette.deprecated_style_id(),
+            spans
+        );
         for &style in case.expected_styles {
             assert!(
                 seen_styles.contains(&style),
@@ -178,7 +185,7 @@ fn all_five_sweetline_yare_packages_install_and_highlight_standalone() {
             );
         }
 
-        // Incremental SweetLine session must also work out of the box
+        // Incremental SweetLine session must also work out of the box without deprecated-ID collisions
         let mut session = engine
             .create_sweetline_session(&gid, case.sample_file, case.sample_code, 4)
             .expect("SweetLine session");
@@ -187,6 +194,15 @@ fn all_five_sweetline_yare_packages_install_and_highlight_standalone() {
             vp.lines.iter().any(|(_, toks)| !toks.is_empty()),
             "{}: incremental viewport returned no tokens",
             case.archive
+        );
+        assert!(
+            !vp.lines.iter().any(|(_, toks)| toks
+                .iter()
+                .any(|t| t.style_id == palette.deprecated_style_id())),
+            "{}: incremental viewport emitted deprecated/strikethrough style ID {}: {:?}",
+            case.archive,
+            palette.deprecated_style_id(),
+            vp.lines
         );
 
         let _ = fs::remove_dir_all(&plugins_dir);

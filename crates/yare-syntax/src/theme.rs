@@ -202,6 +202,11 @@ impl TokenPalette {
         self.deprecated_style_id + 1
     }
 
+    /// Returns the style ID reserved for LSP `deprecated` semantic tokens (strikethrough).
+    pub fn deprecated_style_id(&self) -> u32 {
+        self.deprecated_style_id
+    }
+
     /// Maps a SweetLine grammar semantic style name (e.g. `"keyword"`, `"class"`, `"method"`,
     /// `"string"`, `"comment"`, `"preprocessor"`, `"annotation"`, or any TextMate-like scope)
     /// dynamically through the active theme's TextMate `tokenColors`.

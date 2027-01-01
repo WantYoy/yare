@@ -440,21 +440,32 @@ fn build_configured_sweetline_engine(
         }
     }
 
-    // Bridge all standard SweetLine semantic style names + any custom style names from the
-    // installed JSON grammars dynamically against the active theme's `TokenPalette`.
+    // 1. Reserve every style ID owned by `TokenPalette` (`1..palette.next_free_style_id()`,
+    //    including `deprecated_style_id`) inside SweetLine's `StyleMapping` BEFORE compiling any
+    //    syntax JSON. Otherwise SweetLine's `getOrCreateStyleId()` auto-allocates unregistered
+    //    style names into unused slots of `1..=N` and can accidentally alias `deprecated_style_id`
+    //    (strikethrough) or another unrelated theme rule!
+    for reserved_id in 1..palette.next_free_style_id() {
+        let _ = engine.register_style(
+            &format!("__yare_reserved_{reserved_id}"),
+            reserved_id as i32,
+        );
+    }
+
+    // 2. Bridge all standard SweetLine semantic style names + any custom style names from the
+    //    installed JSON grammars dynamically against the active theme's `TokenPalette`.
+    //    Style names that the active theme leaves unstyled are bound explicitly to `0`
+    //    (`kDefaultStyleId`) so they render cleanly in the editor's default text color.
     let mut registered = HashSet::new();
     for &name in SWEETLINE_STANDARD_STYLES {
-        if let Some(id) = palette.style_id_for_sweetline_style(name)
-            && registered.insert(name.to_string())
-        {
+        if registered.insert(name.to_string()) {
+            let id = palette.style_id_for_sweetline_style(name).unwrap_or(0);
             let _ = engine.register_style(name, id as i32);
         }
     }
     for name in custom_styles {
-        if !registered.contains(name)
-            && let Some(id) = palette.style_id_for_sweetline_style(name)
-            && registered.insert(name.clone())
-        {
+        if registered.insert(name.clone()) {
+            let id = palette.style_id_for_sweetline_style(name).unwrap_or(0);
             let _ = engine.register_style(name, id as i32);
         }
     }
@@ -694,6 +705,13 @@ fn walk_json_styles(val: &Value, out: &mut HashSet<String>) {
                         && !s.trim().is_empty()
                     {
                         out.insert(s.trim().to_string());
+                    }
+                }
+            }
+            if let Some(Value::Object(kw_map)) = map.get("keywords") {
+                for (k, v) in kw_map {
+                    if v.is_array() && !k.trim().is_empty() {
+                        out.insert(k.trim().to_string());
                     }
                 }
             }
