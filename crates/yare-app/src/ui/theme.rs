@@ -35,9 +35,18 @@ pub const ACCENT_AMBER: Color32 = Color32::from_rgb(0xE2, 0xC0, 0x8D);
 pub const ACCENT_RED: Color32 = Color32::from_rgb(0xF1, 0x4C, 0x4C);
 pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x4E, 0xC9, 0xB0);
 
-pub const SCROLLBAR_TRACK: Color32 = Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x1F, 0x40);
-pub const SCROLLBAR_THUMB: Color32 = Color32::from_rgba_premultiplied(0x79, 0x79, 0x79, 0x66);
-pub const SCROLLBAR_THUMB_ACTIVE: Color32 = Color32::from_rgba_premultiplied(0xBF, 0xBF, 0xBF, 0x99);
+const fn rgba_const(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
+    let pg = ((g as u16 * a as u16 + 127) / 255) as u8;
+    let pb = ((b as u16 * a as u16 + 127) / 255) as u8;
+    Color32::from_rgba_premultiplied(pr, pg, pb, a)
+}
+
+pub const SCROLLBAR_TRACK: Color32 = Color32::TRANSPARENT;
+pub const SCROLLBAR_THUMB: Color32 = rgba_const(0x79, 0x79, 0x79, 0x58);
+pub const SCROLLBAR_THUMB_HOVER: Color32 = rgba_const(0x79, 0x79, 0x79, 0x90);
+pub const SCROLLBAR_THUMB_ACTIVE: Color32 = rgba_const(0xBF, 0xBF, 0xBF, 0x80);
+pub const TERMINAL_SELECTION_BG: Color32 = rgba_const(0x26, 0x4F, 0x78, 0xB8);
 
 pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> i32 {
     u32::from_be_bytes([a, r, g, b]) as i32

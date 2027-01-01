@@ -736,7 +736,12 @@ impl YareApp {
             },
             &mut measurer,
         );
-        let _ = editor.set_scrollbar_config(&ScrollbarConfig::default());
+        let _ = editor.set_scrollbar_config(&ScrollbarConfig {
+            thickness: 9.0,
+            min_thumb: 28.0,
+            thumb_hit_padding: 3.0,
+            ..ScrollbarConfig::default()
+        });
         let _ = editor.register_batch_text_styles(&dark_syntax_styles());
 
         let doc = Document::from_utf8(&content);
@@ -791,6 +796,7 @@ impl YareApp {
             last_viewport: (0, 0),
             ime_preedit: String::new(),
             cursor_blink_epoch: Instant::now(),
+            ensure_cursor_comfort: false,
             lsp_uri,
             lsp_version: 1,
             lsp_opened: false,
@@ -808,6 +814,7 @@ impl YareApp {
             let target_line = pending.line;
             let target_col = pending.column;
             let _ = tab.editor.goto_position(target_line, target_col, &mut measurer);
+            tab.ensure_cursor_comfort = true;
             tab.render_model = None;
             self.pending_goto = None;
         }
@@ -1784,6 +1791,7 @@ impl YareApp {
             tab.last_lsp_edit_at = Some(Instant::now());
             tab.render_model = None;
             tab.cursor_blink_epoch = Instant::now();
+            tab.ensure_cursor_comfort = true;
         }
     }
 
@@ -1807,6 +1815,7 @@ impl YareApp {
         tab.last_edit_at = Some(Instant::now());
         tab.lsp_dirty_sync = true;
         tab.last_lsp_edit_at = Some(Instant::now());
+        tab.ensure_cursor_comfort = true;
         tab.render_model = None;
     }
 
@@ -1821,6 +1830,7 @@ impl YareApp {
             let _ = self.tabs[existing]
                 .editor
                 .goto_position(line, column, &mut measurer);
+            self.tabs[existing].ensure_cursor_comfort = true;
             self.tabs[existing].render_model = None;
             self.pending_editor_focus = true;
             return;

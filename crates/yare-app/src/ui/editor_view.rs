@@ -118,8 +118,9 @@ pub fn show_editor_view(
     show_breadcrumb_bar(ui, tab, wrap_lines, remote_label, &mut output);
 
     // Floating Find / Replace bar inside top-right of the editor area
-    if find_bar.open {
-        show_find_bar(ui, tab, find_bar, &mut measurer);
+    let mut keep_cursor_comfortable = std::mem::take(&mut tab.ensure_cursor_comfort);
+    if find_bar.open && show_find_bar(ui, tab, find_bar, &mut measurer) {
+        keep_cursor_comfortable = true;
     }
 
     let avail = ui.available_size().max(egui::vec2(64.0, 64.0));
@@ -294,6 +295,7 @@ pub fn show_editor_view(
                         ctx.copy_text(sel);
                         if let Ok(res) = tab.editor.backspace(&mut measurer) {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            keep_cursor_comfortable = true;
                         }
                     }
                 }
@@ -304,6 +306,7 @@ pub fn show_editor_view(
                         completion.open = false;
                         hover.open = false;
                         apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                        keep_cursor_comfortable = true;
                     }
                 }
                 Event::Text(text) => {
@@ -313,6 +316,7 @@ pub fn show_editor_view(
                         hover.open = false;
                         if let Ok(res) = tab.editor.insert_text(&text, &mut measurer) {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            keep_cursor_comfortable = true;
                             let pos = tab.editor.cursor_position();
                             if lsp_trigger_chars.iter().any(|tc| tc == &text) {
                                 output.request_completion = Some((
@@ -332,6 +336,7 @@ pub fn show_editor_view(
                 Event::Ime(ime_ev) => match ime_ev {
                     ImeEvent::Preedit { text, .. } => {
                         tab.ime_preedit = text;
+                        keep_cursor_comfortable = true;
                     }
                     ImeEvent::Commit(s) => {
                         tab.ime_preedit.clear();
@@ -341,6 +346,7 @@ pub fn show_editor_view(
                             && let Ok(res) = tab.editor.insert_text(&s, &mut measurer)
                         {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            keep_cursor_comfortable = true;
                         }
                     }
                     _ => {
@@ -430,12 +436,14 @@ pub fn show_editor_view(
                     if ctrl && key == Key::Z && !mods.shift {
                         if let Ok(res) = tab.editor.undo(&mut measurer) {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            keep_cursor_comfortable = true;
                         }
                         continue;
                     }
                     if ctrl && (key == Key::Y || (key == Key::Z && mods.shift)) {
                         if let Ok(res) = tab.editor.redo(&mut measurer) {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            keep_cursor_comfortable = true;
                         }
                         continue;
                     }
@@ -468,6 +476,9 @@ pub fn show_editor_view(
                                 .handle_key_event(se_key, None, se_mods, &mut measurer)
                         {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            if res.cursor_changed || !res.text_changes.is_empty() {
+                                keep_cursor_comfortable = true;
+                            }
                         }
                     }
                 }
@@ -487,6 +498,12 @@ pub fn show_editor_view(
         }
     }
 
+    // Keep comfortable surrounding lines around the active caret (and clear of the bottom
+    // horizontal scrollbar!) whenever typing, editing, or keyboard-navigating.
+    if keep_cursor_comfortable && ensure_cursor_comfort_margin(tab, line_height, &mut measurer) {
+        needs_rebuild = true;
+    }
+
     if needs_rebuild
         && let Ok(model) = tab.editor.build_render_model(&mut measurer)
     {
@@ -496,6 +513,8 @@ pub fn show_editor_view(
     // Paint the EditorRenderModel via egui::Painter
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme::BG_EDITOR);
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let scroll_metrics = tab.editor.scroll_metrics().ok();
 
     if let Some(model) = &tab.render_model {
         // Set pointer cursor icon hint
@@ -508,6 +527,12 @@ pub fn show_editor_view(
             ctx.set_cursor_icon(icon);
         }
 
+        // Only draw the horizontal scrollbar when content truly overflows the text area or is scrolled
+        let show_real_h_scrollbar = scroll_metrics.as_ref().is_none_or(|sm| {
+            let text_area_w = (sm.viewport_size.width - model.split_x.max(0.0)).max(0.0);
+            sm.scroll_x > 0.5 || sm.content_size.width > text_area_w + 1.0
+        });
+
         paint_render_model(
             &painter,
             &ctx,
@@ -519,6 +544,8 @@ pub fn show_editor_view(
             has_focus,
             tab.cursor_blink_epoch,
             &tab.ime_preedit,
+            hover_pos,
+            show_real_h_scrollbar,
         );
 
         // Inform OS IME where the caret is so Chinese/CJK candidate boxes track the cursor
@@ -596,6 +623,8 @@ fn paint_render_model(
     has_focus: bool,
     blink_epoch: Instant,
     ime_preedit: &str,
+    hover_pos: Option<Pos2>,
+    show_real_h_scrollbar: bool,
 ) {
     let origin = rect.min;
     let font_id = FontId::monospace(font_size);
@@ -865,33 +894,98 @@ fn paint_render_model(
     }
 
     // 8. Scrollbars
-    paint_scrollbar(painter, origin, &model.vertical_scrollbar);
-    paint_scrollbar(painter, origin, &model.horizontal_scrollbar);
+    paint_scrollbar(painter, origin, &model.vertical_scrollbar, true, hover_pos);
+    if show_real_h_scrollbar {
+        paint_scrollbar(painter, origin, &model.horizontal_scrollbar, false, hover_pos);
+    }
+}
+
+/// Ensures the active caret has comfortable vertical & horizontal breathing room when editing
+/// or navigating with the keyboard — notably keeping the cursor line well clear of the bottom
+/// horizontal scrollbar instead of barely hugging the last pixel of the viewport.
+pub fn ensure_cursor_comfort_margin(
+    tab: &mut EditorTab,
+    fallback_line_height: f32,
+    measurer: &mut EguiTextMeasurer<'_>,
+) -> bool {
+    let Ok(scroll) = tab.editor.scroll_metrics() else {
+        return false;
+    };
+    let vp_h = scroll.viewport_size.height;
+    let vp_w = scroll.viewport_size.width;
+    if vp_h <= 1.0 || vp_w <= 1.0 {
+        return false;
+    }
+
+    let (cx, cy, ch) = tab.editor.cursor_rect();
+    let eff_line_h = ch.max(fallback_line_height).max(16.0);
+
+    let max_top = ((vp_h - eff_line_h) * 0.25).max(0.0);
+    let top_margin = (eff_line_h * 2.0).min(max_top);
+
+    let sb_clearance = if scroll.can_scroll_x { 14.0 } else { 6.0 };
+    let max_bottom = ((vp_h - eff_line_h - top_margin) * 0.45).max(0.0);
+    let bottom_margin = (eff_line_h * 3.0 + sb_clearance).min(max_bottom);
+
+    let mut target_y = scroll.scroll_y;
+    if cy < top_margin && scroll.scroll_y > 0.0 {
+        target_y = (scroll.scroll_y - (top_margin - cy)).max(0.0);
+    } else if cy + eff_line_h > vp_h - bottom_margin && scroll.scroll_y < scroll.max_scroll_y {
+        let overshoot = (cy + eff_line_h) - (vp_h - bottom_margin);
+        target_y = (scroll.scroll_y + overshoot).min(scroll.max_scroll_y);
+    }
+
+    let mut target_x = scroll.scroll_x;
+    let right_margin = if scroll.can_scroll_y { 36.0 } else { 24.0 };
+    if scroll.can_scroll_x && cx > vp_w - right_margin && scroll.scroll_x < scroll.max_scroll_x {
+        let overshoot = cx - (vp_w - right_margin);
+        target_x = (scroll.scroll_x + overshoot + 24.0).min(scroll.max_scroll_x);
+    }
+
+    if (target_x - scroll.scroll_x).abs() > 0.5 || (target_y - scroll.scroll_y).abs() > 0.5 {
+        let _ = tab.editor.set_scroll(target_x, target_y, measurer);
+        true
+    } else {
+        false
+    }
 }
 
 fn paint_scrollbar(
     painter: &egui::Painter,
     origin: Pos2,
     sb: &sweeteditor::ScrollbarModel,
+    is_vertical: bool,
+    hover_pos: Option<Pos2>,
 ) {
-    if !sb.visible || sb.track.width <= 0.0 || sb.track.height <= 0.0 {
+    if !sb.visible || sb.alpha <= 0.01 || sb.track.width <= 0.0 || sb.track.height <= 0.0 {
         return;
     }
     let track = Rect::from_min_size(
         origin + Vec2::new(sb.track.origin.x, sb.track.origin.y),
         Vec2::new(sb.track.width, sb.track.height),
     );
-    let thumb = Rect::from_min_size(
+    let raw_thumb = Rect::from_min_size(
         origin + Vec2::new(sb.thumb.origin.x, sb.thumb.origin.y),
         Vec2::new(sb.thumb.width, sb.thumb.height),
     );
-    painter.rect_filled(track, 0.0, theme::SCROLLBAR_TRACK);
-    let thumb_color = if sb.thumb_active {
+    if theme::SCROLLBAR_TRACK != Color32::TRANSPARENT {
+        painter.rect_filled(track, 0.0, theme::SCROLLBAR_TRACK.gamma_multiply(sb.alpha));
+    }
+
+    let hovered = hover_pos.is_some_and(|p| track.expand(2.0).contains(p));
+    let thumb = if is_vertical {
+        raw_thumb.shrink2(Vec2::new(1.5, 0.5))
+    } else {
+        raw_thumb.shrink2(Vec2::new(0.5, 1.5))
+    };
+    let base_color = if sb.thumb_active {
         theme::SCROLLBAR_THUMB_ACTIVE
+    } else if hovered {
+        theme::SCROLLBAR_THUMB_HOVER
     } else {
         theme::SCROLLBAR_THUMB
     };
-    painter.rect_filled(thumb, 3.0, thumb_color);
+    painter.rect_filled(thumb, 3.5, base_color.gamma_multiply(sb.alpha));
 }
 
 fn show_breadcrumb_bar(
@@ -979,7 +1073,8 @@ fn show_find_bar(
     tab: &mut EditorTab,
     find_bar: &mut FindBarState,
     measurer: &mut EguiTextMeasurer<'_>,
-) {
+) -> bool {
+    let mut jumped = false;
     egui::Frame::new()
         .fill(theme::BG_ELEVATED)
         .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
@@ -1041,11 +1136,13 @@ fn show_find_bar(
                     let _ = tab.editor.find_previous_search_match(measurer);
                     find_bar.last_state = tab.editor.search_state().ok();
                     tab.render_model = None;
+                    jumped = true;
                 }
                 if ui.small_button("Next").clicked() || enter_next {
                     let _ = tab.editor.find_next_search_match(measurer);
                     find_bar.last_state = tab.editor.search_state().ok();
                     tab.render_model = None;
+                    jumped = true;
                 }
 
                 if let Some(st) = &find_bar.last_state {
@@ -1102,6 +1199,7 @@ fn show_find_bar(
                         }
                         find_bar.last_state = tab.editor.search_state().ok();
                         tab.render_model = None;
+                        jumped = true;
                     }
                     if ui.small_button("Replace All").clicked()
                         && let Ok(res) = tab
@@ -1119,6 +1217,7 @@ fn show_find_bar(
                 });
             }
         });
+    jumped
 }
 
 fn show_completion_popup(
@@ -1436,6 +1535,7 @@ mod tests {
             last_viewport: (0, 0),
             ime_preedit: String::new(),
             cursor_blink_epoch: Instant::now(),
+            ensure_cursor_comfort: false,
             lsp_uri: None,
             lsp_version: 1,
             lsp_opened: false,
@@ -1965,5 +2065,110 @@ mod tests {
             "ArrowDown + Enter should accept the second completion item"
         );
         assert!(!completion.open, "popup should close after acceptance");
+    }
+
+    #[test]
+    fn editor_view_keeps_bottom_cursor_clear_of_horizontal_scrollbar_when_typing() {
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_cursor_comfort_canvas");
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 340.0));
+        let mut long_doc = String::new();
+        for i in 0..160 {
+            if i == 10 {
+                // Force genuine horizontal overflow so horizontal scrollbar is visible
+                long_doc.push_str(
+                    "    run: cargo build --release --workspace --all-targets --locked --verbose --extra-long-ci-line-flag-for-horizontal-scroll\n",
+                );
+            } else {
+                long_doc.push_str(&format!("line_{i:03}: needs: [linux-check, windows-pkg]\n"));
+            }
+        }
+        let mut tab = make_test_tab(&ctx, &long_doc);
+        let mut find_bar = FindBarState::default();
+        let mut completion = CompletionPopupState::default();
+        let mut hover = HoverPopupState::default();
+
+        let run_frame = |tab: &mut EditorTab,
+                         find_bar: &mut FindBarState,
+                         completion: &mut CompletionPopupState,
+                         hover: &mut HoverPopupState,
+                         events: Vec<Event>,
+                         request_focus: bool| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        show_editor_view(
+                            ui,
+                            tab,
+                            find_bar,
+                            completion,
+                            hover,
+                            &[],
+                            14.0,
+                            false,
+                            None,
+                            focus_id,
+                            request_focus,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        // Frame 1: initialize viewport & focus
+        run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![],
+            true,
+        );
+
+        // Jump to near the end of the file (line 158) and press Enter + type text
+        {
+            let mut measurer = EguiTextMeasurer::new(&ctx, 14.0);
+            let _ = tab.editor.goto_position(158, 10, &mut measurer);
+        }
+        run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![
+                Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::Text("needs: [linux, windows]".to_string()),
+            ],
+            false,
+        );
+
+        let scroll = tab.editor.scroll_metrics().unwrap();
+        let (_cx, cy, ch) = tab.editor.cursor_rect();
+        assert!(scroll.can_scroll_x, "expected horizontal scrollbar active");
+        let bottom_gap = scroll.viewport_size.height - (cy + ch);
+        assert!(
+            bottom_gap >= ch * 2.5,
+            "typing at bottom of file must keep cursor well above horizontal scrollbar; bottom_gap={bottom_gap:.1}px, line_h={ch:.1}px, vp_h={:.1}px",
+            scroll.viewport_size.height
+        );
     }
 }

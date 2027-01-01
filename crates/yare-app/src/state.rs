@@ -245,6 +245,7 @@ pub struct EditorTab {
     pub last_viewport: (i32, i32),
     pub ime_preedit: String,
     pub cursor_blink_epoch: Instant,
+    pub ensure_cursor_comfort: bool,
     // LSP synchronization & live diagnostics
     pub lsp_uri: Option<String>,
     pub lsp_version: i32,
@@ -282,6 +283,45 @@ pub struct CachedTerminalGrid {
     pub text_runs: Vec<CachedTextRun>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TerminalPoint {
+    /// Scrollback-anchored logical row (`scrollback_len - scrollback_offset + vis_row`).
+    pub row: usize,
+    /// Column boundary in `0..=cols` (half-open selection endpoint).
+    pub col: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalSelectionMode {
+    Char,
+    Word,
+    Line,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: TerminalPoint,
+    pub focus: TerminalPoint,
+    /// Original click/word/line span used to extend cleanly in either direction while dragging.
+    pub origin_start: TerminalPoint,
+    pub origin_end: TerminalPoint,
+    pub mode: TerminalSelectionMode,
+}
+
+impl TerminalSelection {
+    pub fn ordered(self) -> (TerminalPoint, TerminalPoint) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.focus
+    }
+}
+
 pub struct TerminalTab {
     pub id: u64,
     pub title: String,
@@ -297,6 +337,11 @@ pub struct TerminalTab {
     pub initial_resize_sent: bool,
     pub pending_remote_resize: Option<(u16, u16)>,
     pub last_resize_at: Option<Instant>,
+    pub selection: Option<TerminalSelection>,
+    pub selecting: bool,
+    pub last_click_at: Option<Instant>,
+    pub last_click_cell: Option<(usize, u16)>,
+    pub click_streak: u8,
 }
 
 impl TerminalTab {
@@ -318,6 +363,11 @@ impl TerminalTab {
             initial_resize_sent: false,
             pending_remote_resize: None,
             last_resize_at: None,
+            selection: None,
+            selecting: false,
+            last_click_at: None,
+            last_click_cell: None,
+            click_streak: 0,
         }
     }
 

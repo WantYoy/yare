@@ -1,9 +1,15 @@
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Event, FontId, Id, ImeEvent, Key, Modifiers, Pos2, Rect, RichText, Sense, Vec2};
+use egui::{
+    Color32, CursorIcon, Event, FontId, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2, Rect,
+    RichText, Sense, Vec2,
+};
 
-use crate::state::{CachedBgRect, CachedTerminalGrid, CachedTextRun, TerminalTab};
+use crate::state::{
+    CachedBgRect, CachedTerminalGrid, CachedTextRun, TerminalPoint, TerminalSelection,
+    TerminalSelectionMode, TerminalTab,
+};
 use crate::ui::theme;
 
 pub enum TerminalPanelAction {
@@ -100,6 +106,51 @@ pub fn show_terminal_panel(
             {
                 action = Some(TerminalPanelAction::NewTerminal);
             }
+            if let Some(active_idx) = active.filter(|&i| i < terminals.len()) {
+                let has_sel = terminals[active_idx]
+                    .selection
+                    .is_some_and(|s| !s.is_empty());
+                if has_sel
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Copy")
+                                    .size(11.5)
+                                    .color(theme::ACCENT_CYAN),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Copy selected text (Ctrl+C / Ctrl+Shift+C)")
+                        .clicked()
+                {
+                    if let Some(sel) = terminals[active_idx].selection.take() {
+                        let text = extract_terminal_selection(&mut terminals[active_idx].parser, sel);
+                        if !text.is_empty() {
+                            ui.ctx().copy_text(text);
+                        }
+                    }
+                    terminals[active_idx].selecting = false;
+                }
+                let sb_off = terminals[active_idx].scrollback_offset;
+                if sb_off > 0
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("↑ {sb_off} · Bottom"))
+                                    .size(11.0)
+                                    .color(theme::ACCENT_AMBER),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Jump back to live terminal output")
+                        .clicked()
+                {
+                    terminals[active_idx].scrollback_offset = 0;
+                    terminals[active_idx].parser.screen_mut().set_scrollback(0);
+                    terminals[active_idx].render_revision =
+                        terminals[active_idx].render_revision.wrapping_add(1);
+                }
+            }
         });
     });
 
@@ -129,11 +180,13 @@ pub fn show_terminal_panel(
     let term = &mut terminals[active_idx];
     let avail = ui.available_size().max(Vec2::new(64.0, 48.0));
     let (_, rect) = ui.allocate_space(avail);
-    let response = ui.interact(rect, terminal_focus_id, Sense::click());
+    let response = ui.interact(rect, terminal_focus_id, Sense::click_and_drag());
 
     let should_focus = request_focus
         || matches!(action, Some(TerminalPanelAction::SelectTerminal(_)))
         || response.clicked()
+        || response.drag_started()
+        || response.secondary_clicked()
         || response.is_pointer_button_down_on();
     if should_focus && !response.has_focus() {
         response.request_focus();
@@ -152,6 +205,9 @@ pub fn show_terminal_panel(
             );
         });
     }
+    if response.hovered() || term.selecting {
+        ui.ctx().set_cursor_icon(CursorIcon::Text);
+    }
 
     let font_size = 13.5f32;
     let font_id = FontId::monospace(font_size);
@@ -163,6 +219,7 @@ pub fn show_terminal_panel(
 
     let pad_x = 8.0;
     let pad_y = 6.0;
+    let origin = rect.min + Vec2::new(pad_x, pad_y);
     let usable_w = (rect.width() - pad_x * 2.0).max(cell_w * 10.0);
     let usable_h = (rect.height() - pad_y * 2.0).max(cell_h * 2.0);
     let desired_cols = (usable_w / cell_w).floor().clamp(10.0, 400.0) as u16;
@@ -171,6 +228,8 @@ pub fn show_terminal_panel(
     if desired_cols != term.cols || desired_rows != term.rows {
         term.cols = desired_cols;
         term.rows = desired_rows;
+        term.selection = None;
+        term.selecting = false;
         if let (Some(nz_rows), Some(nz_cols)) =
             (NonZeroU16::new(desired_rows), NonZeroU16::new(desired_cols))
         {
@@ -208,7 +267,7 @@ pub fn show_terminal_panel(
     }
 
     // Mouse wheel scrollback
-    if response.hovered() {
+    if response.hovered() || term.selecting {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 1.0 {
             let prev = term.scrollback_offset;
@@ -225,8 +284,63 @@ pub fn show_terminal_panel(
         }
     }
 
-    // Forward keyboard & paste input to remote PTY when focused
-    if has_focus && !term.exited {
+    // Mouse selection: single-drag chars, double-click word, triple-click logical line
+    handle_terminal_mouse_selection(ui, term, rect, origin, cell_w, cell_h, &response);
+
+    // Right-click context menu for Copy / Copy Visible Output / Select All
+    response.context_menu(|ui| {
+        let has_sel = term.selection.is_some_and(|s| !s.is_empty());
+        if ui
+            .add_enabled(has_sel, egui::Button::new("Copy  (Ctrl+C)"))
+            .clicked()
+        {
+            if let Some(sel) = term.selection.take() {
+                let text = extract_terminal_selection(&mut term.parser, sel);
+                if !text.is_empty() {
+                    ui.ctx().copy_text(text);
+                }
+            }
+            term.selecting = false;
+            ui.close();
+        }
+        if ui.button("Copy Visible Screen").clicked() {
+            let dump = term.parser.screen().contents();
+            if !dump.is_empty() {
+                ui.ctx().copy_text(dump);
+            }
+            ui.close();
+        }
+        if ui.button("Select All Visible").clicked() {
+            let screen = term.parser.screen();
+            let (rows_nz, cols_nz) = screen.size();
+            let top_abs = screen.scrollback_len().saturating_sub(term.scrollback_offset);
+            let start = TerminalPoint {
+                row: top_abs,
+                col: 0,
+            };
+            let end = TerminalPoint {
+                row: top_abs + usize::from(rows_nz.get().saturating_sub(1)),
+                col: cols_nz.get(),
+            };
+            term.selection = Some(TerminalSelection {
+                anchor: start,
+                focus: end,
+                origin_start: start,
+                origin_end: end,
+                mode: TerminalSelectionMode::Line,
+            });
+            term.selecting = false;
+            ui.close();
+        }
+        if has_sel && ui.button("Clear Selection").clicked() {
+            term.selection = None;
+            term.selecting = false;
+            ui.close();
+        }
+    });
+
+    // Forward keyboard & clipboard copy/paste when focused (copy also works on exited terminals!)
+    if has_focus {
         let reset_scrollback = |term: &mut TerminalTab| {
             if term.scrollback_offset != 0 {
                 term.scrollback_offset = 0;
@@ -235,22 +349,51 @@ pub fn show_terminal_panel(
             }
         };
         let events = ui.input(|i| i.events.clone());
+        let has_paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
+        let mut copied_selection_this_frame = false;
+
         for ev in events {
             match ev {
-                Event::Paste(text) => {
-                    if !text.is_empty() {
-                        reset_scrollback(term);
-                        let _ = term.writer.write_bytes(text.into_bytes());
+                Event::Copy => {
+                    if let Some(sel) = term.selection.filter(|s| !s.is_empty()) {
+                        let text = extract_terminal_selection(&mut term.parser, sel);
+                        if !text.is_empty() {
+                            ui.ctx().copy_text(text);
+                        }
+                        term.selection = None;
+                        term.selecting = false;
+                        copied_selection_this_frame = true;
                     }
                 }
-                Event::Text(text) => {
+                Event::Paste(text) if !term.exited => {
+                    if !text.is_empty() {
+                        term.selection = None;
+                        term.selecting = false;
+                        reset_scrollback(term);
+                        let payload = if term.parser.screen().bracketed_paste() {
+                            let mut wrapped = Vec::with_capacity(text.len() + 12);
+                            wrapped.extend_from_slice(b"\x1b[200~");
+                            wrapped.extend_from_slice(text.as_bytes());
+                            wrapped.extend_from_slice(b"\x1b[201~");
+                            wrapped
+                        } else {
+                            text.into_bytes()
+                        };
+                        let _ = term.writer.write_bytes(payload);
+                    }
+                }
+                Event::Text(text) if !term.exited => {
                     if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
+                        term.selection = None;
+                        term.selecting = false;
                         reset_scrollback(term);
                         let _ = term.writer.write_bytes(text.into_bytes());
                     }
                 }
-                Event::Ime(ImeEvent::Commit(text)) => {
+                Event::Ime(ImeEvent::Commit(text)) if !term.exited => {
                     if !text.is_empty() {
+                        term.selection = None;
+                        term.selecting = false;
                         reset_scrollback(term);
                         let _ = term.writer.write_bytes(text.into_bytes());
                     }
@@ -261,12 +404,58 @@ pub fn show_terminal_panel(
                     modifiers,
                     ..
                 } => {
-                    if (modifiers.ctrl || modifiers.command) && modifiers.shift && key == Key::C {
-                        let dump = term.parser.screen().contents();
-                        ui.ctx().copy_text(dump);
+                    let ctrl = modifiers.ctrl || modifiers.command;
+                    if ctrl && key == Key::C {
+                        if copied_selection_this_frame {
+                            continue;
+                        }
+                        if let Some(sel) = term.selection.filter(|s| !s.is_empty()) {
+                            let text = extract_terminal_selection(&mut term.parser, sel);
+                            if !text.is_empty() {
+                                ui.ctx().copy_text(text);
+                            }
+                            term.selection = None;
+                            term.selecting = false;
+                            copied_selection_this_frame = true;
+                            continue;
+                        }
+                        // Ctrl+Shift+C without selection does not send SIGINT
+                        if modifiers.shift {
+                            continue;
+                        }
+                    }
+                    // Prevent sending stray 0x16 (Ctrl+V) when egui also dispatched Event::Paste
+                    if ctrl && key == Key::V && has_paste_event {
                         continue;
                     }
-                    if let Some(bytes) = encode_terminal_key(key, modifiers) {
+                    if ctrl && modifiers.shift && key == Key::A {
+                        let screen = term.parser.screen();
+                        let (rows_nz, cols_nz) = screen.size();
+                        let top_abs =
+                            screen.scrollback_len().saturating_sub(term.scrollback_offset);
+                        let start = TerminalPoint {
+                            row: top_abs,
+                            col: 0,
+                        };
+                        let end = TerminalPoint {
+                            row: top_abs + usize::from(rows_nz.get().saturating_sub(1)),
+                            col: cols_nz.get(),
+                        };
+                        term.selection = Some(TerminalSelection {
+                            anchor: start,
+                            focus: end,
+                            origin_start: start,
+                            origin_end: end,
+                            mode: TerminalSelectionMode::Line,
+                        });
+                        term.selecting = false;
+                        continue;
+                    }
+                    if !term.exited
+                        && let Some(bytes) = encode_terminal_key(key, modifiers)
+                    {
+                        term.selection = None;
+                        term.selecting = false;
                         reset_scrollback(term);
                         let _ = term.writer.write_bytes(bytes);
                     }
@@ -280,12 +469,19 @@ pub fn show_terminal_panel(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme::BG_TERMINAL);
 
-    let (rows, cols, cur_row, cur_col, show_cursor) = {
+    let (rows, cols, cur_row, cur_col, show_cursor, sb_len) = {
         let screen = term.parser.screen();
         let (rows_nz, cols_nz) = screen.size();
         let (cr, cc) = screen.cursor_position();
         let sc = !screen.hide_cursor() && term.scrollback_offset == 0 && !term.exited;
-        (rows_nz.get(), cols_nz.get(), cr, cc, sc)
+        (
+            rows_nz.get(),
+            cols_nz.get(),
+            cr,
+            cc,
+            sc,
+            screen.scrollback_len(),
+        )
     };
 
     let font_size_bits = font_size.to_bits();
@@ -304,8 +500,6 @@ pub fn show_terminal_panel(
         );
     }
 
-    let origin = rect.min + Vec2::new(pad_x, pad_y);
-
     // 1. Batched non-default cell background rectangles
     for bg in &term.render_cache.bg_rects {
         let x = origin.x + f32::from(bg.col_start) * cell_w;
@@ -315,6 +509,40 @@ pub fn show_terminal_panel(
             0.0,
             bg.color,
         );
+    }
+
+    // 1.5. Active selection highlight overlay (paints cleanly under text runs with zero cache rebuild)
+    if let Some(sel) = term.selection.filter(|s| !s.is_empty()) {
+        let (start, end) = sel.ordered();
+        let top_abs = sb_len.saturating_sub(term.scrollback_offset);
+        for vis_row in 0..rows {
+            let abs_row = top_abs + usize::from(vis_row);
+            if abs_row < start.row || abs_row > end.row {
+                continue;
+            }
+            let c_start = if abs_row == start.row {
+                start.col.min(cols)
+            } else {
+                0
+            };
+            let c_end = if abs_row == end.row {
+                end.col.min(cols)
+            } else {
+                cols
+            };
+            if c_end > c_start {
+                let x = origin.x + f32::from(c_start) * cell_w;
+                let y = origin.y + f32::from(vis_row) * cell_h;
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(x, y),
+                        Vec2::new(f32::from(c_end - c_start) * cell_w, cell_h),
+                    ),
+                    0.0,
+                    theme::TERMINAL_SELECTION_BG,
+                );
+            }
+        }
     }
 
     // 2. Cached row-batched text galleys + underlines
@@ -397,6 +625,451 @@ pub fn show_terminal_panel(
     }
 
     action
+}
+
+fn pointer_to_terminal_point(
+    screen: &vt100::Screen,
+    scrollback_offset: usize,
+    origin: Pos2,
+    cell_w: f32,
+    cell_h: f32,
+    pos: Pos2,
+    round_col: bool,
+) -> (u16, TerminalPoint) {
+    let (rows_nz, cols_nz) = screen.size();
+    let rows = rows_nz.get();
+    let cols = cols_nz.get();
+    let rel = pos - origin;
+    let vis_row = (rel.y / cell_h)
+        .floor()
+        .clamp(0.0, f32::from(rows.saturating_sub(1))) as u16;
+    let raw_col = if round_col {
+        (rel.x / cell_w).round()
+    } else {
+        (rel.x / cell_w).floor()
+    };
+    let mut col = raw_col.clamp(0.0, f32::from(cols)) as u16;
+    // Snap off wide-character continuation cells so CJK glyphs are never sliced in half
+    if col < cols
+        && screen
+            .cell(vis_row, col)
+            .is_some_and(|c| c.is_wide_continuation())
+    {
+        col = col.saturating_sub(1);
+    }
+    let top_abs = screen.scrollback_len().saturating_sub(scrollback_offset);
+    (
+        vis_row,
+        TerminalPoint {
+            row: top_abs + usize::from(vis_row),
+            col,
+        },
+    )
+}
+
+fn is_terminal_word_separator(text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    text.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '\'' | '"' | ',' | ';' | '`' | '|' | '<' | '>'
+            )
+    })
+}
+
+fn word_span_at(
+    screen: &vt100::Screen,
+    scrollback_offset: usize,
+    vis_row: u16,
+    col: u16,
+) -> (TerminalPoint, TerminalPoint) {
+    let (_, cols_nz) = screen.size();
+    let cols = cols_nz.get();
+    let top_abs = screen.scrollback_len().saturating_sub(scrollback_offset);
+    let abs_row = top_abs + usize::from(vis_row);
+    if cols == 0 {
+        let p = TerminalPoint {
+            row: abs_row,
+            col: 0,
+        };
+        return (p, p);
+    }
+    let mut probe = col.min(cols - 1);
+    if screen
+        .cell(vis_row, probe)
+        .is_some_and(|c| c.is_wide_continuation())
+    {
+        probe = probe.saturating_sub(1);
+    }
+    let target_cell = screen.cell(vis_row, probe);
+    let target_text = target_cell.map(|c| c.contents()).unwrap_or("");
+    let target_is_space = target_text.is_empty() || target_text.chars().all(char::is_whitespace);
+    let target_is_sep = is_terminal_word_separator(target_text);
+
+    let classify = |c_idx: u16| -> u8 {
+        let txt = screen.cell(vis_row, c_idx).map(|c| c.contents()).unwrap_or("");
+        if txt.is_empty() || txt.chars().all(char::is_whitespace) {
+            0
+        } else if is_terminal_word_separator(txt) {
+            1
+        } else {
+            2
+        }
+    };
+    let target_kind = if target_is_space {
+        0
+    } else if target_is_sep {
+        1
+    } else {
+        2
+    };
+
+    let mut start_col = probe;
+    while start_col > 0 {
+        let mut prev = start_col - 1;
+        if screen
+            .cell(vis_row, prev)
+            .is_some_and(|c| c.is_wide_continuation())
+        {
+            if prev == 0 {
+                break;
+            }
+            prev -= 1;
+        }
+        if classify(prev) != target_kind {
+            break;
+        }
+        start_col = prev;
+    }
+
+    let mut end_col = probe
+        + if target_cell.is_some_and(|c| c.is_wide()) {
+            2
+        } else {
+            1
+        };
+    while end_col < cols {
+        if screen
+            .cell(vis_row, end_col)
+            .is_some_and(|c| c.is_wide_continuation())
+        {
+            end_col += 1;
+            continue;
+        }
+        if classify(end_col) != target_kind {
+            break;
+        }
+        let step = if screen.cell(vis_row, end_col).is_some_and(|c| c.is_wide()) {
+            2
+        } else {
+            1
+        };
+        end_col = (end_col + step).min(cols);
+    }
+
+    (
+        TerminalPoint {
+            row: abs_row,
+            col: start_col,
+        },
+        TerminalPoint {
+            row: abs_row,
+            col: end_col.min(cols),
+        },
+    )
+}
+
+fn line_span_at(
+    screen: &vt100::Screen,
+    scrollback_offset: usize,
+    vis_row: u16,
+) -> (TerminalPoint, TerminalPoint) {
+    let (rows_nz, cols_nz) = screen.size();
+    let rows = rows_nz.get();
+    let cols = cols_nz.get();
+    let top_abs = screen.scrollback_len().saturating_sub(scrollback_offset);
+
+    let mut start_vis = vis_row;
+    while start_vis > 0 && screen.row_wrapped(start_vis - 1) {
+        start_vis -= 1;
+    }
+    let mut end_vis = vis_row;
+    while end_vis + 1 < rows && screen.row_wrapped(end_vis) {
+        end_vis += 1;
+    }
+
+    (
+        TerminalPoint {
+            row: top_abs + usize::from(start_vis),
+            col: 0,
+        },
+        TerminalPoint {
+            row: top_abs + usize::from(end_vis),
+            col: cols,
+        },
+    )
+}
+
+fn handle_terminal_mouse_selection(
+    ui: &egui::Ui,
+    term: &mut TerminalTab,
+    rect: Rect,
+    origin: Pos2,
+    cell_w: f32,
+    cell_h: f32,
+    response: &egui::Response,
+) {
+    let events = ui.input(|i| i.events.clone());
+    let mut saw_primary_release = false;
+
+    for ev in &events {
+        match ev {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                ..
+            } if rect.contains(*pos) => {
+                let (vis_row, char_pt) = pointer_to_terminal_point(
+                    term.parser.screen(),
+                    term.scrollback_offset,
+                    origin,
+                    cell_w,
+                    cell_h,
+                    *pos,
+                    true,
+                );
+                let (_, cell_pt) = pointer_to_terminal_point(
+                    term.parser.screen(),
+                    term.scrollback_offset,
+                    origin,
+                    cell_w,
+                    cell_h,
+                    *pos,
+                    false,
+                );
+
+                let now = Instant::now();
+                let is_multi = term
+                    .last_click_at
+                    .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(400))
+                    && term.last_click_cell.is_some_and(|(r, c)| {
+                        r == cell_pt.row && c.abs_diff(cell_pt.col) <= 1
+                    });
+                term.click_streak = if is_multi {
+                    (term.click_streak % 3) + 1
+                } else {
+                    1
+                };
+                term.last_click_at = Some(now);
+                term.last_click_cell = Some((cell_pt.row, cell_pt.col));
+
+                let (sel_start, sel_end, mode) = match term.click_streak {
+                    2 => {
+                        let (s, e) = word_span_at(
+                            term.parser.screen(),
+                            term.scrollback_offset,
+                            vis_row,
+                            cell_pt.col,
+                        );
+                        (s, e, TerminalSelectionMode::Word)
+                    }
+                    3 => {
+                        let (s, e) =
+                            line_span_at(term.parser.screen(), term.scrollback_offset, vis_row);
+                        (s, e, TerminalSelectionMode::Line)
+                    }
+                    _ => (char_pt, char_pt, TerminalSelectionMode::Char),
+                };
+
+                term.selection = Some(TerminalSelection {
+                    anchor: sel_start,
+                    focus: sel_end,
+                    origin_start: sel_start,
+                    origin_end: sel_end,
+                    mode,
+                });
+                term.selecting = true;
+            }
+            Event::PointerMoved(pos) if term.selecting => {
+                update_terminal_drag_selection(term, origin, cell_w, cell_h, *pos);
+            }
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                ..
+            } if term.selecting => {
+                update_terminal_drag_selection(term, origin, cell_w, cell_h, *pos);
+                term.selecting = false;
+                saw_primary_release = true;
+                if term.selection.is_some_and(|s| s.is_empty()) {
+                    term.selection = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Keep dragging responsive when scrolling wheel or pointer leaves the terminal rect
+    if term.selecting && !saw_primary_release {
+        let (primary_down, latest_pos) =
+            ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        if primary_down {
+            if let Some(pos) = latest_pos {
+                // Gentle edge auto-scroll when dragging past top/bottom border
+                if pos.y < rect.min.y {
+                    let max_sb = term.parser.screen().scrollback_len();
+                    if term.scrollback_offset < max_sb {
+                        term.scrollback_offset = (term.scrollback_offset + 1).min(max_sb);
+                        term.parser.screen_mut().set_scrollback(term.scrollback_offset);
+                        term.render_revision = term.render_revision.wrapping_add(1);
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    }
+                } else if pos.y > rect.max.y && term.scrollback_offset > 0 {
+                    term.scrollback_offset = term.scrollback_offset.saturating_sub(1);
+                    term.parser.screen_mut().set_scrollback(term.scrollback_offset);
+                    term.render_revision = term.render_revision.wrapping_add(1);
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
+                update_terminal_drag_selection(term, origin, cell_w, cell_h, pos);
+            }
+        } else if !response.dragged() {
+            term.selecting = false;
+            if term.selection.is_some_and(|s| s.is_empty()) {
+                term.selection = None;
+            }
+        }
+    }
+}
+
+fn update_terminal_drag_selection(
+    term: &mut TerminalTab,
+    origin: Pos2,
+    cell_w: f32,
+    cell_h: f32,
+    pos: Pos2,
+) {
+    let Some(sel) = &mut term.selection else {
+        return;
+    };
+    let screen = term.parser.screen();
+    match sel.mode {
+        TerminalSelectionMode::Char => {
+            let (_, pt) = pointer_to_terminal_point(
+                screen,
+                term.scrollback_offset,
+                origin,
+                cell_w,
+                cell_h,
+                pos,
+                true,
+            );
+            sel.focus = pt;
+        }
+        TerminalSelectionMode::Word => {
+            let (vis_row, cell_pt) = pointer_to_terminal_point(
+                screen,
+                term.scrollback_offset,
+                origin,
+                cell_w,
+                cell_h,
+                pos,
+                false,
+            );
+            let (w_start, w_end) =
+                word_span_at(screen, term.scrollback_offset, vis_row, cell_pt.col);
+            if w_end >= sel.origin_end {
+                sel.anchor = sel.origin_start;
+                sel.focus = w_end;
+            } else {
+                sel.anchor = sel.origin_end;
+                sel.focus = w_start;
+            }
+        }
+        TerminalSelectionMode::Line => {
+            let (vis_row, _) = pointer_to_terminal_point(
+                screen,
+                term.scrollback_offset,
+                origin,
+                cell_w,
+                cell_h,
+                pos,
+                false,
+            );
+            let (l_start, l_end) = line_span_at(screen, term.scrollback_offset, vis_row);
+            if l_end >= sel.origin_end {
+                sel.anchor = sel.origin_start;
+                sel.focus = l_end;
+            } else {
+                sel.anchor = sel.origin_end;
+                sel.focus = l_start;
+            }
+        }
+    }
+}
+
+/// Extracts plain UTF-8 text covered by `sel`, seamlessly supporting soft-wrapped lines,
+/// wide CJK glyphs, and multi-screen scrollback ranges without mutating final scrollback offset.
+pub fn extract_terminal_selection(parser: &mut vt100::Parser, sel: TerminalSelection) -> String {
+    let (start, end) = sel.ordered();
+    if start == end {
+        return String::new();
+    }
+    let (rows_nz, cols_nz) = parser.screen().size();
+    let rows = usize::from(rows_nz.get());
+    let cols = cols_nz.get();
+    let sb_len = parser.screen().scrollback_len();
+    let total_rows = sb_len + rows;
+    if total_rows == 0 || start.row >= total_rows {
+        return String::new();
+    }
+
+    let start_row = start.row;
+    let end_row = end.row.min(total_rows - 1);
+    let orig_sb = parser.screen().scrollback();
+    let mut out = String::new();
+
+    let mut cur_row = start_row;
+    while cur_row <= end_row {
+        let top_abs = cur_row.min(sb_len);
+        let target_sb = sb_len - top_abs;
+        if parser.screen().scrollback() != target_sb {
+            parser.screen_mut().set_scrollback(target_sb);
+        }
+        let chunk_end = end_row.min(top_abs + rows - 1);
+        for r in cur_row..=chunk_end {
+            let vis_row = (r - top_abs) as u16;
+            let c_start = if r == start_row {
+                start.col.min(cols)
+            } else {
+                0
+            };
+            let c_end = if r == end_row {
+                end.col.min(cols)
+            } else {
+                cols
+            };
+            if c_start < c_end {
+                let slice = parser
+                    .screen()
+                    .contents_between(vis_row, c_start, vis_row, c_end);
+                out.push_str(&slice);
+            }
+            if r < end_row && !parser.screen().row_wrapped(vis_row) {
+                out.push('\n');
+            }
+        }
+        cur_row = chunk_end + 1;
+    }
+
+    if parser.screen().scrollback() != orig_sb {
+        parser.screen_mut().set_scrollback(orig_sb);
+    }
+    out
 }
 
 /// Rebuilds the cached, run-batched background rects and shaped text galleys for the VT100 grid.
@@ -1037,5 +1710,254 @@ mod tests {
         }
         assert_eq!(final_resizes.len(), 1, "expected exactly 1 coalesced resize");
         assert_eq!(final_resizes[0].0, u32::from(terminals[0].cols));
+    }
+
+    #[test]
+    fn terminal_panel_supports_selection_copy_paste_and_preserves_ctrl_c_sigint() {
+        use yare_remote::{PtyCommand, PtyWriter};
+
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_terminal_selection_copy");
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 360.0));
+        let (writer, mut rx) = PtyWriter::channel();
+        let mut terminals = vec![TerminalTab::new(1, "Shell #1".to_string(), writer, 80, 24)];
+        terminals[0].process_bytes("hello_world foo bar\r\n第二行测试 text\r\nthird line".as_bytes());
+
+        let run_frame = |terminals: &mut [TerminalTab],
+                         events: Vec<Event>,
+                         request_focus: bool|
+         -> Vec<String> {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::bottom("test_term_sel_panel")
+                        .exact_size(200.0)
+                        .show(ui, |ui| {
+                            show_terminal_panel(
+                                ui,
+                                terminals,
+                                Some(0),
+                                true,
+                                focus_id,
+                                request_focus,
+                            );
+                        });
+                },
+            );
+            let copied: Vec<String> = out
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+            copied
+        };
+
+        // Frame 1: establish layout & focus
+        run_frame(&mut terminals, vec![], true);
+        while rx.try_recv().is_ok() {}
+
+        let font_id = FontId::monospace(13.5);
+        let (cell_w, cell_h) = ctx.fonts_mut(|f| {
+            (
+                f.glyph_width(&font_id, 'M').max(7.5),
+                f.row_height(&font_id).max(16.0),
+            )
+        });
+        // Find exact origin of row 0 from the panel bottom layout (rect starts right after header)
+        let mut origin_probe = Pos2::ZERO;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::bottom("test_term_sel_panel")
+                    .exact_size(200.0)
+                    .show(ui, |ui| {
+                        show_terminal_panel(ui, &mut terminals, Some(0), true, focus_id, false);
+                        let min_rect = ui.min_rect();
+                        // Approximate terminal canvas top: bottom of panel minus canvas height?
+                        // Easier: compute directly from last allocated widget rect via clip_rect.
+                        origin_probe = min_rect.min;
+                    });
+            },
+        );
+
+        // Directly verify extraction across rows + CJK wide chars via TerminalSelection
+        let top_abs = terminals[0].parser.screen().scrollback_len();
+        let multi_sel = TerminalSelection {
+            anchor: TerminalPoint {
+                row: top_abs,
+                col: 12, // "foo bar"
+            },
+            focus: TerminalPoint {
+                row: top_abs + 1,
+                col: 10, // "第二行测试" (5 wide CJK chars = 10 cells)
+            },
+            origin_start: TerminalPoint {
+                row: top_abs,
+                col: 12,
+            },
+            origin_end: TerminalPoint {
+                row: top_abs,
+                col: 12,
+            },
+            mode: TerminalSelectionMode::Char,
+        };
+        let extracted = extract_terminal_selection(&mut terminals[0].parser, multi_sel);
+        assert_eq!(extracted, "foo bar\n第二行测试");
+
+        // Verify word & line span helpers
+        let (ws, we) = word_span_at(terminals[0].parser.screen(), 0, 0, 3);
+        let word_text = extract_terminal_selection(
+            &mut terminals[0].parser,
+            TerminalSelection {
+                anchor: ws,
+                focus: we,
+                origin_start: ws,
+                origin_end: we,
+                mode: TerminalSelectionMode::Word,
+            },
+        );
+        assert_eq!(word_text, "hello_world");
+
+        let (ls, le) = line_span_at(terminals[0].parser.screen(), 0, 0);
+        let line_text = extract_terminal_selection(
+            &mut terminals[0].parser,
+            TerminalSelection {
+                anchor: ls,
+                focus: le,
+                origin_start: ls,
+                origin_end: le,
+                mode: TerminalSelectionMode::Line,
+            },
+        );
+        assert_eq!(line_text, "hello_world foo bar");
+
+        // With active selection, Ctrl+C (Event::Copy + Key::C) copies text & does NOT send SIGINT
+        terminals[0].selection = Some(multi_sel);
+        let copied = run_frame(
+            &mut terminals,
+            vec![
+                Event::Copy,
+                Event::Key {
+                    key: Key::C,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        ..Modifiers::NONE
+                    },
+                },
+            ],
+            false,
+        );
+        assert_eq!(copied, vec!["foo bar\n第二行测试".to_string()]);
+        assert!(terminals[0].selection.is_none());
+        let mut pty_bytes = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let PtyCommand::Input(b) = cmd {
+                pty_bytes.extend_from_slice(&b);
+            }
+        }
+        assert!(
+            pty_bytes.is_empty(),
+            "Ctrl+C with active selection must NOT send SIGINT; got {pty_bytes:?}"
+        );
+
+        // Without selection, Ctrl+C MUST send 0x03 SIGINT
+        let copied_empty = run_frame(
+            &mut terminals,
+            vec![
+                Event::Copy,
+                Event::Key {
+                    key: Key::C,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        ..Modifiers::NONE
+                    },
+                },
+            ],
+            false,
+        );
+        assert!(copied_empty.is_empty());
+        while let Ok(cmd) = rx.try_recv() {
+            if let PtyCommand::Input(b) = cmd {
+                pty_bytes.extend_from_slice(&b);
+            }
+        }
+        assert_eq!(pty_bytes, vec![0x03], "Ctrl+C without selection must send SIGINT");
+
+        // Ctrl+V with Event::Paste must paste cleanly without stray 0x16 byte
+        pty_bytes.clear();
+        run_frame(
+            &mut terminals,
+            vec![
+                Event::Paste("echo pasted".to_string()),
+                Event::Key {
+                    key: Key::V,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        ..Modifiers::NONE
+                    },
+                },
+            ],
+            false,
+        );
+        while let Ok(cmd) = rx.try_recv() {
+            if let PtyCommand::Input(b) = cmd {
+                pty_bytes.extend_from_slice(&b);
+            }
+        }
+        assert_eq!(pty_bytes, b"echo pasted");
+
+        // Real pointer drag inside terminal canvas selects characters
+        let drag_y = origin_probe.y + 36.0 + cell_h * 0.5;
+        let drag_x0 = origin_probe.x + 8.0 + cell_w * 0.1;
+        let drag_x1 = origin_probe.x + 8.0 + cell_w * 11.0;
+        run_frame(
+            &mut terminals,
+            vec![
+                Event::PointerMoved(Pos2::new(drag_x0, drag_y)),
+                Event::PointerButton {
+                    pos: Pos2::new(drag_x0, drag_y),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(Pos2::new(drag_x1, drag_y)),
+                Event::PointerButton {
+                    pos: Pos2::new(drag_x1, drag_y),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        let dragged = terminals[0]
+            .selection
+            .map(|s| extract_terminal_selection(&mut terminals[0].parser, s))
+            .unwrap_or_default();
+        assert!(
+            !dragged.is_empty(),
+            "mouse drag across terminal canvas should produce a non-empty selection"
+        );
     }
 }
