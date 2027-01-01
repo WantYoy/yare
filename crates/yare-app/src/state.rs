@@ -172,6 +172,8 @@ pub struct CompletionPopupState {
     pub items: Vec<LspCompletionItem>,
     pub selected: usize,
     pub request_seq: u64,
+    /// Debounce timer for automatic identifier completion while typing (e.g. `ed` -> `editor`).
+    pub auto_trigger_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -182,6 +184,12 @@ pub struct HoverPopupState {
     pub col: usize,
     pub contents: String,
     pub diagnostics: Vec<(LspSeverity, String)>,
+    /// True when opened by mouse dwell (auto-closes when pointer leaves symbol & popup).
+    pub from_mouse: bool,
+    pub pointer_pos: Option<egui::Pos2>,
+    pub pointer_still_since: Option<Instant>,
+    pub queried_pos: Option<(usize, usize)>,
+    pub popup_rect: Option<egui::Rect>,
 }
 
 pub struct PendingGoto {
@@ -292,6 +300,7 @@ pub enum AppEvent {
         tab_path: String,
         line: usize,
         col: usize,
+        from_mouse: bool,
         hover: Option<LspHover>,
     },
     LspDefinitionResult {

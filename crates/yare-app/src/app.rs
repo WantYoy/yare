@@ -1251,11 +1251,21 @@ impl YareApp {
                     if request_seq == self.completion.request_seq
                         && let Some(active_tab) = self.active_tab.and_then(|i| self.tabs.get(i))
                         && active_tab.path == tab_path
+                        && active_tab.editor.cursor_position().line.max(0) as usize == line
                     {
                         let snippet_items =
                             self.collect_snippet_completions(active_tab.language_id.as_deref());
                         items.extend(snippet_items);
-                        if items.is_empty() {
+                        let prefix = extract_identifier_prefix(active_tab);
+                        let has_match = if prefix.is_empty() {
+                            !items.is_empty()
+                        } else {
+                            let lower = prefix.to_ascii_lowercase();
+                            items.iter().any(|it| {
+                                it.filter_text.to_ascii_lowercase().contains(&lower)
+                            })
+                        };
+                        if !has_match {
                             self.completion.open = false;
                         } else {
                             self.completion.open = true;
@@ -1271,8 +1281,13 @@ impl YareApp {
                     tab_path,
                     line,
                     col,
+                    from_mouse,
                     hover,
                 } => {
+                    // Ignore stale mouse hover replies if pointer moved away while RPC was in flight
+                    if from_mouse && self.hover.queried_pos != Some((line, col)) {
+                        continue;
+                    }
                     let mut diag_msgs = Vec::new();
                     if let Some(tab) = self.tabs.iter().find(|t| t.path == tab_path) {
                         for d in &tab.diagnostics {
@@ -1285,14 +1300,14 @@ impl YareApp {
                     }
                     let contents = hover.map(|h| h.contents).unwrap_or_default();
                     if !contents.is_empty() || !diag_msgs.is_empty() {
-                        self.hover = HoverPopupState {
-                            open: true,
-                            tab_path,
-                            line,
-                            col,
-                            contents,
-                            diagnostics: diag_msgs,
-                        };
+                        self.hover.open = true;
+                        self.hover.tab_path = tab_path;
+                        self.hover.line = line;
+                        self.hover.col = col;
+                        self.hover.contents = contents;
+                        self.hover.diagnostics = diag_msgs;
+                        self.hover.from_mouse = from_mouse;
+                        self.hover.popup_rect = None;
                     }
                 }
                 AppEvent::LspDefinitionResult { scope, locations } => {
@@ -2775,6 +2790,7 @@ impl YareApp {
         line: usize,
         col: usize,
         trigger: Option<String>,
+        is_manual: bool,
     ) {
         self.flush_tab_lsp_sync(tab_idx);
         let Some(tab) = self.tabs.get(tab_idx) else {
@@ -2785,14 +2801,25 @@ impl YareApp {
         let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
             if trigger.is_none() {
                 let snippets = self.collect_snippet_completions(lang_id.as_deref());
-                if !snippets.is_empty() {
+                let prefix = extract_identifier_prefix(tab);
+                let has_match = if is_manual {
+                    !snippets.is_empty()
+                } else {
+                    !prefix.is_empty()
+                        && snippets.iter().any(|s| {
+                            s.filter_text
+                                .to_ascii_lowercase()
+                                .starts_with(&prefix.to_ascii_lowercase())
+                        })
+                };
+                if has_match {
                     self.completion.open = true;
                     self.completion.tab_path = tab_path;
                     self.completion.anchor_line = line;
                     self.completion.anchor_col = col;
                     self.completion.items = snippets;
                     self.completion.selected = 0;
-                } else {
+                } else if is_manual {
                     self.show_toast(
                         "No LSP or snippets extension active for this file",
                         false,
@@ -2823,7 +2850,7 @@ impl YareApp {
         });
     }
 
-    fn request_lsp_hover(&mut self, tab_idx: usize, line: usize, col: usize) {
+    fn request_lsp_hover(&mut self, tab_idx: usize, line: usize, col: usize, from_mouse: bool) {
         self.flush_tab_lsp_sync(tab_idx);
         let Some(tab) = self.tabs.get(tab_idx) else {
             return;
@@ -2838,14 +2865,14 @@ impl YareApp {
 
         let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
             if !diag_msgs.is_empty() {
-                self.hover = HoverPopupState {
-                    open: true,
-                    tab_path,
-                    line,
-                    col,
-                    contents: String::new(),
-                    diagnostics: diag_msgs,
-                };
+                self.hover.open = true;
+                self.hover.tab_path = tab_path;
+                self.hover.line = line;
+                self.hover.col = col;
+                self.hover.contents.clear();
+                self.hover.diagnostics = diag_msgs;
+                self.hover.from_mouse = from_mouse;
+                self.hover.popup_rect = None;
             }
             return;
         };
@@ -2858,6 +2885,7 @@ impl YareApp {
                 tab_path,
                 line,
                 col,
+                from_mouse,
                 hover,
             });
             ctx.request_repaint();
@@ -2922,26 +2950,36 @@ impl YareApp {
             return;
         };
         let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+        let pos = tab.editor.cursor_position();
+        let cur_line = pos.line.max(0) as usize;
+        let cur_col = pos.column.max(0) as usize;
         let applied = if let Some(edit) = item.text_edit {
+            // If the user kept typing identifier characters while the completion popup was open,
+            // extend the single-line replacement end column to the live cursor position so typed
+            // suffix characters are replaced cleanly instead of duplicated!
+            let end_col = if edit.range.start.line as usize == cur_line
+                && edit.range.end.line as usize == cur_line
+            {
+                (edit.range.end.character as usize).max(cur_col)
+            } else {
+                edit.range.end.character as usize
+            };
             tab.editor.replace_text(
                 edit.range.start.line as usize,
                 edit.range.start.character as usize,
                 edit.range.end.line as usize,
-                edit.range.end.character as usize,
+                end_col,
                 &edit.new_text,
                 &mut measurer,
             )
         } else {
-            let pos = tab.editor.cursor_position();
-            let line = pos.line.max(0) as usize;
-            let col = pos.column.max(0) as usize;
             let prefix_len = extract_identifier_prefix(tab).encode_utf16().count();
-            let start_col = col.saturating_sub(prefix_len);
+            let start_col = cur_col.saturating_sub(prefix_len);
             tab.editor.replace_text(
-                line,
+                cur_line,
                 start_col,
-                line,
-                col,
+                cur_line,
+                cur_col,
                 &item.insert_text,
                 &mut measurer,
             )
@@ -4138,6 +4176,7 @@ impl eframe::App for YareApp {
                                     pos.line.max(0) as usize,
                                     pos.column.max(0) as usize,
                                     None,
+                                    true,
                                 );
                             }
                         }
@@ -4148,6 +4187,7 @@ impl eframe::App for YareApp {
                                     idx,
                                     pos.line.max(0) as usize,
                                     pos.column.max(0) as usize,
+                                    false,
                                 );
                             }
                         }
@@ -4555,14 +4595,14 @@ impl eframe::App for YareApp {
                     if ev_out.toggle_wrap {
                         self.toggle_word_wrap();
                     }
-                    if let Some((line, col, trig)) = ev_out.request_completion {
-                        self.request_lsp_completion(active_idx, line, col, trig);
+                    if let Some((line, col, trig, is_manual)) = ev_out.request_completion {
+                        self.request_lsp_completion(active_idx, line, col, trig, is_manual);
                     }
                     if let Some(item) = ev_out.accept_completion {
                         self.apply_completion_item(active_idx, item);
                     }
-                    if let Some((line, col)) = ev_out.request_hover {
-                        self.request_lsp_hover(active_idx, line, col);
+                    if let Some((line, col, from_mouse)) = ev_out.request_hover {
+                        self.request_lsp_hover(active_idx, line, col, from_mouse);
                     }
                     if let Some((line, col)) = ev_out.request_definition {
                         self.request_lsp_definition(active_idx, line, col);
