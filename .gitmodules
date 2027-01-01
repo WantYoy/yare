@@ -1,6 +1,6 @@
 [submodule "vendor/SweetEditor"]
 	path = vendor/SweetEditor
-	url = https://github.com/FinalScave/SweetEditor.git
+	url = https://github.com/WantYoy/SweetEditor.git
 [submodule "vendor/SweetLine"]
 	path = vendor/SweetLine
 	url = https://github.com/FinalScave/SweetLine.git

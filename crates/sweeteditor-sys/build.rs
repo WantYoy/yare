@@ -36,6 +36,12 @@ fn main() {
             .join("cmake/SweetEditorThirdParty.cmake")
             .display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        sweeteditor_dir
+            .join("src/editor_core.cpp")
+            .display()
+    );
 
     // Stage SweetEditor's CMake/include/src tree into OUT_DIR so we can apply yare's
     // VS Code-compatible folding behavior without dirtying the upstream git submodule.
