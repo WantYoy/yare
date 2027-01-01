@@ -1,13 +1,17 @@
 id = "python-basedpyright"
 name = "Python (BasedPyright)"
 version = "0.1.0"
-description = "Python type checking, completion, hover, and go-to-definition via basedpyright-langserver."
+description = "Python type checking, completion, hover, goto-definition, and semantic tokens (supports basedpyright, pyright, or pylsp)."
+author = "yare-catalog"
 
 [[languages]]
 id = "python"
-extensions = ["py", "pyi"]
+extensions = ["py", "pyi", "pyw"]
 
 [lsp]
 command = "basedpyright-langserver"
 args = ["--stdio"]
+fallback_commands = ["pyright-langserver --stdio", "pylsp"]
 trigger_characters = ["."]
+install_command = "if command -v uv >/dev/null 2>&1; then uv tool install basedpyright; elif command -v pipx >/dev/null 2>&1; then pipx install basedpyright; else pip3 install --user basedpyright; fi"
+install_hint = "Install via `uv tool install basedpyright`, `pipx install basedpyright`, or `pip install basedpyright`."

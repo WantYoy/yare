@@ -57,11 +57,13 @@ pub enum SidebarView {
 #[derive(Default)]
 pub struct PluginFormState {
     pub open: bool,
+    pub search: String,
     pub id: String,
     pub name: String,
     pub language_id: String,
     pub extensions: String,
     pub command: String,
+    pub args: String,
     pub error: Option<String>,
 }
 

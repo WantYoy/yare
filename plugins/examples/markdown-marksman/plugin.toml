@@ -1,0 +1,16 @@
+id = "markdown-marksman"
+name = "Markdown (Marksman)"
+version = "0.1.0"
+description = "Markdown heading & wiki-link completion, cross-doc go-to-definition, broken-link diagnostics, hover, and section folding via Marksman."
+author = "yare-catalog"
+
+[[languages]]
+id = "markdown"
+extensions = ["md", "markdown", "mdx", "mkd"]
+
+[lsp]
+command = "marksman"
+args = ["server"]
+trigger_characters = ["[", "#", "/"]
+install_command = "mkdir -p \"$HOME/.local/bin\" && ARCH=$(uname -m) && case \"$ARCH\" in x86_64) BIN=marksman-linux-x64;; aarch64|arm64) BIN=marksman-linux-arm64;; *) echo \"Unsupported arch: $ARCH\"; exit 1;; esac && curl -fsSL \"https://github.com/artempyanykh/marksman/releases/latest/download/$BIN\" -o \"$HOME/.local/bin/marksman\" && chmod +x \"$HOME/.local/bin/marksman\" && \"$HOME/.local/bin/marksman\" --version"
+install_hint = "Downloads official Marksman binary to `~/.local/bin/marksman` (or `brew install marksman`)."

@@ -1,7 +1,8 @@
 id = "typescript"
 name = "TypeScript & JavaScript"
 version = "0.1.0"
-description = "TS/JS/TSX/JSX language intelligence via typescript-language-server."
+description = "TS/JS/TSX/JSX completion, type diagnostics, hover, goto-definition, formatting, and semantic tokens via typescript-language-server."
+author = "yare-catalog"
 
 [[languages]]
 id = "typescript"
@@ -23,3 +24,5 @@ extensions = ["jsx"]
 command = "typescript-language-server"
 args = ["--stdio"]
 trigger_characters = ["."]
+install_command = "npm install -g typescript typescript-language-server"
+install_hint = "Requires Node.js (`npm install -g typescript typescript-language-server`)."

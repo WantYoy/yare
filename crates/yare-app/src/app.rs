@@ -41,7 +41,9 @@ use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
 use crate::ui::editor_view::{EguiTextMeasurer, extract_identifier_prefix, show_editor_view};
 use crate::ui::file_tree::{FileTreeAction, show_file_tree};
-use crate::ui::plugins_panel::{PluginsPanelAction, show_plugins_panel};
+use crate::ui::plugins_panel::{
+    PluginRuntimeStatus, PluginsPanelAction, show_plugins_panel,
+};
 use crate::ui::problems_panel::{ProblemEntry, show_problems_panel};
 use crate::ui::quick_run::{QuickRunAction, show_quick_run_modal};
 use crate::ui::tab_bar::{TabBarAction, show_tab_bar};
@@ -378,7 +380,20 @@ impl YareApp {
                 }
                 self.notify_lsp_saved(tab_idx);
                 self.ensure_lsp_for_tab(tab_idx);
-                self.show_toast(format!("Saved {path_str}"), false);
+                let is_plugin_manifest = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("plugin.toml"))
+                    || self
+                        .plugins_dir
+                        .as_ref()
+                        .is_some_and(|dir| dest.starts_with(dir));
+                if is_plugin_manifest {
+                    self.reload_plugins();
+                    self.show_toast(format!("Saved {path_str} & reloaded plugins"), false);
+                } else {
+                    self.show_toast(format!("Saved {path_str}"), false);
+                }
             }
             Err(err) => {
                 self.show_toast(format!("Save failed (`{}`): {err}", dest.display()), true);
@@ -1492,7 +1507,8 @@ impl YareApp {
                     }
                 }
             }
-            PluginsPanelAction::CreatePlugin(manifest) => {
+            PluginsPanelAction::CreatePlugin(manifest)
+            | PluginsPanelAction::InstallCatalogPlugin(manifest) => {
                 let Some(dir) = self.plugins_dir.clone() else {
                     self.plugin_form.error =
                         Some("Unable to resolve platform plugins directory.".to_string());
@@ -1502,13 +1518,73 @@ impl YareApp {
                     Ok(_) => {
                         self.config.disabled_plugins.retain(|d| d != &manifest.id);
                         let _ = save_config(&self.config);
-                        self.plugin_form = PluginFormState::default();
+                        self.plugin_form.open = false;
+                        self.plugin_form.error = None;
+                        self.plugin_form.id.clear();
+                        self.plugin_form.name.clear();
+                        self.plugin_form.language_id.clear();
+                        self.plugin_form.extensions.clear();
+                        self.plugin_form.command.clear();
+                        self.plugin_form.args.clear();
                         self.reload_plugins();
                         self.show_toast(format!("Installed plugin `{}`", manifest.name), false);
                     }
                     Err(err) => {
                         self.plugin_form.error = Some(format!("{err:#}"));
                     }
+                }
+            }
+            PluginsPanelAction::EditManifest(manifest_path) => {
+                self.open_local_file(manifest_path);
+            }
+            PluginsPanelAction::RestartLsp(plugin_id) => {
+                let keys: Vec<LspKey> = self
+                    .lsp_servers
+                    .keys()
+                    .filter(|(_, pid)| pid == &plugin_id)
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    if let Some(LspServerSlot::Ready { client, .. }) =
+                        self.lsp_servers.remove(&key)
+                    {
+                        self.rt.spawn(async move {
+                            client.shutdown().await;
+                        });
+                    }
+                }
+                for i in 0..self.tabs.len() {
+                    if self.tab_lsp_binding(&self.tabs[i]).map(|(k, _, _)| k.1)
+                        == Some(plugin_id.clone())
+                    {
+                        self.tabs[i].lsp_opened = false;
+                        self.tabs[i].lsp_folding_active = false;
+                        let _ = self.tabs[i]
+                            .editor
+                            .clear_highlights_layer(SpanLayer::Semantic);
+                        self.tabs[i].needs_highlight = true;
+                        self.ensure_lsp_for_tab(i);
+                    }
+                }
+                self.show_toast(format!("Restarted LSP for `{plugin_id}`"), false);
+            }
+            PluginsPanelAction::RunInstallServer {
+                plugin_name,
+                command,
+            } => {
+                if self.connection_info.is_some() {
+                    self.bottom_panel_tab = BottomPanelTab::Terminal;
+                    self.run_command_in_terminal(command);
+                    self.show_toast(
+                        format!("Installing `{plugin_name}` server in remote terminal..."),
+                        false,
+                    );
+                } else {
+                    self.egui_ctx.copy_text(command.clone());
+                    self.show_toast(
+                        format!("Copied install command for `{plugin_name}` to clipboard"),
+                        false,
+                    );
                 }
             }
             PluginsPanelAction::OpenPluginsFolder => {
@@ -1567,7 +1643,12 @@ impl YareApp {
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
         let root_uri = path_to_uri(&root_dir, scope == LspScope::Remote);
-        let command = plugin.command;
+        let display_cmd = plugin.command.clone();
+        let launch_cmd = if scope == LspScope::Remote || cfg!(unix) {
+            plugin.unix_launch_command
+        } else {
+            plugin.command
+        };
         let server_name = plugin.plugin_name;
         let init_opts = plugin.initialization_options;
         let extra_triggers = plugin.trigger_characters;
@@ -1575,9 +1656,9 @@ impl YareApp {
         self.rt.spawn(async move {
             let transport_res = match (&backend_opt, scope) {
                 (Some(backend), LspScope::Remote) => {
-                    LspTransport::spawn_remote(backend, &command, Some(&root_dir)).await
+                    LspTransport::spawn_remote(backend, &launch_cmd, Some(&root_dir)).await
                 }
-                (_, LspScope::Local) => LspTransport::spawn_local(&command, Some(&root_dir)),
+                (_, LspScope::Local) => LspTransport::spawn_local(&launch_cmd, Some(&root_dir)),
                 _ => Err(anyhow::anyhow!("remote backend unavailable")),
             };
 
@@ -1586,7 +1667,7 @@ impl YareApp {
                 Err(err) => {
                     let _ = tx.send(AppEvent::LspServerFailed {
                         key,
-                        error: format!("failed to launch `{command}`: {err:#}"),
+                        error: format!("failed to launch `{display_cmd}`: {err:#}"),
                     });
                     ctx.request_repaint();
                     return;
@@ -2039,6 +2120,41 @@ impl YareApp {
             }
         }
         (errors, warnings)
+    }
+
+    fn collect_plugin_runtime_status(&self) -> HashMap<String, PluginRuntimeStatus> {
+        let mut out: HashMap<String, PluginRuntimeStatus> = HashMap::new();
+        for ((scope, plugin_id), slot) in &self.lsp_servers {
+            let scope_label = match scope {
+                LspScope::Remote => "Remote",
+                LspScope::Local => "Local",
+            };
+            let status = match slot {
+                LspServerSlot::Ready { client, .. } => PluginRuntimeStatus::Running {
+                    scope: scope_label,
+                    semantic_tokens: client.supports_semantic_tokens(),
+                    folding: client.supports_folding_range(),
+                    formatting: client.supports_formatting(),
+                },
+                LspServerSlot::Starting { .. } => {
+                    PluginRuntimeStatus::Starting { scope: scope_label }
+                }
+                LspServerSlot::Failed(err) => PluginRuntimeStatus::Failed {
+                    scope: scope_label,
+                    error: err.clone(),
+                },
+            };
+            // Prefer Remote or Running status if both local & remote instances exist
+            let replace = match out.get(plugin_id) {
+                None => true,
+                Some(PluginRuntimeStatus::Running { .. }) => *scope == LspScope::Remote,
+                _ => true,
+            };
+            if replace {
+                out.insert(plugin_id.clone(), status);
+            }
+        }
+        out
     }
 
     fn collect_problem_entries(&self) -> Vec<ProblemEntry> {
@@ -3034,10 +3150,14 @@ impl eframe::App for YareApp {
                         }
                     }
                     SidebarView::Plugins => {
+                        let runtime_status = self.collect_plugin_runtime_status();
+                        let remote_connected = self.connection_info.is_some();
                         if let Some(act) = show_plugins_panel(
                             ui,
                             &self.plugins,
+                            &runtime_status,
                             self.plugins_dir.as_deref(),
+                            remote_connected,
                             &mut self.plugin_form,
                         ) {
                             self.handle_plugins_panel_action(act);

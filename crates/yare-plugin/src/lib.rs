@@ -1,3 +1,5 @@
+pub mod catalog;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use catalog::official_catalog;
 
 /// Declarative plugin manifest loaded from `<plugins_dir>/<plugin-dir>/plugin.toml`.
 ///
@@ -53,12 +57,22 @@ pub struct PluginLspConfig {
     /// Optional arguments appended to `command`.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Optional fallback full commands declared by this plugin (tried in order on Unix if
+    /// `command` is not found in PATH, e.g. `["pyright-langserver --stdio", "pylsp"]`).
+    #[serde(default)]
+    pub fallback_commands: Vec<String>,
     /// Optional LSP `initialize.initializationOptions` table.
     #[serde(default)]
     pub initialization_options: Option<toml::Value>,
     /// Optional extra completion trigger characters.
     #[serde(default)]
     pub trigger_characters: Vec<String>,
+    /// Optional shell command the user can trigger from the Extensions panel to install the server.
+    #[serde(default)]
+    pub install_command: Option<String>,
+    /// Short human-readable installation hint shown in the Extensions panel.
+    #[serde(default)]
+    pub install_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -107,7 +121,7 @@ impl PluginHighlightConfig {
 }
 
 impl PluginLspConfig {
-    /// Builds the shell command string (`command` + escaped `args`) for local or remote stdio launch.
+    /// Builds the plain command string (`command` + escaped `args`) for display or Windows launch.
     pub fn full_command(&self) -> String {
         let base = self.command.trim();
         if self.args.is_empty() {
@@ -123,6 +137,45 @@ impl PluginLspConfig {
             }
         }
         parts.join(" ")
+    }
+
+    /// Builds a POSIX shell launcher that adds common user toolchain directories
+    /// (`~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, `/usr/local/go/bin`) to `PATH` and tries
+    /// `command` followed by any plugin-declared `fallback_commands`.
+    pub fn unix_launch_command(&self) -> String {
+        let mut candidates = Vec::with_capacity(1 + self.fallback_commands.len());
+        candidates.push(self.full_command());
+        for fb in &self.fallback_commands {
+            let trimmed = fb.trim();
+            if !trimmed.is_empty() {
+                candidates.push(trimmed.to_string());
+            }
+        }
+
+        let path_setup =
+            "export PATH=\"$HOME/.cargo/bin:$HOME/go/bin:$HOME/.local/bin:/usr/local/go/bin:$PATH\"";
+        if candidates.len() == 1 {
+            return format!("{path_setup}; exec {}", candidates[0]);
+        }
+
+        let mut script = format!("{path_setup}; ");
+        let mut bins_tried = Vec::new();
+        for (idx, full) in candidates.iter().enumerate() {
+            let bin = full.split_whitespace().next().unwrap_or("");
+            if bin.is_empty() {
+                continue;
+            }
+            bins_tried.push(bin);
+            let kw = if idx == 0 { "if" } else { "elif" };
+            script.push_str(&format!(
+                "{kw} command -v {bin} >/dev/null 2>&1; then exec {full}; "
+            ));
+        }
+        let missing = bins_tried.join(", ");
+        script.push_str(&format!(
+            "else echo \"LSP binary not found in PATH (tried: {missing})\" >&2; exit 127; fi"
+        ));
+        script
     }
 
     /// Converts TOML `initialization_options` into JSON for the LSP `initialize` request.
@@ -153,8 +206,10 @@ pub struct ResolvedLspPlugin {
     pub plugin_name: String,
     pub language_id: String,
     pub command: String,
+    pub unix_launch_command: String,
     pub initialization_options: Option<Value>,
     pub trigger_characters: Vec<String>,
+    pub install_command: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -289,8 +344,10 @@ impl PluginRegistry {
                         plugin_name: plugin.manifest.name.clone(),
                         language_id: lang.id.clone(),
                         command: lsp.full_command(),
+                        unix_launch_command: lsp.unix_launch_command(),
                         initialization_options: lsp.initialization_options_json(),
                         trigger_characters: lsp.trigger_characters.clone(),
+                        install_command: lsp.install_command.clone(),
                     });
                 }
             }
@@ -430,12 +487,15 @@ mod tests {
             lsp: Some(PluginLspConfig {
                 command: "rust-analyzer".to_string(),
                 args: vec![],
+                fallback_commands: vec![],
                 initialization_options: Some(toml::Value::Table({
                     let mut t = toml::map::Map::new();
                     t.insert("checkOnSave".to_string(), toml::Value::Boolean(true));
                     t
                 })),
                 trigger_characters: vec![".".to_string(), ":".to_string()],
+                install_command: None,
+                install_hint: None,
             }),
             highlight: Some(PluginHighlightConfig {
                 line_comments: vec!["//".to_string()],
@@ -467,6 +527,66 @@ mod tests {
 
         remove_plugin_at(&path).unwrap();
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn official_catalog_and_example_manifests_validate_and_cover_core_languages() {
+        let catalog = official_catalog();
+        let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
+        for required in [
+            "rust-analyzer",
+            "clangd",
+            "gopls",
+            "python-basedpyright",
+            "markdown-marksman",
+        ] {
+            assert!(
+                ids.contains(&required),
+                "missing required catalog plugin `{required}`; got {ids:?}"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!("yare-catalog-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for manifest in &catalog {
+            let p = save_plugin_manifest(&tmp, manifest).unwrap();
+            let loaded = load_manifest(&p).unwrap();
+            assert_eq!(loaded.id, manifest.id);
+        }
+        let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
+        assert!(reg.resolve_lsp_for_path("/ws/main.rs").is_some());
+        assert!(reg.resolve_lsp_for_path("/ws/main.cpp").is_some());
+        assert!(reg.resolve_lsp_for_path("/ws/main.c").is_some());
+        assert!(reg.resolve_lsp_for_path("/ws/main.go").is_some());
+        assert!(reg.resolve_lsp_for_path("/ws/app.py").is_some());
+        assert!(reg.resolve_lsp_for_path("/ws/README.md").is_some());
+
+        let py = reg.resolve_lsp_for_path("/ws/app.py").unwrap();
+        assert!(py.unix_launch_command.contains("basedpyright-langserver"));
+        assert!(py.unix_launch_command.contains("pyright-langserver"));
+        assert!(py.unix_launch_command.contains("pylsp"));
+
+        // Verify every shipped example manifest under plugins/examples/ parses cleanly
+        let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("examples");
+        if examples_dir.is_dir() {
+            let ex_reg = PluginRegistry::discover(Some(&examples_dir), &[], &HashSet::new());
+            assert!(
+                ex_reg.load_errors().is_empty(),
+                "example plugin manifest errors: {:?}",
+                ex_reg.load_errors()
+            );
+            assert!(ex_reg.resolve_lsp_for_path("/ws/README.md").is_some());
+            assert!(ex_reg.resolve_lsp_for_path("/ws/main.go").is_some());
+            assert!(ex_reg.resolve_lsp_for_path("/ws/main.rs").is_some());
+            assert!(ex_reg.resolve_lsp_for_path("/ws/main.cpp").is_some());
+            assert!(ex_reg.resolve_lsp_for_path("/ws/app.py").is_some());
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

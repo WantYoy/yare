@@ -1,7 +1,8 @@
 id = "clangd"
 name = "C / C++ (clangd)"
 version = "0.1.0"
-description = "C and C++ language intelligence via clangd."
+description = "C and C++ completion, clang-tidy diagnostics, hover, goto-definition, formatting, semantic tokens, and folding via clangd."
+author = "yare-catalog"
 
 [[languages]]
 id = "c"
@@ -13,5 +14,7 @@ extensions = ["cc", "cpp", "cxx", "hpp", "hh", "hxx"]
 
 [lsp]
 command = "clangd"
-args = []
+args = ["--background-index", "--clang-tidy"]
 trigger_characters = [".", ">", ":"]
+install_command = "sudo apt-get update && sudo apt-get install -y clangd"
+install_hint = "Install clangd via apt/dnf/pacman/brew/winget."

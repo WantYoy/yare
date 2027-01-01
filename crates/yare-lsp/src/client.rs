@@ -55,6 +55,8 @@ impl LspClient {
         let pending_reader = Arc::clone(&pending);
         let reply_tx = stdin_tx.clone();
         let events_reader = event_tx.clone();
+        let recent_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stderr_reader = Arc::clone(&recent_stderr);
 
         tokio::spawn(async move {
             let mut decoder = LspFrameDecoder::default();
@@ -85,6 +87,13 @@ impl LspClient {
                         let s = String::from_utf8_lossy(&chunk).trim().to_string();
                         if !s.is_empty() {
                             tracing::debug!("LSP stderr: {s}");
+                            let mut guard = stderr_reader.lock().await;
+                            for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                                if guard.len() >= 4 {
+                                    guard.remove(0);
+                                }
+                                guard.push(line.to_string());
+                            }
                         }
                     }
                     StdioEvent::Exited(code) => {
@@ -95,8 +104,16 @@ impl LspClient {
             }
 
             // Fail any remaining in-flight requests cleanly when the server terminates
+            let stderr_tail = {
+                let guard = stderr_reader.lock().await;
+                if guard.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", guard.join(" | "))
+                }
+            };
             for (_, tx) in pending_reader.lock().await.drain() {
-                let _ = tx.send(Err(anyhow!("LSP server closed")));
+                let _ = tx.send(Err(anyhow!("LSP server closed{stderr_tail}")));
             }
         });
 

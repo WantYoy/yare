@@ -1,7 +1,8 @@
 id = "rust-analyzer"
-name = "Rust Analyzer"
+name = "Rust (rust-analyzer)"
 version = "0.1.0"
-description = "Rust language intelligence (completion, diagnostics, hover, goto, formatting) via rust-analyzer."
+description = "Rust completion, diagnostics, hover, goto-definition, formatting, semantic tokens, and code folding via rust-analyzer."
+author = "yare-catalog"
 
 [[languages]]
 id = "rust"
@@ -11,3 +12,8 @@ extensions = ["rs"]
 command = "rust-analyzer"
 args = []
 trigger_characters = [".", ":"]
+install_command = "rustup component add rust-analyzer"
+install_hint = "Requires rustup (`rustup component add rust-analyzer`)."
+
+[lsp.initialization_options]
+checkOnSave = true
