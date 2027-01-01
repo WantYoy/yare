@@ -203,6 +203,13 @@ pub async fn handle_tunnel(
         let punch_token = derive_punch_token(&client_offer.nonce, &agent_nonce);
         let p2p_session_id = session_id.clone();
         let peer_nat = client_offer.nat_type;
+        let punch_timeout = if matches!(my_nat, NatType::Symmetric { .. })
+            != matches!(peer_nat, NatType::Symmetric { .. })
+        {
+            Duration::from_millis(4500)
+        } else {
+            Duration::from_millis(2400)
+        };
         let p2p_fut = async move {
             let Some((punched_sock, peer_addr)) = punch_udp_hole(
                 udp_sock,
@@ -211,7 +218,7 @@ pub async fn handle_tunnel(
                 peer_nat,
                 PeerRole::Agent,
                 &punch_token,
-                Duration::from_millis(2600),
+                punch_timeout,
             )
             .await?
             else {

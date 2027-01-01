@@ -617,6 +617,13 @@ impl RelayBackend {
         {
             let punch_token = derive_punch_token(&client_nonce, &agent_offer.nonce);
             let peer_nat = agent_offer.nat_type;
+            let punch_timeout = if matches!(my_nat, NatType::Symmetric { .. })
+                != matches!(peer_nat, NatType::Symmetric { .. })
+            {
+                Duration::from_millis(4500)
+            } else {
+                Duration::from_millis(2400)
+            };
             let p2p_fut = async move {
                 let Some((punched_sock, peer_addr)) = punch_udp_hole(
                     udp_sock,
@@ -625,7 +632,7 @@ impl RelayBackend {
                     peer_nat,
                     PeerRole::Client,
                     &punch_token,
-                    Duration::from_millis(2600),
+                    punch_timeout,
                 )
                 .await?
                 else {
