@@ -91,6 +91,7 @@ pub struct YareApp {
     terminal_focus_id: Id,
     pending_editor_focus: bool,
     pending_terminal_focus: bool,
+    relay_upgrade_poll_until: Option<Instant>,
 }
 
 impl YareApp {
@@ -170,6 +171,7 @@ impl YareApp {
             terminal_focus_id: Id::unique("yare_remote_terminal_canvas"),
             pending_editor_focus: false,
             pending_terminal_focus: false,
+            relay_upgrade_poll_until: None,
         };
 
         for path in startup_paths {
@@ -508,6 +510,7 @@ impl YareApp {
         self.remote_tree = FileTreeState::default();
         self.explorer_mode = ExplorerMode::Local;
         self.connection_info = None;
+        self.relay_upgrade_poll_until = None;
 
         if let Some(backend) = self.backend.take() {
             let tx = self.event_tx.clone();
@@ -872,6 +875,11 @@ impl YareApp {
                     let root = info.root_dir.clone();
                     self.backend = Some(backend);
                     self.connection_info = Some(info.clone());
+                    self.relay_upgrade_poll_until = if info.label.starts_with("⇄ Relay:") {
+                        Some(Instant::now() + Duration::from_secs(6))
+                    } else {
+                        None
+                    };
                     self.connect_modal.connecting = false;
                     self.connect_modal.open = false;
                     self.connect_modal.error = None;
@@ -2562,6 +2570,31 @@ impl eframe::App for YareApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events();
+        // Reflect live background transport upgrades (e.g. `⇄ Relay` -> `⚡ P2P`) in Status/Top Bar
+        if let Some(backend) = &self.backend {
+            let live_info = backend.connection_info();
+            if self
+                .connection_info
+                .as_ref()
+                .is_some_and(|prev| prev.label != live_info.label)
+            {
+                let upgraded_label = live_info.label.clone();
+                self.connection_info = Some(live_info);
+                self.relay_upgrade_poll_until = None;
+                if upgraded_label.starts_with("⚡ P2P:") {
+                    self.show_toast(
+                        format!("Upgraded to Direct P2P QUIC ({upgraded_label})"),
+                        false,
+                    );
+                }
+            } else if let Some(deadline) = self.relay_upgrade_poll_until {
+                if Instant::now() < deadline {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                } else {
+                    self.relay_upgrade_poll_until = None;
+                }
+            }
+        }
         self.handle_dropped_files(&ctx);
         self.refresh_debounced_syntax();
         self.sync_tabs_to_lsp();

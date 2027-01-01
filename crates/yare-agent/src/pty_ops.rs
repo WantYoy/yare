@@ -72,7 +72,7 @@ impl LocalPty {
         std::thread::Builder::new()
             .name(format!("yare-pty-{pty_id}"))
             .spawn(move || {
-                let mut buf = [0u8; 32768];
+                let mut buf = [0u8; 16384];
                 #[cfg(windows)]
                 let mut dsr_state = 0usize;
                 #[cfg(windows)]

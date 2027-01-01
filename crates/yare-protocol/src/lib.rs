@@ -11,7 +11,7 @@ pub use crypto::{
     agent_respond_handshake,
 };
 pub use p2p::{
-    EphemeralQuicCert, NatType, P2pOffer, P2pSignal, PeerRole, STREAM_KIND_PTY, STREAM_KIND_RPC,
+    EphemeralQuicCert, NatType, P2pOffer, PeerRole, STREAM_KIND_PTY, STREAM_KIND_RPC,
     UdpDiscovery, bind_and_discover_candidates, build_quic_client_config, build_quic_server_config,
     create_quic_endpoint, decode_relay_probe_ack, decode_stun_binding_response,
     derive_punch_token, encode_relay_probe, encode_stun_binding_request,

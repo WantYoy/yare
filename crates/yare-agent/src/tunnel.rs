@@ -1,21 +1,21 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use yare_protocol::{
-    AgentFrame, ClientFrame, E2eReceiver, E2eSender, NatType, P2pOffer, P2pSignal, PeerRole,
-    RpcRequest, RpcResponse, STREAM_KIND_PTY, STREAM_KIND_RPC, agent_respond_handshake,
-    bind_and_discover_candidates, build_quic_server_config, create_quic_endpoint, decode_frame,
-    derive_punch_token, encode_frame, generate_ephemeral_quic_cert, punch_udp_hole,
-    random_nonce_16, read_quic_frame, write_quic_frame,
+    AgentFrame, ClientFrame, NatType, P2pOffer, PeerRole, RpcRequest, RpcResponse,
+    STREAM_KIND_PTY, STREAM_KIND_RPC, agent_respond_handshake, bind_and_discover_candidates,
+    build_quic_server_config, create_quic_endpoint, decode_frame, derive_punch_token,
+    encode_frame, generate_ephemeral_quic_cert, punch_udp_hole, random_nonce_16, read_quic_frame,
+    write_quic_frame,
 };
 
 use crate::fs_ops;
@@ -73,47 +73,24 @@ async fn resolve_relay_udp_addrs(ws_url: &str, udp_ports: &[u16]) -> (Vec<Socket
     (addrs, is_loopback)
 }
 
-struct DirectQuicStreams {
-    _endpoint: quinn::Endpoint,
-    _conn: quinn::Connection,
+/// Priority dual-queue outbound sender: interactive PTY frames (`hi`) always preempt
+/// bulk file RPC / LSP stdio frames (`lo`).
+#[derive(Clone)]
+struct AgentOutTx {
+    hi: mpsc::UnboundedSender<AgentFrame>,
+    lo: mpsc::UnboundedSender<AgentFrame>,
+}
+
+struct DirectQuicWriters {
     pty_tx: quinn::SendStream,
-    pty_rx: quinn::RecvStream,
     rpc_tx: quinn::SendStream,
+}
+
+struct DirectQuicReaders {
+    _endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    pty_rx: quinn::RecvStream,
     rpc_rx: quinn::RecvStream,
-}
-
-async fn recv_e2e_ws_binary<S>(ws_rx: &mut S, e2e_rx: &mut E2eReceiver) -> Result<Vec<u8>>
-where
-    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
-{
-    loop {
-        match ws_rx.next().await {
-            Some(Ok(Message::Binary(ct))) => {
-                return e2e_rx
-                    .decrypt(&ct)
-                    .map_err(|e| anyhow!("E2EE decrypt failed: {e}"));
-            }
-            Some(Ok(Message::Close(_))) | None => return Err(anyhow!("tunnel closed")),
-            Some(Err(e)) => return Err(anyhow!("WS read error: {e}")),
-            _ => {}
-        }
-    }
-}
-
-async fn send_e2e_ws_frame<S, T: serde::Serialize>(
-    ws_tx: &mut S,
-    e2e_tx: &mut E2eSender,
-    value: &T,
-) -> Result<()>
-where
-    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
-    let plain = encode_frame(value)?;
-    let ct = e2e_tx
-        .encrypt(&plain)
-        .map_err(|e| anyhow!("E2EE encrypt failed: {e}"))?;
-    ws_tx.send(Message::Binary(ct.into())).await?;
-    Ok(())
 }
 
 pub async fn handle_tunnel(
@@ -131,7 +108,7 @@ pub async fn handle_tunnel(
         .with_context(|| format!("failed to open tunnel WS to `{url}`"))?;
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    // 1. E2EE Handshake (ClientHello -> AgentHello)
+    // 1. E2EE Handshake (ClientHello -> AgentHello) — tunnel becomes IMMEDIATELY live!
     let client_hello = loop {
         match ws_rx.next().await {
             Some(Ok(Message::Binary(data))) => break data.to_vec(),
@@ -155,233 +132,344 @@ pub async fn handle_tunnel(
 
     let (mut e2e_tx, mut e2e_rx) = session.split();
 
-    // 2. P2P Candidate Discovery + NAT Classification + E2EE Offer Exchange
-    let (relay_udp_addrs, is_loopback) =
-        resolve_relay_udp_addrs(&relay_ws_base, &udp_rendezvous_ports).await;
-    let cert_res = generate_ephemeral_quic_cert();
-    let disc_res = bind_and_discover_candidates(
-        &token,
-        &relay_udp_addrs,
-        !is_loopback,
-        is_loopback,
-    )
-    .await;
-
-    let agent_nonce = random_nonce_16()?;
-    let (udp_sock_opt, candidates, my_nat, cert_opt) = match (disc_res, cert_res) {
-        (Ok(disc), Ok(cert)) => (Some(disc.socket), disc.candidates, disc.nat_type, Some(cert)),
-        _ => (None, Vec::new(), NatType::Unknown, None),
+    // 2. Priority Dual-Queue + Seamless Live WS -> Direct QUIC Cutover Channels
+    let (hi_tx, mut hi_rx) = mpsc::unbounded_channel::<AgentFrame>();
+    let (lo_tx, mut lo_rx) = mpsc::unbounded_channel::<AgentFrame>();
+    let out_tx = AgentOutTx {
+        hi: hi_tx,
+        lo: lo_tx,
     };
 
-    let offer = P2pOffer {
-        nonce: agent_nonce,
-        candidates: candidates.clone(),
-        nat_type: my_nat,
-        agent_cert_sha256: cert_opt.as_ref().map(|c| c.sha256),
-    };
-    send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &offer).await?;
+    let (writer_upgrade_tx, writer_upgrade_rx) = oneshot::channel::<DirectQuicWriters>();
+    let (reader_upgrade_tx, reader_upgrade_rx) = oneshot::channel::<DirectQuicReaders>();
+    let (client_offer_tx, client_offer_rx) = oneshot::channel::<P2pOffer>();
+    let client_offer_slot = Arc::new(Mutex::new(Some(client_offer_tx)));
+    let upgraded_to_quic = Arc::new(AtomicBool::new(false));
 
-    let client_offer_bytes = tokio::time::timeout(
-        Duration::from_secs(10),
-        recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out waiting for client P2P offer"))??;
-    let client_offer: P2pOffer =
-        decode_frame(&client_offer_bytes).context("invalid client P2P offer")?;
-
-    tracing::info!(
-        "session={session_id} P2P offers: agent_nat={my_nat:?} agent_cands={candidates:?} | client_nat={:?} client_cands={:?}",
-        client_offer.nat_type,
-        client_offer.candidates
-    );
-
-    // 3. Attempt Simultaneous UDP Hole Punch + Direct Pinned QUIC (with automatic WS Relay fallback)
-    let direct_streams = if let (Some(udp_sock), Some(cert)) = (udp_sock_opt, cert_opt)
-        && !client_offer.candidates.is_empty()
-    {
-        let punch_token = derive_punch_token(&client_offer.nonce, &agent_nonce);
-        let p2p_session_id = session_id.clone();
-        let peer_nat = client_offer.nat_type;
-        let punch_timeout = if matches!(my_nat, NatType::Symmetric { .. })
-            != matches!(peer_nat, NatType::Symmetric { .. })
-        {
-            Duration::from_millis(4500)
-        } else {
-            Duration::from_millis(2400)
+    // Writer task: starts in E2EE WS mode with strict biased PTY priority; seamlessly cuts over
+    // to dual-stream QUIC (Stream 0 priority=10 for PTY, Stream 1 priority=0 for RPC/Stdio).
+    let writer_task = tokio::spawn(async move {
+        let mut upgrade_opt = Some(writer_upgrade_rx);
+        let quic_writers = loop {
+            tokio::select! {
+                biased;
+                res = async {
+                    match &mut upgrade_opt {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    upgrade_opt = None;
+                    if let Ok(q) = res {
+                        if let Ok(plain) = encode_frame(&AgentFrame::SwitchToDirect)
+                            && let Ok(ct) = e2e_tx.encrypt(&plain)
+                        {
+                            let _ = ws_tx.send(Message::Binary(ct.into())).await;
+                        }
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break Some(q);
+                    }
+                }
+                frame = hi_rx.recv() => {
+                    let Some(frame) = frame else { break None };
+                    let Ok(plain) = encode_frame(&frame) else { continue };
+                    let Ok(ct) = e2e_tx.encrypt(&plain) else { break None };
+                    if ws_tx.send(Message::Binary(ct.into())).await.is_err() {
+                        break None;
+                    }
+                }
+                frame = lo_rx.recv() => {
+                    let Some(frame) = frame else { break None };
+                    let Ok(plain) = encode_frame(&frame) else { continue };
+                    let Ok(ct) = e2e_tx.encrypt(&plain) else { break None };
+                    if ws_tx.send(Message::Binary(ct.into())).await.is_err() {
+                        break None;
+                    }
+                }
+            }
         };
-        let p2p_fut = async move {
-            let Some((punched_sock, peer_addr)) = punch_udp_hole(
-                udp_sock,
+
+        if let Some(DirectQuicWriters {
+            mut pty_tx,
+            mut rpc_tx,
+        }) = quic_writers
+        {
+            let _ = pty_tx.set_priority(10);
+            let _ = rpc_tx.set_priority(0);
+            let pty_w = tokio::spawn(async move {
+                while let Some(frame) = hi_rx.recv().await {
+                    let Ok(bytes) = encode_frame(&frame) else {
+                        continue;
+                    };
+                    if write_quic_frame(&mut pty_tx, &bytes).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = pty_tx.finish();
+            });
+            let rpc_w = tokio::spawn(async move {
+                while let Some(frame) = lo_rx.recv().await {
+                    let Ok(bytes) = encode_frame(&frame) else {
+                        continue;
+                    };
+                    if write_quic_frame(&mut rpc_tx, &bytes).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = rpc_tx.finish();
+            });
+            let _ = tokio::join!(pty_w, rpc_w);
+        } else {
+            let _ = ws_tx.send(Message::Close(None)).await;
+        }
+    });
+
+    // 3. Background Non-Blocking P2P Direct QUIC Upgrader (never delays session startup!)
+    let p2p_task = {
+        let out_tx_p2p = out_tx.clone();
+        let relay_ws_p2p = relay_ws_base.clone();
+        let token_p2p = token.clone();
+        let session_p2p = session_id.clone();
+        let ports_p2p = udp_rendezvous_ports.clone();
+        let upgraded_flag = Arc::clone(&upgraded_to_quic);
+        tokio::spawn(async move {
+            let (relay_udp_addrs, is_loopback) =
+                resolve_relay_udp_addrs(&relay_ws_p2p, &ports_p2p).await;
+            let Ok(cert) = generate_ephemeral_quic_cert() else {
+                return;
+            };
+            let Ok(disc) = bind_and_discover_candidates(
+                &token_p2p,
+                &relay_udp_addrs,
+                !is_loopback,
+                is_loopback,
+            )
+            .await
+            else {
+                return;
+            };
+            let Ok(agent_nonce) = random_nonce_16() else {
+                return;
+            };
+
+            let offer = P2pOffer {
+                nonce: agent_nonce,
+                candidates: disc.candidates.clone(),
+                nat_type: disc.nat_type,
+                agent_cert_sha256: Some(cert.sha256),
+            };
+            if out_tx_p2p.hi.send(AgentFrame::P2pOffer(offer)).is_err() {
+                return;
+            }
+            drop(out_tx_p2p);
+
+            let Ok(Ok(client_offer)) =
+                tokio::time::timeout(Duration::from_secs(6), client_offer_rx).await
+            else {
+                return;
+            };
+            if client_offer.candidates.is_empty() {
+                return;
+            }
+
+            tracing::info!(
+                "session={session_p2p} background P2P offers: agent_nat={:?} agent_cands={:?} | client_nat={:?} client_cands={:?}",
+                disc.nat_type,
+                disc.candidates,
+                client_offer.nat_type,
+                client_offer.candidates
+            );
+
+            let punch_token = derive_punch_token(&client_offer.nonce, &agent_nonce);
+            let punch_timeout = if matches!(disc.nat_type, NatType::Symmetric { .. })
+                != matches!(client_offer.nat_type, NatType::Symmetric { .. })
+            {
+                Duration::from_millis(3200)
+            } else {
+                Duration::from_millis(2000)
+            };
+
+            let Ok(Some((punched_sock, peer_addr))) = punch_udp_hole(
+                disc.socket,
                 &client_offer.candidates,
-                my_nat,
-                peer_nat,
+                disc.nat_type,
+                client_offer.nat_type,
                 PeerRole::Agent,
                 &punch_token,
                 punch_timeout,
             )
-            .await?
+            .await
             else {
-                return Err(anyhow!("UDP hole punch timed out"));
+                tracing::info!(
+                    "session={session_p2p} background P2P punch timed out; continuing cleanly on priority E2EE WS relay"
+                );
+                return;
             };
-            tracing::info!(
-                "P2P UDP hole punched to client {peer_addr} (session={p2p_session_id})"
-            );
 
-            let server_cfg = build_quic_server_config(&cert)?;
-            let endpoint = create_quic_endpoint(punched_sock, Some(server_cfg))?;
-            let incoming = tokio::time::timeout(Duration::from_secs(3), endpoint.accept())
-                .await
-                .map_err(|_| anyhow!("QUIC accept timed out"))?
-                .ok_or_else(|| anyhow!("QUIC endpoint closed"))?;
-            let conn = tokio::time::timeout(Duration::from_secs(3), incoming)
-                .await
-                .map_err(|_| anyhow!("QUIC handshake timed out"))??;
+            tracing::info!("P2P UDP hole punched to client {peer_addr} (session={session_p2p})");
 
-            // Accept Stream 0 (PTY) & Stream 1 (RPC/Stdio) in any order
+            let Ok(server_cfg) = build_quic_server_config(&cert) else {
+                return;
+            };
+            let Ok(endpoint) = create_quic_endpoint(punched_sock, Some(server_cfg)) else {
+                return;
+            };
+            let Ok(Some(incoming)) =
+                tokio::time::timeout(Duration::from_secs(3), endpoint.accept()).await
+            else {
+                return;
+            };
+            let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(3), incoming).await else {
+                return;
+            };
+
             let mut pty_pair = None;
             let mut rpc_pair = None;
             for _ in 0..2 {
-                let (send, mut recv) =
-                    tokio::time::timeout(Duration::from_secs(3), conn.accept_bi())
-                        .await
-                        .map_err(|_| anyhow!("QUIC stream open timed out"))??;
+                let Ok(Ok((send, mut recv))) =
+                    tokio::time::timeout(Duration::from_secs(3), conn.accept_bi()).await
+                else {
+                    return;
+                };
                 let mut kind = [0u8; 1];
-                recv.read_exact(&mut kind).await?;
+                if recv.read_exact(&mut kind).await.is_err() {
+                    return;
+                }
                 match kind[0] {
                     STREAM_KIND_PTY => pty_pair = Some((send, recv)),
                     STREAM_KIND_RPC => rpc_pair = Some((send, recv)),
-                    other => return Err(anyhow!("unexpected QUIC stream kind {other}")),
+                    _ => return,
                 }
             }
-            let (pty_tx, pty_rx) = pty_pair.ok_or_else(|| anyhow!("missing PTY QUIC stream"))?;
-            let (mut rpc_tx, rpc_rx) =
-                rpc_pair.ok_or_else(|| anyhow!("missing RPC QUIC stream"))?;
-            // Acknowledge both QUIC streams ready to client
-            rpc_tx.write_all(&[0u8]).await?;
-            Ok::<DirectQuicStreams, anyhow::Error>(DirectQuicStreams {
-                _endpoint: endpoint,
-                _conn: conn,
-                pty_tx,
-                pty_rx,
-                rpc_tx,
-                rpc_rx,
-            })
-        };
+            let (Some((pty_tx, pty_rx)), Some((mut rpc_tx, rpc_rx))) = (pty_pair, rpc_pair) else {
+                return;
+            };
+            if rpc_tx.write_all(&[0u8]).await.is_err() {
+                return;
+            }
 
-        tokio::pin!(p2p_fut);
-        tokio::select! {
-            p2p_res = &mut p2p_fut => {
-                match p2p_res {
-                    Ok(streams) => {
-                        // Drain client's UseDirect signal (best-effort) and close relay WS
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(300),
-                            recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx),
-                        ).await;
-                        let _ = ws_tx.send(Message::Close(None)).await;
-                        tracing::info!("session={session_id} upgraded to Direct P2P QUIC (relay WS closed)");
-                        Some(streams)
-                    }
-                    Err(err) => {
-                        tracing::info!("session={session_id} P2P unavailable ({err:#}); falling back to E2EE WS relay");
-                        let _ = send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &P2pSignal::UseRelay).await;
-                        // Wait for client's matching UseRelay ack so WS frame stream stays aligned
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx),
-                        ).await?;
-                        None
-                    }
-                }
-            }
-            ws_sig = recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx) => {
-                let bytes = ws_sig?;
-                let sig: P2pSignal = decode_frame(&bytes).unwrap_or(P2pSignal::UseRelay);
-                if sig == P2pSignal::UseRelay {
-                    let _ = send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &P2pSignal::UseRelay).await;
-                    tracing::info!("session={session_id} client selected E2EE WS relay fallback");
-                    None
-                } else {
-                    // Client already sent UseDirect; await our QUIC accept briefly
-                    match tokio::time::timeout(Duration::from_secs(2), p2p_fut).await {
-                        Ok(Ok(streams)) => {
-                            let _ = ws_tx.send(Message::Close(None)).await;
-                            Some(streams)
-                        }
-                        _ => return Err(anyhow!("client selected direct QUIC but agent accept failed")),
-                    }
-                }
-            }
-        }
-    } else {
-        let _ = send_e2e_ws_frame(&mut ws_tx, &mut e2e_tx, &P2pSignal::UseRelay).await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            recv_e2e_ws_binary(&mut ws_rx, &mut e2e_rx),
-        )
-        .await??;
-        None
+            upgraded_flag.store(true, Ordering::Release);
+            let _ = reader_upgrade_tx.send(DirectQuicReaders {
+                _endpoint: endpoint,
+                conn,
+                pty_rx,
+                rpc_rx,
+            });
+            let _ = writer_upgrade_tx.send(DirectQuicWriters { pty_tx, rpc_tx });
+            tracing::info!(
+                "session={session_p2p} seamlessly upgraded live session to Direct P2P QUIC (relay WS closing)"
+            );
+        })
     };
 
-    // 4. Shared Session State (PTYs + Stdio + RPC dispatch)
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentFrame>();
+    // 4. Shared Session State (PTYs + Stdio + RPC dispatch — persists across live WS->QUIC cutover!)
     let ptys: Arc<Mutex<HashMap<u64, Arc<LocalPty>>>> = Arc::new(Mutex::new(HashMap::new()));
     let stdios: Arc<Mutex<HashMap<u64, Arc<LocalStdio>>>> = Arc::new(Mutex::new(HashMap::new()));
     let next_pty_id = Arc::new(AtomicU64::new(1));
     let next_proc_id = Arc::new(AtomicU64::new(1));
 
-    if let Some(quic) = direct_streams {
-        // Dual-stream QUIC mode: interactive PTY frames travel on dedicated Stream 0,
-        // RPC & LSP Stdio frames travel on dedicated Stream 1 (zero head-of-line blocking!).
-        let DirectQuicStreams {
-            _endpoint,
-            _conn,
-            mut pty_tx,
-            mut pty_rx,
-            mut rpc_tx,
-            mut rpc_rx,
-        } = quic;
-
-        let (pty_out_tx, mut pty_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (rpc_out_tx, mut rpc_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-
-        let router_task = tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                let is_pty = matches!(
-                    frame,
-                    AgentFrame::PtyOutput { .. } | AgentFrame::PtyExited { .. }
-                );
-                let Ok(bytes) = encode_frame(&frame) else {
-                    continue;
-                };
-                if is_pty {
-                    if pty_out_tx.send(bytes).is_err() {
-                        break;
+    // Spawn WS reader draining until disconnect or ClientFrame::SwitchToDirect barrier
+    let mut ws_reader_task = {
+        let out_tx = out_tx.clone();
+        let ptys = Arc::clone(&ptys);
+        let stdios = Arc::clone(&stdios);
+        let next_pty_id = Arc::clone(&next_pty_id);
+        let next_proc_id = Arc::clone(&next_proc_id);
+        let default_root = default_root.clone();
+        let offer_slot = Arc::clone(&client_offer_slot);
+        let sess_log = session_id.clone();
+        tokio::spawn(async move {
+            let mut saw_switch = false;
+            while let Some(msg) = ws_rx.next().await {
+                match msg {
+                    Ok(Message::Binary(ct)) => {
+                        let plain = match e2e_rx.decrypt(&ct) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                tracing::warn!("tunnel decrypt error (session={sess_log}): {e}");
+                                break;
+                            }
+                        };
+                        let frame: ClientFrame = match decode_frame(&plain) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                tracing::warn!("tunnel decode error (session={sess_log}): {e}");
+                                break;
+                            }
+                        };
+                        match frame {
+                            ClientFrame::P2pOffer(offer) => {
+                                if let Some(tx) = offer_slot.lock().await.take() {
+                                    let _ = tx.send(offer);
+                                }
+                            }
+                            ClientFrame::SwitchToDirect => {
+                                saw_switch = true;
+                                break;
+                            }
+                            other => {
+                                handle_client_frame(
+                                    other,
+                                    &default_root,
+                                    &ptys,
+                                    &stdios,
+                                    &next_pty_id,
+                                    &next_proc_id,
+                                    &out_tx,
+                                )
+                                .await;
+                            }
+                        }
                     }
-                } else if rpc_out_tx.send(bytes).is_err() {
-                    break;
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
                 }
             }
-        });
+            saw_switch
+        })
+    };
 
-        let pty_writer = tokio::spawn(async move {
-            while let Some(bytes) = pty_out_rx.recv().await {
-                if write_quic_frame(&mut pty_tx, &bytes).await.is_err() {
-                    break;
-                }
-            }
-            let _ = pty_tx.finish();
-        });
+    // Wait for EITHER WS session end OR live QUIC upgrade!
+    let ws_reader_abort = ws_reader_task.abort_handle();
+    let mut reader_upgrade_rx = reader_upgrade_rx;
+    let (quic_readers_opt, ws_finished) = tokio::select! {
+        quic_res = &mut reader_upgrade_rx => (quic_res.ok(), false),
+        ws_res = &mut ws_reader_task => {
+            let saw_switch = ws_res.unwrap_or(false);
+            let quic = if saw_switch || upgraded_to_quic.load(Ordering::Acquire) {
+                tokio::time::timeout(Duration::from_secs(3), reader_upgrade_rx)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                p2p_task.abort();
+                None
+            };
+            (quic, true)
+        }
+    };
 
-        let rpc_writer = tokio::spawn(async move {
-            while let Some(bytes) = rpc_out_rx.recv().await {
-                if write_quic_frame(&mut rpc_tx, &bytes).await.is_err() {
-                    break;
+    if let Some(DirectQuicReaders {
+        _endpoint,
+        conn,
+        mut pty_rx,
+        mut rpc_rx,
+    }) = quic_readers_opt
+    {
+        // Let ws_reader_task finish draining any pre-barrier WS frames in background (up to 2s)
+        let ws_drain = if !ws_finished {
+            let abort_after_drain = ws_reader_abort.clone();
+            Some(tokio::spawn(async move {
+                if tokio::time::timeout(Duration::from_secs(2), ws_reader_task)
+                    .await
+                    .is_err()
+                {
+                    abort_after_drain.abort();
                 }
-            }
-            let _ = rpc_tx.finish();
-        });
+            }))
+        } else {
+            None
+        };
 
         let pty_reader = {
             let out_tx = out_tx.clone();
@@ -440,73 +528,24 @@ pub async fn handle_tunnel(
             _ = rpc_reader => {}
         }
 
-        drop(out_tx);
-        let _ = router_task.await;
-        pty_writer.abort();
-        rpc_writer.abort();
-        _conn.close(0u32.into(), b"session ended");
-        drop(_endpoint);
-    } else {
-        // E2EE WebSocket Relay Fallback mode
-        let writer_task = tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                let Ok(plain) = encode_frame(&frame) else {
-                    continue;
-                };
-                let Ok(ct) = e2e_tx.encrypt(&plain) else {
-                    break;
-                };
-                if ws_tx.send(Message::Binary(ct.into())).await.is_err() {
-                    break;
-                }
-            }
-            let _ = ws_tx.send(Message::Close(None)).await;
-        });
-
-        while let Some(msg) = ws_rx.next().await {
-            match msg {
-                Ok(Message::Binary(ct)) => {
-                    let plain = match e2e_rx.decrypt(&ct) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            tracing::warn!("tunnel decrypt error (session={session_id}): {e}");
-                            break;
-                        }
-                    };
-                    let frame: ClientFrame = match decode_frame(&plain) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            tracing::warn!("tunnel decode error (session={session_id}): {e}");
-                            break;
-                        }
-                    };
-                    handle_client_frame(
-                        frame,
-                        &default_root,
-                        &ptys,
-                        &stdios,
-                        &next_pty_id,
-                        &next_proc_id,
-                        &out_tx,
-                    )
-                    .await;
-                }
-                Ok(Message::Close(_)) | Err(_) => break,
-                _ => {}
-            }
+        ws_reader_abort.abort();
+        if let Some(d) = ws_drain {
+            d.abort();
         }
-
-        drop(out_tx);
-        let _ = writer_task.await;
+        conn.close(0u32.into(), b"session ended");
+        drop(_endpoint);
     }
 
-    // Clean up all PTY and stdio children spawned during this tunnel session
+    p2p_task.abort();
+    // Clean up all PTY and stdio children spawned during this session
     for (_, pty) in ptys.lock().await.drain() {
         pty.kill();
     }
     for (_, proc) in stdios.lock().await.drain() {
         proc.kill();
     }
+    drop(out_tx);
+    let _ = writer_task.await;
     Ok(())
 }
 
@@ -517,11 +556,11 @@ async fn handle_client_frame(
     stdios: &Arc<Mutex<HashMap<u64, Arc<LocalStdio>>>>,
     next_pty_id: &Arc<AtomicU64>,
     next_proc_id: &Arc<AtomicU64>,
-    out_tx: &mpsc::UnboundedSender<AgentFrame>,
+    out_tx: &AgentOutTx,
 ) {
     match frame {
         ClientFrame::Ping => {
-            let _ = out_tx.send(AgentFrame::Pong);
+            let _ = out_tx.hi.send(AgentFrame::Pong);
         }
         ClientFrame::PtyInput { pty_id, data } => {
             if let Some(pty) = ptys.lock().await.get(&pty_id).cloned() {
@@ -548,6 +587,7 @@ async fn handle_client_frame(
                 proc.kill();
             }
         }
+        ClientFrame::P2pOffer(_) | ClientFrame::SwitchToDirect => {}
         ClientFrame::Request { id, request } => {
             let out_tx = out_tx.clone();
             let ptys = Arc::clone(ptys);
@@ -567,7 +607,7 @@ async fn handle_client_frame(
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
-                let _ = out_tx.send(AgentFrame::Response { id, result });
+                let _ = out_tx.lo.send(AgentFrame::Response { id, result });
             });
         }
     }
@@ -580,7 +620,7 @@ async fn dispatch_rpc(
     stdios: &Arc<Mutex<HashMap<u64, Arc<LocalStdio>>>>,
     next_pty_id: &AtomicU64,
     next_proc_id: &AtomicU64,
-    out_tx: &mpsc::UnboundedSender<AgentFrame>,
+    out_tx: &AgentOutTx,
 ) -> Result<RpcResponse> {
     match req {
         RpcRequest::ListDir { path } => Ok(RpcResponse::Entries(fs_ops::list_dir(&path).await?)),
@@ -618,7 +658,8 @@ async fn dispatch_rpc(
                 .filter(|s| !s.trim().is_empty())
                 .or(Some(default_root))
                 .map(String::from);
-            let pty_out_tx = out_tx.clone();
+            // Interactive PTY output goes onto the HIGH-PRIORITY channel!
+            let pty_out_tx = out_tx.hi.clone();
             let pty = tokio::task::spawn_blocking(move || {
                 LocalPty::spawn(pty_id, cols, rows, effective_cwd.as_deref(), pty_out_tx)
             })
@@ -642,11 +683,12 @@ async fn dispatch_rpc(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .or(Some(default_root));
+            // Bulk LSP Stdio goes onto the normal-priority channel so PTY never stalls
             let proc = Arc::new(LocalStdio::spawn(
                 proc_id,
                 &command,
                 effective_cwd,
-                out_tx.clone(),
+                out_tx.lo.clone(),
             )?);
             stdios.lock().await.insert(proc_id, proc);
             Ok(RpcResponse::StdioSpawned { proc_id })

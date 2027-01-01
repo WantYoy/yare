@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::p2p::P2pOffer;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RpcEntryKind {
     File,
@@ -28,6 +30,10 @@ pub enum ClientFrame {
     Ping,
     StdioInput { proc_id: u64, data: Vec<u8> },
     StdioClose { proc_id: u64 },
+    /// Background P2P candidate/NAT offer exchanged after the tunnel is already live.
+    P2pOffer(P2pOffer),
+    /// Drain barrier: all subsequent ClientFrames travel over the upgraded Direct QUIC streams.
+    SwitchToDirect,
 }
 
 /// Frames sent from Cloud PC `yare-agent` -> Windows `yare` Client.
@@ -52,6 +58,10 @@ pub enum AgentFrame {
         proc_id: u64,
         exit_code: Option<u32>,
     },
+    /// Background P2P candidate/NAT/cert offer exchanged after the tunnel is already live.
+    P2pOffer(P2pOffer),
+    /// Drain barrier: all subsequent AgentFrames travel over the upgraded Direct QUIC streams.
+    SwitchToDirect,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -547,16 +547,13 @@ Host prod-api !prod-bad
         assert_eq!(machines.len(), 1);
         assert_eq!(machines[0].id, "nat-cloud-box");
 
-        // 4. Connect RelayBackend -> must upgrade to Direct P2P QUIC via UDP hole punching!
+        // 4. Connect RelayBackend -> returns IMMEDIATELY (zero P2P wait!) over priority E2EE WS
+        //    and seamlessly upgrades in the background to Direct P2P QUIC without dropping state!
         let backend = RelayBackend::connect(&relay_url, token, &machines[0], None)
             .await
-            .expect("RelayBackend P2P QUIC connect failed");
-        assert!(
-            backend.connection_info().label.starts_with("⚡ P2P:"),
-            "expected Direct P2P QUIC upgrade, got label: {}",
-            backend.connection_info().label
-        );
+            .expect("RelayBackend instant connect failed");
 
+        // Immediate file operations work right away before/during background P2P upgrade
         let root = backend.connection_info().root_dir;
         let entries = backend.list_dir(&root).await.unwrap();
         assert_eq!(entries.len(), 1);
@@ -564,6 +561,21 @@ Host prod-api !prod-bad
 
         let content = backend.read_file(&entries[0].path).await.unwrap();
         assert_eq!(content, b"hello through relay\n");
+
+        // Wait briefly for seamless background upgrade to Direct P2P QUIC
+        let mut upgraded = false;
+        for _ in 0..40 {
+            if backend.connection_info().label.starts_with("⚡ P2P:") {
+                upgraded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+        assert!(
+            upgraded,
+            "expected seamless background upgrade to Direct P2P QUIC, got label: {}",
+            backend.connection_info().label
+        );
 
         let created = join_remote_path(&root, "created.rs");
         backend.write_file(&created, b"fn ok() {}\n").await.unwrap();

@@ -101,14 +101,6 @@ pub struct P2pOffer {
     pub agent_cert_sha256: Option<[u8; 32]>,
 }
 
-/// Final P2P coordination signal sent over the E2EE WebSocket before either closing WS
-/// (to switch to Direct QUIC) or staying on WebSocket Relay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum P2pSignal {
-    UseDirect,
-    UseRelay,
-}
-
 /// Derives the 16-byte UDP punch authentication token from both peers' E2EE-exchanged nonces.
 pub fn derive_punch_token(client_nonce: &[u8; 16], agent_nonce: &[u8; 16]) -> [u8; 16] {
     let mut hasher = Sha256::new();
@@ -632,9 +624,9 @@ pub async fn punch_udp_hole(
 
     let start = tokio::time::Instant::now();
     let deadline = start + timeout;
-    // Pace gently (15ms ticks when spraying Symmetric NAT -> ~1,000 pps instead of 256k pps burst
-    // so CGNAT gateways never drop burst pinholes!)
-    let tick_ms = if peer_is_symmetric { 15 } else { 45 };
+    // Gentle pacing when spraying Symmetric NAT (25ms ticks, 4 ports/tick = ~160 new flows/sec,
+    // respectful of CGNAT CPS limits since P2P now runs cleanly in the background without blocking!)
+    let tick_ms = if peer_is_symmetric { 25 } else { 45 };
     let mut send_interval = tokio::time::interval(Duration::from_millis(tick_ms));
     let mut buf = [0u8; 256];
     let mut confirmed_peer: Option<SocketAddr> = None;
@@ -642,7 +634,7 @@ pub async fn punch_udp_hole(
     let mut tick_count = 0u32;
     let mut seq_sprayed = false;
     let mut birthday_ports_sent = 0u32;
-    let mut birthday_seen: HashSet<u16> = HashSet::with_capacity(2800);
+    let mut birthday_seen: HashSet<u16> = HashSet::with_capacity(1200);
     let mut rng = FastRng::from_token(punch_token, my_role as u64);
 
     loop {
@@ -699,16 +691,16 @@ pub async fn punch_udp_hole(
                         }
                     }
 
-                    // Paced Birthday-Paradox spray when facing a Symmetric NAT peer:
-                    // 16 distinct random ports every 15ms (~1,060 pps) up to 2,600 unique pinholes.
-                    // Even with 30% CGNAT loss + 256 peer sockets => P(hit) > 99.8%!
+                    // Gentle background Birthday-Paradox spray when facing a Symmetric NAT peer:
+                    // 4 distinct random ports every 25ms (~160 pps) up to 800 pinholes so CGNAT
+                    // gateways are never flooded while the active Relay session runs smoothly.
                     if peer_is_symmetric
                         && confirmed_peer.is_none()
-                        && birthday_ports_sent < 2600
-                        && elapsed >= Duration::from_millis(90)
+                        && birthday_ports_sent < 800
+                        && elapsed >= Duration::from_millis(120)
                     {
                         let mut batch = 0u32;
-                        while batch < 16 && birthday_ports_sent < 2600 {
+                        while batch < 4 && birthday_ports_sent < 800 {
                             let port = rng.next_ephemeral_port();
                             if birthday_seen.insert(port) {
                                 let _ = socket
