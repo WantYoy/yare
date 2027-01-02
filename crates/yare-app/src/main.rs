@@ -10,7 +10,10 @@ mod views;
 
 use std::path::PathBuf;
 
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, prelude::*, px,
+    size,
+};
 use gpui_component::{Root, TitleBar};
 use yare_workbench::crash;
 
@@ -28,6 +31,7 @@ fn main() {
     let startup_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
     platform::application()
+        .with_assets(gpui_kit_assets::Assets)
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
@@ -37,6 +41,11 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(800.0), px(520.0))),
+                    window_decorations: Some(WindowDecorations::Client),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("yare".into()),
+                        ..TitleBar::title_bar_options()
+                    }),
                     ..TitleBar::window_options()
                 },
                 move |window, cx| {

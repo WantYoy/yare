@@ -10,6 +10,7 @@ use yare_workbench::state::{DialogKind, TabSource};
 
 use crate::model::{ModelCallback, TopMenuKind, WorkbenchModel};
 use crate::theme::GpuiPalette;
+use crate::views::workbench_view::WorkbenchView;
 
 pub fn render_title_bar(
     model: &Entity<WorkbenchModel>,
@@ -92,10 +93,16 @@ pub fn render_title_bar(
             })
     };
 
+    let m_close_win = model.clone();
+
     TitleBar::new()
         .bg(pal.bg_chrome)
         .border_b_1()
         .border_color(pal.border_subtle)
+        .on_close_window(move |_, window, cx| {
+            WorkbenchView::shutdown_model(&m_close_win, cx);
+            window.remove_window();
+        })
         .child(
             div()
                 .flex_1()

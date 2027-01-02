@@ -71,8 +71,8 @@ fn render_completion_popup(
     let selected = st.wb.completion.selected.min(visible.len() - 1);
     let (cx_rel, cy_rel, ch) = tab.editor.cursor_rect();
     let line_h = ch.max(st.wb.config.editor.font_size * 1.35);
-    let b_min_x = f32::from(bounds.origin.x);
-    let b_min_y = f32::from(bounds.origin.y);
+    let b_min_x = f32::from(bounds.origin.x - st.frame_inset.x);
+    let b_min_y = f32::from(bounds.origin.y - st.frame_inset.y);
     let b_max_x = b_min_x + f32::from(bounds.size.width);
     let b_max_y = b_min_y + f32::from(bounds.size.height);
     let left = (b_min_x + cx_rel).clamp(b_min_x + 8.0, (b_max_x - 360.0).max(b_min_x + 8.0));
@@ -230,8 +230,8 @@ fn render_hover_popup(
     let bounds = st.last_editor_bounds?;
     let (px_rel, py_rel, ph) = tab.editor.position_rect(st.wb.hover.line, st.wb.hover.col);
     let line_h = ph.max(st.wb.config.editor.font_size * 1.35);
-    let b_min_x = f32::from(bounds.origin.x);
-    let b_min_y = f32::from(bounds.origin.y);
+    let b_min_x = f32::from(bounds.origin.x - st.frame_inset.x);
+    let b_min_y = f32::from(bounds.origin.y - st.frame_inset.y);
     let b_max_x = b_min_x + f32::from(bounds.size.width);
     let b_max_y = b_min_y + f32::from(bounds.size.height);
 
@@ -357,8 +357,8 @@ fn render_signature_help_popup(
     let sig = help.signatures.get(help.active_signature)?;
     let bounds = st.last_editor_bounds?;
     let (cx_rel, cy_rel, _) = tab.editor.cursor_rect();
-    let b_min_x = f32::from(bounds.origin.x);
-    let b_min_y = f32::from(bounds.origin.y);
+    let b_min_x = f32::from(bounds.origin.x - st.frame_inset.x);
+    let b_min_y = f32::from(bounds.origin.y - st.frame_inset.y);
     let b_max_x = b_min_x + f32::from(bounds.size.width);
 
     let left = (b_min_x + cx_rel).clamp(b_min_x + 8.0, (b_max_x - 460.0).max(b_min_x + 8.0));
@@ -518,8 +518,8 @@ fn render_code_action_popup(
     }
     let bounds = st.last_editor_bounds?;
     let (cx_rel, cy_rel, ch) = tab.editor.cursor_rect();
-    let b_min_x = f32::from(bounds.origin.x);
-    let b_min_y = f32::from(bounds.origin.y);
+    let b_min_x = f32::from(bounds.origin.x - st.frame_inset.x);
+    let b_min_y = f32::from(bounds.origin.y - st.frame_inset.y);
     let b_max_x = b_min_x + f32::from(bounds.size.width);
 
     let left = (b_min_x + cx_rel).clamp(b_min_x + 8.0, (b_max_x - 360.0).max(b_min_x + 8.0));

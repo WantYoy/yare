@@ -53,6 +53,8 @@ pub struct WorkbenchModel {
     pub last_editor_bounds: Option<Bounds<Pixels>>,
     pub last_editor_pointer: Option<Point<Pixels>>,
     pub last_terminal_bounds: Option<Bounds<Pixels>>,
+    /// Client-side decoration outer shadow padding `(left, top)` of the visible window frame.
+    pub frame_inset: Point<Pixels>,
     // Track whether the SSH port input has been manually edited (keeps raw string while typing)
     pub ssh_port_text: String,
     pub last_ssh_port_synced: u16,
@@ -78,6 +80,7 @@ impl WorkbenchModel {
             last_editor_bounds: None,
             last_editor_pointer: None,
             last_terminal_bounds: None,
+            frame_inset: Point::default(),
             ssh_port_text: port.to_string(),
             last_ssh_port_synced: port,
         }

@@ -522,8 +522,11 @@ impl Focusable for WorkbenchView {
 impl Render for WorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 1. Sync external theme into gpui-component global Theme whenever theme_revision changes
+        //    and record the current client-decorated frame shadow inset for overlay positioning.
+        let win_pad = gpui_component::window_paddings(window);
         let (theme_changed, wt, ui_font, mono_font, focus_ed, focus_term) =
             self.model.update(cx, |m, _| {
+                m.frame_inset = gpui::point(win_pad.left, win_pad.top);
                 let changed = m.applied_theme_revision != m.wb.theme_revision;
                 if changed {
                     m.applied_theme_revision = m.wb.theme_revision;
