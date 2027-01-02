@@ -7,8 +7,8 @@ use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, RichText, Stroke,
 use sweeteditor::{
     AutoIndentMode, CodeLensItem, CurrentLineRenderMode, DiagnosticSeverity, DiagnosticSpan,
     Document, DocumentHighlight, DocumentHighlightKind, Editor, EditorOptions, FoldArrowMode,
-    FoldRegion, IndentGuide, InlayHint, InlayType, LinkSpan, ScrollbarConfig, SpanLayer, StyleSpan,
-    TextPosition, WrapMode,
+    FoldRegion, HandleConfig, IndentGuide, InlayHint, InlayType, LinkSpan, ScrollbarConfig,
+    SpanLayer, StyleSpan, TextPosition, WrapMode,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -1090,6 +1090,7 @@ impl YareApp {
             },
             &mut measurer,
         );
+        let _ = editor.set_handle_config(&HandleConfig::disabled());
         let _ = editor.set_scrollbar_config(&ScrollbarConfig {
             thickness: 9.0,
             min_thumb: 28.0,
@@ -1216,6 +1217,7 @@ impl YareApp {
             lsp_viewport_enhancements_range: None,
             selection_range_chain: Vec::new(),
             selection_range_idx: 0,
+            mouse_primary_down: false,
         };
         apply_diagnostics_to_tab(&mut tab);
 

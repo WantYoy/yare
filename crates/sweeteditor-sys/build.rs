@@ -22,42 +22,6 @@ fn main() {
         "cargo:rerun-if-changed={}",
         sweeteditor_dir.join("CMakeLists.txt").display()
     );
-    println!(
-        "cargo:rerun-if-changed={}",
-        sweeteditor_dir.join("include/sweeteditor/c_api.h").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        sweeteditor_dir
-            .join("include/sweeteditor/decoration.h")
-            .display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        sweeteditor_dir
-            .join("include/sweeteditor/protocol_codec.h")
-            .display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        sweeteditor_dir.join("src/decoration.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        sweeteditor_dir.join("src/layout.cpp").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        sweeteditor_dir
-            .join("cmake/SweetEditorThirdParty.cmake")
-            .display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        sweeteditor_dir
-            .join("src/editor_core.cpp")
-            .display()
-    );
 
     // Stage SweetEditor's CMake/include/src tree into OUT_DIR so we can quote upstream
     // third-party include paths for Windows workspaces with spaces without dirtying the submodule.
@@ -152,6 +116,7 @@ fn stage_sweeteditor_sources(upstream: &Path, staged: &Path) {
 }
 
 fn sync_dir_recursive(src: &Path, dst: &Path) {
+    println!("cargo:rerun-if-changed={}", src.display());
     fs::create_dir_all(dst).expect("create staged subdirectory");
     for entry in fs::read_dir(src).expect("read upstream dir") {
         let entry = entry.expect("dir entry");
@@ -161,6 +126,7 @@ fn sync_dir_recursive(src: &Path, dst: &Path) {
         if ty.is_dir() {
             sync_dir_recursive(&src_path, &dst_path);
         } else if ty.is_file() {
+            println!("cargo:rerun-if-changed={}", src_path.display());
             sync_file_if_changed(&src_path, &dst_path);
         }
     }

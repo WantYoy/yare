@@ -504,4 +504,189 @@ mod tests {
         assert_eq!(vis.0, 0);
         assert!(vis.1 >= 1);
     }
+
+    #[test]
+    fn desktop_mouse_selection_ignores_touch_handles_and_supports_shift_click() {
+        let mut measurer = FixedMonospaceMeasurer::default();
+        let mut editor = Editor::new(&EditorOptions::default(), &mut measurer);
+        let src = "... FirstArea ...\n............ SecondArea ...\n";
+        editor
+            .set_document(Document::from_utf8(src), &mut measurer)
+            .unwrap();
+        editor.set_viewport(800, 400, &mut measurer).unwrap();
+
+        // 1. Select `FirstArea` on line 0 and populate handle cache with default (mobile) HandleConfig.
+        editor.set_selection(0, 4, 0, 13, &mut measurer).unwrap();
+        assert_eq!(editor.selected_text(), "FirstArea");
+        let model = editor.build_render_model(&mut measurer).unwrap();
+        let end_handle = model.selection_end_handle;
+        assert!(end_handle.visible);
+
+        // Locate `SecondArea` on line 1 (cols 13..23) and prove its start lies inside the default
+        // mobile `end_hit_area` (`dx in [-8, 32.1], dy in [-8, 32.1]` from end_handle bottom).
+        let (sx, sy, sh) = editor.position_rect(1, 13);
+        let (ex, ey, eh) = editor.position_rect(1, 23);
+        let start_pt = PointF {
+            x: sx + 1.0,
+            y: sy + sh * 0.5,
+        };
+        let end_pt = PointF {
+            x: ex + 1.0,
+            y: ey + eh * 0.5,
+        };
+        let dx = start_pt.x - end_handle.position.x;
+        let dy = start_pt.y - (end_handle.position.y + end_handle.height);
+        assert!(
+            (-8.0..=32.1).contains(&dx) && (-8.0..=32.1).contains(&dy),
+            "test setup must place SecondArea start inside default end_hit_area: dx={dx}, dy={dy}"
+        );
+
+        // 2. Desktop mouse drag over `SecondArea` MUST start a fresh selection instead of hijacking `FirstArea`.
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(GestureEventType::MouseDown, start_pt.x, start_pt.y, MODIFIER_NONE),
+                &mut measurer,
+            )
+            .unwrap();
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(GestureEventType::MouseMove, end_pt.x, end_pt.y, MODIFIER_NONE),
+                &mut measurer,
+            )
+            .unwrap();
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(GestureEventType::MouseUp, end_pt.x, end_pt.y, MODIFIER_NONE),
+                &mut measurer,
+            )
+            .unwrap();
+        assert_eq!(editor.selected_text(), "SecondArea");
+        assert_eq!(
+            editor.selection_range(),
+            Some(TextRange {
+                start: TextPosition { line: 1, column: 13 },
+                end: TextPosition { line: 1, column: 23 },
+            })
+        );
+
+        // 3. Single mouse click inside the old end_hit_area MUST clear the previous selection & move caret.
+        editor.set_selection(0, 4, 0, 13, &mut measurer).unwrap();
+        let _ = editor.build_render_model(&mut measurer).unwrap();
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(GestureEventType::MouseDown, start_pt.x, start_pt.y, MODIFIER_NONE),
+                &mut measurer,
+            )
+            .unwrap();
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(GestureEventType::MouseUp, start_pt.x, start_pt.y, MODIFIER_NONE),
+                &mut measurer,
+            )
+            .unwrap();
+        assert!(editor.selection_range().is_none());
+        assert_eq!(editor.cursor_position(), TextPosition { line: 1, column: 13 });
+
+        // 4. Touch input still drags the selection handle when HandleConfig is enabled,
+        //    and stops matching once HandleConfig::disabled() is applied.
+        editor.set_selection(0, 4, 0, 13, &mut measurer).unwrap();
+        let model = editor.build_render_model(&mut measurer).unwrap();
+        let anchor_x = model.selection_end_handle.position.x;
+        let anchor_y = model.selection_end_handle.position.y + model.selection_end_handle.height;
+        let touch_down = editor
+            .handle_gesture_event(
+                &GestureEvent::touch(GestureEventType::TouchDown, anchor_x, anchor_y),
+                &mut measurer,
+            )
+            .unwrap();
+        assert!(
+            touch_down.handled && editor.selection_range().is_some(),
+            "touch down on active handle should capture handle drag"
+        );
+        editor
+            .handle_gesture_event(
+                &GestureEvent::touch(GestureEventType::TouchUp, anchor_x, anchor_y),
+                &mut measurer,
+            )
+            .unwrap();
+
+        editor.set_handle_config(&HandleConfig::disabled()).unwrap();
+        editor.set_selection(0, 4, 0, 13, &mut measurer).unwrap();
+        let _ = editor.build_render_model(&mut measurer).unwrap();
+        editor
+            .handle_gesture_event(
+                &GestureEvent::touch(GestureEventType::TouchDown, anchor_x, anchor_y),
+                &mut measurer,
+            )
+            .unwrap();
+        editor
+            .handle_gesture_event(
+                &GestureEvent::touch(GestureEventType::TouchUp, anchor_x, anchor_y),
+                &mut measurer,
+            )
+            .unwrap();
+        assert!(
+            editor.selection_range().is_none(),
+            "HandleConfig::disabled() must reject zero-area touch hits even at exact anchor (0, 0)"
+        );
+
+        // 5. Shift + Click extends selection directly from the caret even when no selection existed yet.
+        editor.goto_position(0, 4, &mut measurer).unwrap();
+        assert!(editor.selection_range().is_none());
+        let (f_end_x, f_end_y, f_end_h) = editor.position_rect(0, 13);
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(
+                    GestureEventType::MouseDown,
+                    f_end_x + 1.0,
+                    f_end_y + f_end_h * 0.5,
+                    MODIFIER_SHIFT,
+                ),
+                &mut measurer,
+            )
+            .unwrap();
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(
+                    GestureEventType::MouseUp,
+                    f_end_x + 1.0,
+                    f_end_y + f_end_h * 0.5,
+                    MODIFIER_SHIFT,
+                ),
+                &mut measurer,
+            )
+            .unwrap();
+        assert_eq!(editor.selected_text(), "FirstArea");
+
+        // Second Shift + Click extends the existing selection from the original anchor to line 1.
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(
+                    GestureEventType::MouseDown,
+                    end_pt.x,
+                    end_pt.y,
+                    MODIFIER_SHIFT,
+                ),
+                &mut measurer,
+            )
+            .unwrap();
+        editor
+            .handle_gesture_event(
+                &GestureEvent::mouse(
+                    GestureEventType::MouseUp,
+                    end_pt.x,
+                    end_pt.y,
+                    MODIFIER_SHIFT,
+                ),
+                &mut measurer,
+            )
+            .unwrap();
+        assert_eq!(
+            editor.selection_range(),
+            Some(TextRange {
+                start: TextPosition { line: 0, column: 4 },
+                end: TextPosition { line: 1, column: 23 },
+            })
+        );
+    }
 }

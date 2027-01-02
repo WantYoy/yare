@@ -102,6 +102,12 @@ unsafe extern "C" {
         visible: c_int,
         out_size: *mut usize,
     ) -> *const u8;
+    pub fn editor_set_handle_config(
+        editor_handle: isize,
+        data: *const u8,
+        size: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
     pub fn editor_set_scrollbar_config(
         editor_handle: isize,
         data: *const u8,

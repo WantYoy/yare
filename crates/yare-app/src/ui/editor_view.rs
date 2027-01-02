@@ -238,9 +238,11 @@ pub fn show_editor_view(
     let modifiers = ui.input(|i| map_modifiers(i.modifiers));
     if response.hovered()
         || response.dragged()
+        || response.drag_stopped()
         || response.clicked()
         || response.secondary_clicked()
         || response.is_pointer_button_down_on()
+        || tab.mouse_primary_down
     {
         let events = ui.input(|i| i.events.clone());
         for ev in &events {
@@ -250,7 +252,11 @@ pub fn show_editor_view(
                     button,
                     pressed,
                     modifiers: mods,
-                } if rect.contains(*pos) || (!pressed && response.drag_stopped()) => {
+                } if rect.contains(*pos)
+                    || (!pressed
+                        && *button == egui::PointerButton::Primary
+                        && (tab.mouse_primary_down || response.drag_stopped())) =>
+                {
                     let local = *pos - rect.min;
                     let ev_type = match (button, pressed) {
                         (egui::PointerButton::Primary, true) => Some(GestureEventType::MouseDown),
@@ -262,8 +268,11 @@ pub fn show_editor_view(
                     };
                     if let Some(gt) = ev_type {
                         if gt == GestureEventType::MouseDown {
+                            tab.mouse_primary_down = true;
                             completion.open = false;
                             hover.open = false;
+                        } else if gt == GestureEventType::MouseUp {
+                            tab.mouse_primary_down = false;
                         }
                         let ge = GestureEvent::mouse(gt, local.x, local.y, map_modifiers(*mods));
                         let mut hit_link_target: Option<String> = None;
@@ -282,7 +291,10 @@ pub fn show_editor_view(
                         }
                         if let Some(target) = hit_link_target {
                             output.open_link_target = Some(target);
-                        } else if gt == GestureEventType::MouseUp && (mods.ctrl || mods.command) {
+                        } else if gt == GestureEventType::MouseUp
+                            && rect.contains(*pos)
+                            && (mods.ctrl || mods.command)
+                        {
                             // VS Code Ctrl+Click -> open DocumentLink if present, else Go to Definition
                             let pos = tab.editor.cursor_position();
                             let line_u = pos.line.max(0) as usize;
@@ -295,7 +307,11 @@ pub fn show_editor_view(
                         }
                     }
                 }
-                Event::PointerMoved(pos) if response.dragged() || (response.hovered() && rect.contains(*pos)) => {
+                Event::PointerMoved(pos)
+                    if tab.mouse_primary_down
+                        || response.dragged()
+                        || (response.hovered() && rect.contains(*pos)) =>
+                {
                     let local = *pos - rect.min;
                     let ge = GestureEvent::mouse(
                         GestureEventType::MouseMove,
@@ -344,6 +360,25 @@ pub fn show_editor_view(
                 }
                 _ => {}
             }
+        }
+    }
+
+    // Safety net: if window focus loss or PointerGone swallowed the release event while dragging,
+    // synthesize MouseUp so SweetEditor never remains stuck in drag-selection mode.
+    if tab.mouse_primary_down && !ui.input(|i| i.pointer.primary_down()) {
+        tab.mouse_primary_down = false;
+        let last_local = ui
+            .input(|i| i.pointer.latest_pos())
+            .map(|p| p - rect.min)
+            .unwrap_or(Vec2::ZERO);
+        let ge = GestureEvent::mouse(
+            GestureEventType::MouseUp,
+            last_local.x,
+            last_local.y,
+            modifiers,
+        );
+        if let Ok(res) = tab.editor.handle_gesture_event(&ge, &mut measurer) {
+            apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
         }
     }
 
@@ -2268,6 +2303,7 @@ mod tests {
             lsp_viewport_enhancements_range: None,
             selection_range_chain: Vec::new(),
             selection_range_idx: 0,
+            mouse_primary_down: false,
         }
     }
 
@@ -3228,6 +3264,174 @@ mod tests {
                 14.0,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn editor_view_mouse_selection_near_previous_selection_and_outside_release() {
+        let ctx = egui::Context::default();
+        let focus_id = Id::unique("test_mouse_selection_desktop_ux");
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        let mut tab = make_test_tab(
+            &ctx,
+            "... FirstArea ...\n............ SecondArea ...\n",
+        );
+        let mut find_bar = FindBarState::default();
+        let mut completion = CompletionPopupState::default();
+        let mut hover = HoverPopupState::default();
+
+        let run_frame = |tab: &mut EditorTab,
+                         find_bar: &mut FindBarState,
+                         completion: &mut CompletionPopupState,
+                         hover: &mut HoverPopupState,
+                         events: Vec<Event>|
+         -> Rect {
+            let mut canvas_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::top("test_top_strip").show(ui, |ui| {
+                        let _ = ui.label("header");
+                    });
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let res = show_editor_view(
+                            ui,
+                            tab,
+                            find_bar,
+                            completion,
+                            hover,
+                            &[],
+                            14.0,
+                            false,
+                            None,
+                            focus_id,
+                            false,
+                        );
+                        canvas_rect = res.canvas_rect;
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            canvas_rect
+        };
+
+        // Initial layout frame
+        let canvas = run_frame(&mut tab, &mut find_bar, &mut completion, &mut hover, vec![]);
+        assert!(canvas.width() > 100.0 && canvas.height() > 100.0);
+
+        let pos_for = |tab: &EditorTab, line: usize, col: usize| -> Pos2 {
+            let (x, y, h) = tab.editor.position_rect(line, col);
+            canvas.min + Vec2::new(x + 1.0, y + h * 0.5)
+        };
+
+        // 1. Select `FirstArea` on line 0
+        let f_start = pos_for(&tab, 0, 4);
+        let f_end = pos_for(&tab, 0, 13);
+        let _ = run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![
+                Event::PointerMoved(f_start),
+                Event::PointerButton {
+                    pos: f_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(f_end),
+                Event::PointerButton {
+                    pos: f_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(tab.editor.selected_text(), "FirstArea");
+
+        // 2. Immediately drag-select `SecondArea` right below `FirstArea` (inside old mobile handle hitbox)
+        let s_start = pos_for(&tab, 1, 13);
+        let s_end = pos_for(&tab, 1, 23);
+        let _ = run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![
+                Event::PointerMoved(s_start),
+                Event::PointerButton {
+                    pos: s_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(s_end),
+                Event::PointerButton {
+                    pos: s_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(tab.editor.selected_text(), "SecondArea");
+
+        // 3. Drag-select starting inside canvas, move outside canvas, release outside canvas,
+        //    then hover back inside canvas WITHOUT holding button -> selection must NOT keep mutating.
+        let outside = Pos2::new(canvas.min.x + 20.0, 2.0);
+        assert!(!canvas.contains(outside));
+        let _ = run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![
+                Event::PointerMoved(f_start),
+                Event::PointerButton {
+                    pos: f_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerMoved(f_end),
+            ],
+        );
+        assert_eq!(tab.editor.selected_text(), "FirstArea");
+
+        let _ = run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![
+                Event::PointerMoved(outside),
+                Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let sel_after_release = tab.editor.selection_range();
+
+        let _ = run_frame(
+            &mut tab,
+            &mut find_bar,
+            &mut completion,
+            &mut hover,
+            vec![Event::PointerMoved(s_end)],
+        );
+        assert_eq!(
+            tab.editor.selection_range(),
+            sel_after_release,
+            "moving mouse back after releasing outside editor canvas must not continue drag-selecting"
         );
     }
 }

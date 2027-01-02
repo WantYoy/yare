@@ -252,6 +252,19 @@ pub fn encode_gesture_event(ev: &GestureEvent) -> Vec<u8> {
     w.into_bytes()
 }
 
+pub fn encode_handle_config(cfg: &HandleConfig) -> Vec<u8> {
+    let mut w = Writer::with_capacity(32);
+    w.write_f32(cfg.start_hit_area.left);
+    w.write_f32(cfg.start_hit_area.top);
+    w.write_f32(cfg.start_hit_area.right);
+    w.write_f32(cfg.start_hit_area.bottom);
+    w.write_f32(cfg.end_hit_area.left);
+    w.write_f32(cfg.end_hit_area.top);
+    w.write_f32(cfg.end_hit_area.right);
+    w.write_f32(cfg.end_hit_area.bottom);
+    w.into_bytes()
+}
+
 pub fn encode_scrollbar_config(cfg: &ScrollbarConfig) -> Vec<u8> {
     let mut w = Writer::with_capacity(32);
     w.write_f32(cfg.thickness);

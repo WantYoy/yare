@@ -756,6 +756,9 @@ pub struct EditorTab {
     /// Cached nested semantic selection chain (`Alt+Shift+Right` / `Alt+Shift+Left`).
     pub selection_range_chain: Vec<LspRange>,
     pub selection_range_idx: usize,
+    /// Tracks whether a primary mouse press originating inside this editor canvas is still held,
+    /// ensuring `MouseUp` is always delivered even when released outside the canvas or window.
+    pub mouse_primary_down: bool,
 }
 
 #[derive(Clone)]

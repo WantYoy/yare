@@ -304,6 +304,63 @@ pub struct EditorRangeEffectStyles {
     pub diagnostic_hint: RangeEffectStyle,
 }
 
+/// Selection handle hit-test bounds relative to the selection endpoint's line bottom anchor
+/// `(x, y + line_height)`. Evaluated for touch input only; empty or inverted bounds
+/// (`right <= left || bottom <= top`) disable hit-testing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HandleHitArea {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl HandleHitArea {
+    /// Empty hit area that never matches any pointer coordinates.
+    pub const DISABLED: Self = Self {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+}
+
+/// Touch selection handle hit-test configuration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandleConfig {
+    pub start_hit_area: HandleHitArea,
+    pub end_hit_area: HandleHitArea,
+}
+
+impl HandleConfig {
+    /// Disables touch selection handle hit-testing (recommended for desktop hosts).
+    pub const fn disabled() -> Self {
+        Self {
+            start_hit_area: HandleHitArea::DISABLED,
+            end_hit_area: HandleHitArea::DISABLED,
+        }
+    }
+}
+
+impl Default for HandleConfig {
+    fn default() -> Self {
+        Self {
+            start_hit_area: HandleHitArea {
+                left: -32.1,
+                top: -8.0,
+                right: 8.0,
+                bottom: 32.1,
+            },
+            end_hit_area: HandleHitArea {
+                left: -8.0,
+                top: -8.0,
+                right: 32.1,
+                bottom: 32.1,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ScrollbarMode {
@@ -446,6 +503,17 @@ impl GestureEvent {
             event_type,
             points: vec![PointF { x, y }],
             modifiers,
+            wheel_delta_x: 0.0,
+            wheel_delta_y: 0.0,
+            direct_scale: 1.0,
+        }
+    }
+
+    pub fn touch(event_type: GestureEventType, x: f32, y: f32) -> Self {
+        Self {
+            event_type,
+            points: vec![PointF { x, y }],
+            modifiers: MODIFIER_NONE,
             wheel_delta_x: 0.0,
             wheel_delta_y: 0.0,
             direct_scale: 1.0,

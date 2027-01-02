@@ -224,6 +224,16 @@ impl Editor {
         })
     }
 
+    pub fn set_handle_config(
+        &mut self,
+        cfg: &HandleConfig,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let bytes = protocol::encode_handle_config(cfg);
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_set_handle_config(self.handle, bytes.as_ptr(), bytes.len(), out_size)
+        })
+    }
+
     pub fn set_scrollbar_config(
         &mut self,
         cfg: &ScrollbarConfig,
