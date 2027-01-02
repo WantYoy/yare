@@ -38,6 +38,7 @@ use yare_syntax::{
     TokenColorRuleInput, TokenPalette, analyze_structure_with_rules,
 };
 
+use crate::crash::{self, CrashReport};
 use crate::dialogs::{self, DialogOutcome};
 use crate::local_fs;
 use crate::state::{
@@ -105,6 +106,8 @@ pub struct YareApp {
     quick_run: QuickRunState,
     path_prompt: Option<PathPromptState>,
     unsaved_prompt: Option<UnsavedClosePrompt>,
+    crash_reports: Vec<CrashReport>,
+    crash_modal_open: bool,
     toast: Option<ToastMessage>,
 
     // Plugin registry & plugin-driven Local/Remote LSP state (zero built-in probing)
@@ -213,6 +216,8 @@ impl YareApp {
             quick_run: QuickRunState::default(),
             path_prompt: None,
             unsaved_prompt: None,
+            crash_reports: Vec::new(),
+            crash_modal_open: false,
             toast: None,
             plugins_dir,
             plugins,
@@ -1122,12 +1127,15 @@ impl YareApp {
             .as_deref()
             .map(|lang_id| to_folding_rule_specs(&self.plugins.folding_rules_for_language(lang_id)))
             .unwrap_or_default();
-        let structure = analyze_structure_with_rules(
-            &content,
-            usize::from(self.config.editor.tab_size),
-            lang_fold_ctx.as_ref(),
-            &fold_specs,
-        );
+        let structure = crash::run_guarded(format!("code folding ({path})"), || {
+            analyze_structure_with_rules(
+                &content,
+                usize::from(self.config.editor.tab_size),
+                lang_fold_ctx.as_ref(),
+                &fold_specs,
+            )
+        })
+        .unwrap_or_default();
         if !structure.fold_regions.is_empty() {
             let _ = editor.set_fold_regions(&structure.fold_regions);
         }
@@ -2661,7 +2669,10 @@ impl YareApp {
                 filenames: g.filenames,
             })
             .collect();
-        let warnings = self.syntax.rebuild(&specs, &self.token_palette);
+        let warnings = crash::run_guarded("syntax grammar rebuild", || {
+            self.syntax.rebuild(&specs, &self.token_palette)
+        })
+        .unwrap_or_default();
         if !warnings.is_empty() {
             tracing::warn!("{} external grammar(s) failed to load", warnings.len());
         }
@@ -2702,12 +2713,18 @@ impl YareApp {
                                 )
                             })
                             .unwrap_or_default();
-                        let structure = analyze_structure_with_rules(
-                            &text,
-                            usize::from(self.config.editor.tab_size),
-                            lang_fold_ctx.as_ref(),
-                            &fold_specs,
-                        );
+                        let tab_path = tab.path.clone();
+                        let tab_size = usize::from(self.config.editor.tab_size);
+                        let structure =
+                            crash::run_guarded(format!("code folding ({tab_path})"), || {
+                                analyze_structure_with_rules(
+                                    &text,
+                                    tab_size,
+                                    lang_fold_ctx.as_ref(),
+                                    &fold_specs,
+                                )
+                            })
+                            .unwrap_or_default();
                         let _ = tab.editor.set_fold_regions(&structure.fold_regions);
                         if tab.sweetline_session.is_none() {
                             let _ = tab.editor.set_indent_guides(&structure.indent_guides);
@@ -2756,8 +2773,11 @@ impl YareApp {
                 .as_deref()
                 .map(|lang_id| to_folding_rule_specs(&self.plugins.folding_rules_for_language(lang_id)))
                 .unwrap_or_default();
-            let structure =
-                analyze_structure_with_rules(&text, tab_size, lang_fold_ctx.as_ref(), &fold_specs);
+            let tab_path = self.tabs[i].path.clone();
+            let structure = crash::run_guarded(format!("code folding ({tab_path})"), || {
+                analyze_structure_with_rules(&text, tab_size, lang_fold_ctx.as_ref(), &fold_specs)
+            })
+            .unwrap_or_default();
 
             // SweetLine tabs update their syntax spans incrementally in `refresh_sweetline_for_tab`;
             // here we only refresh TextMate spans and plugin/indentation fold regions.
@@ -2766,9 +2786,11 @@ impl YareApp {
                 let grammar_id = self.tabs[i].active_grammar_id.clone();
                 let spans = grammar_id
                     .as_deref()
-                    .map(|gid| {
-                        self.syntax
-                            .highlight_with_grammar(gid, &text, &self.token_palette)
+                    .and_then(|gid| {
+                        crash::run_guarded(format!("syntax highlight ({gid})"), || {
+                            self.syntax
+                                .highlight_with_grammar(gid, &text, &self.token_palette)
+                        })
                     })
                     .unwrap_or_default();
                 let tab = &mut self.tabs[i];
@@ -6777,6 +6799,31 @@ impl YareApp {
 impl eframe::App for YareApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let _ = crash::run_guarded("UI frame update", || {
+            self.ui_inner(ui);
+        });
+        let new_reports = crash::take_pending_reports();
+        if !new_reports.is_empty() {
+            for r in new_reports {
+                if self.crash_reports.len() >= 16 {
+                    self.crash_reports.remove(0);
+                }
+                self.crash_reports.push(r);
+            }
+            self.crash_modal_open = true;
+        }
+        self.show_crash_report_modal(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_lsp_scope(LspScope::Local);
+        self.disconnect();
+    }
+}
+
+impl YareApp {
+    fn ui_inner(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         self.drain_events();
         // Reflect live background transport upgrades (e.g. `⇄ Relay` -> `⚡ P2P`) in Status/Top Bar
         if let Some(backend) = &self.backend {
@@ -7644,13 +7691,134 @@ impl eframe::App for YareApp {
         handle_frameless_window_frame(&ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.shutdown_lsp_scope(LspScope::Local);
-        self.disconnect();
-    }
-}
+    fn show_crash_report_modal(&mut self, ctx: &egui::Context) {
+        if !self.crash_modal_open || self.crash_reports.is_empty() {
+            return;
+        }
+        let Some(latest) = self.crash_reports.last().cloned() else {
+            return;
+        };
+        let total = self.crash_reports.len();
+        let mut keep_open = self.crash_modal_open;
+        let mut copy_clicked = false;
+        let mut open_log_dir = None;
+        let mut clear_clicked = false;
 
-impl YareApp {
+        Window::new("⚠ Error Captured — yare Diagnostics")
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(660.0, 440.0))
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "yare caught an internal panic and kept running ({total} captured in this session). Copy the report below to diagnose the bug:"
+                    ))
+                    .size(12.0)
+                    .color(theme::accent_amber()),
+                );
+                ui.add_space(6.0);
+
+                egui::Frame::new()
+                    .fill(theme::bg_elevated())
+                    .stroke(Stroke::new(1.0, theme::accent_red()))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        if let Some(ref c) = latest.context {
+                            ui.label(
+                                RichText::new(format!("Context: {c}"))
+                                    .size(11.5)
+                                    .color(theme::text_secondary()),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "Location: {}  (thread: {})",
+                                latest.location, latest.thread
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::accent_cyan()),
+                        );
+                        ui.label(
+                            RichText::new(format!("Error: {}", latest.message))
+                                .monospace()
+                                .size(12.0)
+                                .strong()
+                                .color(theme::accent_red()),
+                        );
+                        if let Some(ref log_path) = latest.log_path {
+                            ui.label(
+                                RichText::new(format!("Saved to: {}", log_path.display()))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(theme::text_muted()),
+                            );
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Backtrace")
+                        .size(11.5)
+                        .strong()
+                        .color(theme::text_secondary()),
+                );
+                egui::ScrollArea::both()
+                    .max_height(210.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut bt = latest.backtrace.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut bt)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .interactive(false),
+                        );
+                    });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Copy Full Report")
+                                    .size(12.0)
+                                    .color(theme::text_on_accent()),
+                            )
+                            .fill(theme::accent_blue()),
+                        )
+                        .clicked()
+                    {
+                        copy_clicked = true;
+                    }
+                    if let Some(ref log_path) = latest.log_path
+                        && let Some(dir) = log_path.parent()
+                        && ui.button("Open Crash Log Folder").clicked()
+                    {
+                        open_log_dir = Some(dir.to_path_buf());
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        clear_clicked = true;
+                    }
+                });
+            });
+
+        if copy_clicked {
+            ctx.copy_text(latest.full_text);
+            self.show_toast("Copied full crash report to clipboard", false);
+        }
+        if let Some(dir) = open_log_dir {
+            open_directory_in_os(&dir);
+        }
+        if clear_clicked || !keep_open {
+            self.crash_modal_open = false;
+            self.crash_reports.clear();
+        }
+    }
+
     fn show_welcome_screen(&mut self, ui: &mut egui::Ui) {
         let mut open_new = false;
         let mut open_file = false;

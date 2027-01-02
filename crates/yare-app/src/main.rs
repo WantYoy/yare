@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod crash;
 mod dialogs;
 mod fonts;
 mod local_fs;
@@ -12,6 +13,8 @@ use std::path::PathBuf;
 use app::YareApp;
 
 fn main() -> eframe::Result {
+    crash::install_panic_hook();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -33,9 +36,16 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "yare",
         options,
         Box::new(move |cc| Ok(Box::new(YareApp::new(cc, startup_paths)))),
-    )
+    );
+    if let Err(ref err) = result {
+        crash::report_fatal_error(
+            "yare — Startup Failed",
+            &format!("Failed to initialize application window/renderer:\n{err}"),
+        );
+    }
+    result
 }

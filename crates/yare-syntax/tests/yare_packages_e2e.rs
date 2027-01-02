@@ -578,6 +578,72 @@ fn all_six_official_lsp_yare_packages_resolve_cross_platform_installers_and_task
     let _ = fs::remove_dir_all(&plugins_dir);
 }
 
+#[test]
+fn delimiter_folding_handles_utf8_cjk_emoji_in_strings_and_real_rust_files() {
+    let plugins_dir = fresh_temp_dir("utf8-folding");
+    for archive in [
+        "yare-rust-analyzer.yare",
+        "yare-sweetline-rust.yare",
+        "yare-sweetline-golang.yare",
+        "yare-sweetline-python.yare",
+    ] {
+        install_extension_file(&plugins_dir, &dist_dir().join(archive)).unwrap();
+    }
+    let reg = PluginRegistry::discover(Some(&plugins_dir), &[], &HashSet::new());
+
+    // Regression: multi-byte UTF-8 (CJK, ellipsis `…`, emoji `⚡`) inside `"..."`, `'...'`, `` `...` ``
+    let rust_utf8 = "\
+fn greet() {
+    let msg = \"你好世界 … ⚡ {不匹配花括号}\";
+    let ch = '中';
+    println!(\"{msg} {ch}\");
+}
+";
+    let rust_res = analyze_file_with_registry(&reg, "src/utf8.rs", rust_utf8);
+    assert!(rust_res.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 3));
+
+    let go_utf8 = "\
+func main() {
+\ts := `中文模板字符串 ⚡ {
+\t第二行 }`
+\t_ = s
+}
+";
+    let go_res = analyze_file_with_registry(&reg, "main.go", go_utf8);
+    assert!(go_res.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 3));
+
+    let py_utf8 = "\
+def demo():
+    items = [
+        '中文单引号字符串 ⚡ ]',
+        \"双引号 … ]\",
+    ]
+    return items
+";
+    let py_res = analyze_file_with_registry(&reg, "demo.py", py_utf8);
+    assert!(py_res.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 5));
+    assert!(py_res.fold_regions.iter().any(|r| r.start_line == 1 && r.end_line == 3));
+
+    // Stress test against real large Rust source files in this workspace (thousands of lines + CJK/emoji)
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    for rel in [
+        "crates/yare-app/src/app.rs",
+        "crates/yare-plugin/src/lib.rs",
+        "crates/yare-plugin/src/platform.rs",
+        "crates/yare-syntax/src/folding.rs",
+    ] {
+        let src = fs::read_to_string(workspace_root.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let analysis = analyze_file_with_registry(&reg, rel, &src);
+        assert!(
+            !analysis.fold_regions.is_empty(),
+            "expected fold regions for {rel}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&plugins_dir);
+}
+
 fn to_folding_ctx(cfg: &LanguageConfiguration) -> LanguageFoldingContext {
     LanguageFoldingContext {
         line_comment: cfg.line_comment.clone(),

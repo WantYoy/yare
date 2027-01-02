@@ -739,8 +739,10 @@ fn scan_delimiter_rules(
             if in_backtick {
                 if bytes[i] == b'`' {
                     in_backtick = false;
+                    i += 1;
+                } else {
+                    i += next_char_len(rest);
                 }
-                i += 1;
                 continue;
             }
 
@@ -751,8 +753,10 @@ fn scan_delimiter_rules(
                 }
                 if bytes[i] == b'"' {
                     in_double_quote = false;
+                    i += 1;
+                } else {
+                    i += next_char_len(rest);
                 }
-                i += 1;
                 continue;
             }
 
@@ -763,8 +767,10 @@ fn scan_delimiter_rules(
                 }
                 if bytes[i] == b'\'' {
                     in_single_quote = false;
+                    i += 1;
+                } else {
+                    i += next_char_len(rest);
                 }
-                i += 1;
                 continue;
             }
 
