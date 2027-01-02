@@ -357,12 +357,15 @@ pub fn encode_u8_string(text: &str) -> Vec<u8> {
 }
 
 pub fn encode_fold_regions(regions: &[FoldRegion]) -> Vec<u8> {
-    let mut w = Writer::with_capacity(4 + regions.len() * 9);
+    let mut w = Writer::with_capacity(4 + regions.len() * 21);
     w.write_u32(regions.len() as u32);
     for r in regions {
         w.write_u32(r.start_line);
         w.write_u32(r.end_line);
         w.write_bool_u8(r.collapsed);
+        w.write_u32(r.start_column.unwrap_or(FOLD_COLUMN_UNSET));
+        w.write_u32(r.end_column.unwrap_or(FOLD_COLUMN_UNSET));
+        w.write_utf8(r.collapsed_text.as_deref().unwrap_or(""));
     }
     w.into_bytes()
 }

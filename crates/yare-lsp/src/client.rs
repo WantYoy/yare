@@ -172,7 +172,13 @@ impl LspClient {
                     },
                     "foldingRange": {
                         "dynamicRegistration": false,
-                        "lineFoldingOnly": true
+                        "lineFoldingOnly": true,
+                        "foldingRangeKind": {
+                            "valueSet": ["comment", "imports", "region"]
+                        },
+                        "foldingRange": {
+                            "collapsedText": true
+                        }
                     },
                     "semanticTokens": {
                         "dynamicRegistration": false,

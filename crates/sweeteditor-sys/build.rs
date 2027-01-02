@@ -28,6 +28,22 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        sweeteditor_dir
+            .join("include/sweeteditor/decoration.h")
+            .display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        sweeteditor_dir
+            .join("include/sweeteditor/protocol_codec.h")
+            .display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        sweeteditor_dir.join("src/decoration.cpp").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         sweeteditor_dir.join("src/layout.cpp").display()
     );
     println!(
@@ -43,8 +59,8 @@ fn main() {
             .display()
     );
 
-    // Stage SweetEditor's CMake/include/src tree into OUT_DIR so we can apply yare's
-    // VS Code-compatible folding behavior without dirtying the upstream git submodule.
+    // Stage SweetEditor's CMake/include/src tree into OUT_DIR so we can quote upstream
+    // third-party include paths for Windows workspaces with spaces without dirtying the submodule.
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let staged_dir = out_dir.join("sweeteditor-src");
     stage_sweeteditor_sources(&sweeteditor_dir, &staged_dir);
@@ -133,57 +149,6 @@ fn stage_sweeteditor_sources(upstream: &Path, staged: &Path) {
         "failed to rewrite 3dparty path in SweetEditorThirdParty.cmake"
     );
     write_bytes_if_changed(&third_party_cmake, patched_3p.as_bytes());
-
-    // Disable SweetEditor's `FoldTailProjection` so collapsed folds follow VS Code & LSP
-    // `textDocument/foldingRange` semantics (`{ ...` followed by `}` on the next line) instead
-    // of projecting the last folded body line inline after `...`.
-    let layout_cpp = staged.join("src/layout.cpp");
-    let raw_layout = fs::read_to_string(&layout_cpp).expect("read src/layout.cpp");
-    let patched_layout = disable_fold_tail_projection(&raw_layout);
-    write_bytes_if_changed(&layout_cpp, patched_layout.as_bytes());
-}
-
-fn disable_fold_tail_projection(src: &str) -> String {
-    let normalized = src.replace("\r\n", "\n");
-    let target = "\
-  bool TextLayout::buildFoldTailProjection(const FoldRegion& region, FoldTailProjection& out_projection) {
-    if (m_document_ == nullptr) {
-      return false;
-    }
-    const auto& lines = m_document_->getLogicalLines();
-    if (!region.collapsed || region.end_line <= region.start_line || region.start_line >= lines.size()
-        || region.end_line >= lines.size()) {
-      return false;
-    }
-
-    const U16String& line_text = m_document_->getLineU16TextRef(region.end_line);
-    size_t trim_pos = 0;
-    while (trim_pos < line_text.size() && (line_text[trim_pos] == u' ' || line_text[trim_pos] == u'\\t')) {
-      ++trim_pos;
-    }
-    if (trim_pos >= line_text.size()) {
-      return false;
-    }
-
-    out_projection.owner_line = region.start_line;
-    out_projection.source_line = region.end_line;
-    out_projection.visible_start = trim_pos;
-    out_projection.visible_end = line_text.size();
-    return true;
-  }";
-
-    let replacement = "\
-  bool TextLayout::buildFoldTailProjection(const FoldRegion& region, FoldTailProjection& out_projection) {
-    (void)region;
-    (void)out_projection;
-    return false;
-  }";
-
-    assert!(
-        normalized.contains(target),
-        "SweetEditor layout.cpp buildFoldTailProjection signature changed; please update patch in crates/sweeteditor-sys/build.rs"
-    );
-    normalized.replacen(target, replacement, 1)
 }
 
 fn sync_dir_recursive(src: &Path, dst: &Path) {

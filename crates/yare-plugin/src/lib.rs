@@ -88,6 +88,102 @@ pub struct SnippetContribution {
     pub path: PathBuf,
 }
 
+/// Declarative fold-display rule contributed by an external `.yare` plugin (`[[folding]]`).
+///
+/// Allows external language plugins to customize how collapsed regions render (for example,
+/// turning a Java `import` block into `import …` instead of `import java.lang.String; …`)
+/// without hardcoding any language rules into the yare kernel.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FoldDisplayRule {
+    /// Optional language IDs this rule targets. When empty, applies to all languages declared
+    /// by the contributing plugin.
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Optional LSP `FoldingRange.kind` filter (e.g. `"imports"`, `"comment"`, `"region"`).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Optional literal prefix matched after leading indentation on the fold's first line
+    /// (e.g. `"import"`, `"use"`, `"/*"`). Keeps `[0, indent + prefix)` visible with syntax
+    /// highlighting when `replace_line` is false.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// When true, hides the first line's non-indent text (`start_column = leading_indent`)
+    /// so `collapsed_text` replaces the folded line body cleanly.
+    #[serde(default)]
+    pub replace_line: bool,
+    /// Optional custom placeholder text rendered inside the fold pill when collapsed
+    /// (e.g. `"..."`, `"import ..."`, `"… */"`). `None` uses the default ellipsis.
+    #[serde(default)]
+    pub collapsed_text: Option<String>,
+}
+
+impl FoldDisplayRule {
+    /// Evaluates this rule against an optional LSP `kind` and the fold header's source line.
+    /// Returns `Some((start_column_utf16, collapsed_text))` when matched.
+    pub fn match_line(
+        &self,
+        kind: Option<&str>,
+        start_line_text: &str,
+    ) -> Option<(Option<u32>, Option<String>)> {
+        if let Some(expected_kind) = self
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actual = kind.map(str::trim)?;
+            if !actual.eq_ignore_ascii_case(expected_kind) {
+                return None;
+            }
+        }
+
+        let indent_bytes = start_line_text
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let indent_utf16 = start_line_text[..indent_bytes].encode_utf16().count() as u32;
+        let trimmed = &start_line_text[indent_bytes..];
+
+        let start_column = if let Some(prefix) = self.prefix.as_deref().filter(|s| !s.is_empty()) {
+            if !trimmed.starts_with(prefix) {
+                return None;
+            }
+            if prefix
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                && trimmed[prefix.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            if self.replace_line {
+                Some(indent_utf16)
+            } else {
+                Some(indent_utf16 + prefix.encode_utf16().count() as u32)
+            }
+        } else if self.replace_line {
+            Some(indent_utf16)
+        } else {
+            None
+        };
+
+        let collapsed_text = self
+            .collapsed_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        if start_column.is_none() && collapsed_text.is_none() {
+            return None;
+        }
+        Some((start_column, collapsed_text))
+    }
+}
+
 /// External extension manifest loaded either from an unpacked VS Code `.vsix`
 /// (`<plugins_dir>/<publisher.name>/package.json`) or a native `.yare` / `plugin.toml` extension.
 ///
@@ -116,6 +212,8 @@ pub struct PluginManifest {
     pub languages: Vec<PluginLanguage>,
     #[serde(default)]
     pub lsp: Option<PluginLspConfig>,
+    #[serde(default)]
+    pub folding: Vec<FoldDisplayRule>,
     #[serde(skip)]
     pub grammars: Vec<GrammarContribution>,
     #[serde(skip)]
@@ -669,6 +767,46 @@ impl PluginRegistry {
         out
     }
 
+    /// Returns all declarative fold-display rules contributed by enabled external plugins
+    /// targeting `language_id`.
+    pub fn folding_rules_for_language(&self, language_id: &str) -> Vec<FoldDisplayRule> {
+        let mut out = Vec::new();
+        for plugin in &self.plugins {
+            if !plugin.enabled || plugin.manifest.folding.is_empty() {
+                continue;
+            }
+            let plugin_targets_lang = plugin
+                .manifest
+                .languages
+                .iter()
+                .any(|l| l.id.eq_ignore_ascii_case(language_id))
+                || plugin.manifest.lsp.as_ref().is_some_and(|l| {
+                    l.languages
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(language_id))
+                })
+                || plugin.manifest.grammars.iter().any(|g| {
+                    g.language
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(language_id))
+                });
+
+            for rule in &plugin.manifest.folding {
+                let matches_lang = if rule.languages.is_empty() {
+                    plugin_targets_lang
+                } else {
+                    rule.languages
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(language_id))
+                };
+                if matches_lang {
+                    out.push(rule.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Resolves the enabled LSP plugin (if any) matching a file path's filename, extension,
     /// or cross-plugin language ID (including VS Code `.vsix` `onLanguage:<id>` activation events
     /// and companion `yare-lsp.toml` language bindings).
@@ -1180,6 +1318,87 @@ extensions = ["rs"]
         assert_eq!(resolved.plugin_id, "rust-lang.rust-analyzer");
         assert_eq!(resolved.language_id, "rust");
         assert_eq!(resolved.command, "rust-analyzer");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn loads_and_matches_external_yare_folding_display_rules() {
+        let tmp = std::env::temp_dir().join(format!("yare-fold-rule-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut yare_zip = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut yare_zip);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("plugin.toml", opts).unwrap();
+            zw.write_all(
+                r#"
+id = "yare.demo-java"
+name = "Java Demo"
+version = "1.0.0"
+
+[[languages]]
+id = "java"
+extensions = ["java"]
+
+[[folding]]
+kind = "imports"
+prefix = "import"
+
+[[folding]]
+kind = "comment"
+prefix = "/*"
+collapsed_text = "… */"
+"#
+                .as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        install_yare_bytes(&tmp, yare_zip.get_ref()).unwrap();
+
+        let reg = PluginRegistry::discover(Some(&tmp), &[], &HashSet::new());
+        let rules = reg.folding_rules_for_language("java");
+        assert_eq!(rules.len(), 2);
+
+        // Matches Java import line, preserving `"import"` (cols 0..6) with word-boundary safety
+        assert_eq!(
+            rules[0].match_line(Some("imports"), "import java.lang.String;"),
+            Some((Some(6), None))
+        );
+        assert_eq!(
+            rules[0].match_line(Some("imports"), "  import java.util.List;"),
+            Some((Some(8), None))
+        );
+        assert_eq!(
+            rules[0].match_line(Some("imports"), "important_helper();"),
+            None
+        );
+        assert_eq!(
+            rules[0].match_line(Some("region"), "import java.lang.String;"),
+            None
+        );
+
+        // Matches indented block comment with custom collapsed text
+        assert_eq!(
+            rules[1].match_line(Some("comment"), "    /* Copyright 2026"),
+            Some((Some(6), Some("… */".to_string())))
+        );
+
+        // Replace-line mode sets start_column to leading indent so collapsed_text replaces the line
+        let replace_rule = FoldDisplayRule {
+            languages: vec!["java".into()],
+            kind: Some("imports".into()),
+            prefix: Some("import".into()),
+            replace_line: true,
+            collapsed_text: Some("import ...".into()),
+        };
+        assert_eq!(
+            replace_rule.match_line(Some("imports"), "  import java.lang.String;"),
+            Some((Some(2), Some("import ...".to_string())))
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

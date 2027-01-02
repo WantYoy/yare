@@ -120,4 +120,174 @@ mod tests {
         let g_res = editor.handle_gesture_event(&gesture, &mut measurer).unwrap();
         assert!(g_res.handled);
     }
+
+    #[test]
+    fn custom_fold_display_supports_prefix_truncation_placeholder_and_optional_tail_projection() {
+        let mut measurer = FixedMonospaceMeasurer::default();
+        let mut editor = Editor::new(&EditorOptions::default(), &mut measurer);
+        let src = "import java.lang.String;\nimport java.util.List;\nclass App {\n    void run() {}\n}\n";
+        let doc = Document::from_utf8(src);
+        editor.set_document(doc, &mut measurer).unwrap();
+        editor.set_viewport(800, 600, &mut measurer).unwrap();
+        editor.set_tab_size(4, &mut measurer).unwrap();
+        editor
+            .register_batch_text_styles(&[
+                (
+                    1,
+                    TextStyle {
+                        color: 0xFFC678DD_u32 as i32,
+                        background_color: 0,
+                        font_style: FONT_STYLE_BOLD,
+                    },
+                ),
+                (
+                    2,
+                    TextStyle {
+                        color: 0xFF98C379_u32 as i32,
+                        background_color: 0,
+                        font_style: FONT_STYLE_NORMAL,
+                    },
+                ),
+            ])
+            .unwrap();
+        editor
+            .set_batch_line_spans(
+                SpanLayer::Syntax,
+                &[(
+                    0,
+                    vec![
+                        StyleSpan {
+                            column: 0,
+                            length: 6,
+                            style_id: 1,
+                        },
+                        StyleSpan {
+                            column: 7,
+                            length: 16,
+                            style_id: 2,
+                        },
+                    ],
+                )],
+            )
+            .unwrap();
+
+        // 1. Prefix truncation (`import` kept with keyword highlight + default ellipsis)
+        //    and optional tail projection on class block (`class App { ... }`).
+        editor
+            .set_fold_regions(&[
+                FoldRegion::new(0, 1)
+                    .with_start_column(6)
+                    .with_collapsed(true),
+                FoldRegion::new(2, 4)
+                    .with_end_column(0)
+                    .with_collapsed_text("...")
+                    .with_collapsed(true),
+            ])
+            .unwrap();
+
+        assert!(editor.is_line_visible(0));
+        assert!(!editor.is_line_visible(1));
+        assert!(editor.is_line_visible(2));
+        assert!(!editor.is_line_visible(3));
+        assert!(!editor.is_line_visible(4));
+
+        let model = editor.build_render_model(&mut measurer).unwrap();
+        let line0 = model
+            .lines
+            .iter()
+            .find(|l| l.logical_line == 0)
+            .expect("line 0 should render");
+        let line0_source_text: String = line0
+            .runs
+            .iter()
+            .filter(|r| r.run_type != VisualRunType::FoldPlaceholder)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(
+            line0_source_text, "import",
+            "collapsed import line should only keep `import` prefix, got runs={:?}",
+            line0.runs
+        );
+        assert!(
+            line0
+                .runs
+                .iter()
+                .any(|r| r.text == "import" && r.style.color == 0xFFC678DD_u32 as i32),
+            "truncated prefix must preserve syntax highlight color"
+        );
+        let placeholder0 = line0
+            .runs
+            .iter()
+            .find(|r| r.run_type == VisualRunType::FoldPlaceholder)
+            .expect("line 0 fold placeholder");
+        assert!(placeholder0.text.contains('…'));
+
+        // Caret placed inside the hidden suffix or hidden line clamps to visible prefix col 6
+        editor.goto_position(0, 18, &mut measurer).unwrap();
+        assert_eq!(editor.cursor_position(), TextPosition { line: 0, column: 6 });
+        editor.goto_position(1, 5, &mut measurer).unwrap();
+        assert_eq!(editor.cursor_position(), TextPosition { line: 0, column: 6 });
+
+        // Class block with `end_column = Some(0)` and `collapsed_text = "..."` projects `}` inline
+        let line2 = model
+            .lines
+            .iter()
+            .find(|l| l.logical_line == 2)
+            .expect("line 2 should render");
+        let placeholder2 = line2
+            .runs
+            .iter()
+            .find(|r| r.run_type == VisualRunType::FoldPlaceholder)
+            .expect("line 2 fold placeholder");
+        assert_eq!(placeholder2.text, "...");
+        let line2_source_text: String = line2
+            .runs
+            .iter()
+            .filter(|r| r.run_type != VisualRunType::FoldPlaceholder)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(line2_source_text, "class App {}");
+
+        // 2. Full-line replacement (`start_column = Some(0)` + `collapsed_text = "import ..."`)
+        editor
+            .set_fold_regions(&[FoldRegion::new(0, 1)
+                .with_start_column(0)
+                .with_collapsed_text("import ...")
+                .with_collapsed(true)])
+            .unwrap();
+        let model2 = editor.build_render_model(&mut measurer).unwrap();
+        let line0_replaced = model2
+            .lines
+            .iter()
+            .find(|l| l.logical_line == 0)
+            .expect("line 0 should render");
+        let non_placeholder_text: String = line0_replaced
+            .runs
+            .iter()
+            .filter(|r| r.run_type != VisualRunType::FoldPlaceholder)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert!(
+            non_placeholder_text.is_empty(),
+            "start_column=0 should hide all original text on start_line, got {non_placeholder_text:?}"
+        );
+        let replaced_pill = line0_replaced
+            .runs
+            .iter()
+            .find(|r| r.run_type == VisualRunType::FoldPlaceholder)
+            .expect("custom import placeholder");
+        assert_eq!(replaced_pill.text, "import ...");
+
+        // Clicking the custom placeholder unfolds back to show both import lines
+        let click_x = replaced_pill.x + replaced_pill.width * 0.5;
+        let click_y = replaced_pill.y - 4.0;
+        let down = GestureEvent::mouse(GestureEventType::MouseDown, click_x, click_y, MODIFIER_NONE);
+        let up = GestureEvent::mouse(GestureEventType::MouseUp, click_x, click_y, MODIFIER_NONE);
+        let _ = editor.handle_gesture_event(&down, &mut measurer).unwrap();
+        let _ = editor.handle_gesture_event(&up, &mut measurer).unwrap();
+        assert!(
+            editor.is_line_visible(1),
+            "clicking custom fold placeholder should unfold line 1"
+        );
+    }
 }

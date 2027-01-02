@@ -12,13 +12,14 @@ use sweeteditor::{
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use yare_lsp::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspEvent, LspSeverity, LspTextEdit, LspTransport,
-    path_to_uri, uri_to_path,
+    LspClient, LspCompletionItem, LspDiagnostic, LspEvent, LspFoldingRange, LspSeverity,
+    LspTextEdit, LspTransport, path_to_uri, uri_to_path,
 };
 use yare_plugin::{
-    GrammarEngine, LoadedSnippet, OpenVsxExtension, PluginRegistry, ResolvedLspPlugin,
-    download_vsix, fetch_openvsx_details, install_extension_file, install_vsix_bytes,
-    remove_plugin_at, save_extension_lsp_config, save_plugin_manifest, search_openvsx,
+    FoldDisplayRule, GrammarEngine, LoadedSnippet, OpenVsxExtension, PluginRegistry,
+    ResolvedLspPlugin, download_vsix, fetch_openvsx_details, install_extension_file,
+    install_vsix_bytes, remove_plugin_at, save_extension_lsp_config, save_plugin_manifest,
+    search_openvsx,
 };
 use yare_remote::{
     ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
@@ -890,13 +891,7 @@ impl YareApp {
 
         let doc = Document::from_utf8(&content);
         let _ = editor.set_document(doc, &mut measurer);
-        let structure = analyze_structure(&content, usize::from(self.config.editor.tab_size));
-        if !structure.fold_regions.is_empty() {
-            let _ = editor.set_fold_regions(&structure.fold_regions);
-        }
-        if !structure.indent_guides.is_empty() {
-            let _ = editor.set_indent_guides(&structure.indent_guides);
-        }
+        let mut structure = analyze_structure(&content, usize::from(self.config.editor.tab_size));
 
         let path = source.display_path();
         let title = match &source {
@@ -912,6 +907,20 @@ impl YareApp {
         };
         apply_language_config_to_editor(&mut editor, resolved_lang.as_ref());
         let language_id = resolved_lang.as_ref().map(|l| l.id.clone());
+        if let Some(lang_id) = language_id.as_deref() {
+            let fold_rules = self.plugins.folding_rules_for_language(lang_id);
+            apply_fold_display_rules(
+                &mut structure.fold_regions,
+                editor.document(),
+                &fold_rules,
+            );
+        }
+        if !structure.fold_regions.is_empty() {
+            let _ = editor.set_fold_regions(&structure.fold_regions);
+        }
+        if !structure.indent_guides.is_empty() {
+            let _ = editor.set_indent_guides(&structure.indent_guides);
+        }
         let language_name = resolved_lang
             .as_ref()
             .map(|l| l.display_name.clone())
@@ -1348,14 +1357,16 @@ impl YareApp {
                             && (tab.lsp_uri.as_deref() == Some(uri.as_str())
                                 || paths_equivalent(&tab.path, &path, is_remote))
                         {
-                            let regions: Vec<FoldRegion> = ranges
-                                .iter()
-                                .map(|r| FoldRegion {
-                                    start_line: r.start_line,
-                                    end_line: r.end_line,
-                                    collapsed: false,
-                                })
-                                .collect();
+                            let rules = tab
+                                .language_id
+                                .as_deref()
+                                .map(|lang| self.plugins.folding_rules_for_language(lang))
+                                .unwrap_or_default();
+                            let regions = resolve_lsp_fold_regions(
+                                &ranges,
+                                tab.editor.document(),
+                                &rules,
+                            );
                             let _ = tab.editor.set_fold_regions(&regions);
                             tab.lsp_folding_active = true;
                             tab.render_model = None;
@@ -1918,7 +1929,12 @@ impl YareApp {
 
             let tab = &mut self.tabs[i];
             if !tab.lsp_folding_active {
-                let _ = tab.editor.set_fold_regions(&structure.fold_regions);
+                let mut regions = structure.fold_regions;
+                if let Some(lang_id) = tab.language_id.as_deref() {
+                    let fold_rules = self.plugins.folding_rules_for_language(lang_id);
+                    apply_fold_display_rules(&mut regions, tab.editor.document(), &fold_rules);
+                }
+                let _ = tab.editor.set_fold_regions(&regions);
             }
             tab.render_model = None;
         }
@@ -5204,6 +5220,82 @@ fn strip_vscode_snippet_placeholders(body: &str) -> String {
     out
 }
 
+fn apply_fold_display_rules(
+    regions: &mut [FoldRegion],
+    doc: Option<&Document>,
+    rules: &[FoldDisplayRule],
+) {
+    if rules.is_empty() {
+        return;
+    }
+    let Some(doc_ref) = doc else {
+        return;
+    };
+    let line_count = doc_ref.line_count();
+    for region in regions {
+        if (region.start_line as usize) >= line_count {
+            continue;
+        }
+        let start_line_text = doc_ref.line_utf8(region.start_line as usize);
+        for rule in rules {
+            if let Some((rule_col, rule_text)) = rule.match_line(None, &start_line_text) {
+                if region.start_column.is_none() {
+                    region.start_column = rule_col;
+                }
+                if region.collapsed_text.is_none() {
+                    region.collapsed_text = rule_text;
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn resolve_lsp_fold_regions(
+    ranges: &[LspFoldingRange],
+    doc: Option<&Document>,
+    rules: &[FoldDisplayRule],
+) -> Vec<FoldRegion> {
+    let line_count = doc.map(Document::line_count).unwrap_or(0);
+    ranges
+        .iter()
+        .map(|r| {
+            let mut region = FoldRegion::new(r.start_line, r.end_line);
+            region.collapsed_text = r.collapsed_text.clone();
+            if let Some(sc) = r.start_character
+                && (sc > 0 || region.collapsed_text.is_some())
+            {
+                region.start_column = Some(sc);
+            }
+            if let Some(ec) = r.end_character {
+                region.end_column = Some(ec);
+            }
+
+            if !rules.is_empty()
+                && (region.start_column.is_none() || region.collapsed_text.is_none())
+                && (r.start_line as usize) < line_count
+                && let Some(doc_ref) = doc
+            {
+                let start_line_text = doc_ref.line_utf8(r.start_line as usize);
+                for rule in rules {
+                    if let Some((rule_col, rule_text)) =
+                        rule.match_line(r.kind.as_deref(), &start_line_text)
+                    {
+                        if region.start_column.is_none() {
+                            region.start_column = rule_col;
+                        }
+                        if region.collapsed_text.is_none() {
+                            region.collapsed_text = rule_text;
+                        }
+                        break;
+                    }
+                }
+            }
+            region
+        })
+        .collect()
+}
+
 fn spawn_lsp_document_enhancements(
     rt: &Runtime,
     client: Arc<LspClient>,
@@ -5434,5 +5526,61 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_lsp_fold_regions_combines_lsp317_and_external_plugin_rules() {
+        let doc = Document::from_utf8(
+            "import java.lang.String;\nimport java.util.List;\n/* license\n * MIT\n */\n",
+        );
+        let rules = vec![
+            FoldDisplayRule {
+                languages: vec!["java".into()],
+                kind: Some("imports".into()),
+                prefix: Some("import".into()),
+                replace_line: false,
+                collapsed_text: None,
+            },
+            FoldDisplayRule {
+                languages: vec!["java".into()],
+                kind: Some("comment".into()),
+                prefix: Some("/*".into()),
+                replace_line: false,
+                collapsed_text: Some("… */".into()),
+            },
+        ];
+
+        let ranges = vec![
+            // Server only returns `kind = "imports"` -> plugin rule truncates after `import`
+            LspFoldingRange {
+                start_line: 0,
+                start_character: None,
+                end_line: 1,
+                end_character: None,
+                kind: Some("imports".into()),
+                collapsed_text: None,
+            },
+            // Server explicitly supplies LSP 3.17 `collapsedText` -> server value takes priority
+            LspFoldingRange {
+                start_line: 2,
+                start_character: Some(2),
+                end_line: 4,
+                end_character: None,
+                kind: Some("comment".into()),
+                collapsed_text: Some("license...".into()),
+            },
+        ];
+
+        let resolved = resolve_lsp_fold_regions(&ranges, Some(&doc), &rules);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].start_line, 0);
+        assert_eq!(resolved[0].end_line, 1);
+        assert_eq!(resolved[0].start_column, Some(6));
+        assert_eq!(resolved[0].collapsed_text, None);
+
+        assert_eq!(resolved[1].start_line, 2);
+        assert_eq!(resolved[1].end_line, 4);
+        assert_eq!(resolved[1].start_column, Some(2));
+        assert_eq!(resolved[1].collapsed_text.as_deref(), Some("license..."));
     }
 }

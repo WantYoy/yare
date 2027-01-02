@@ -45,11 +45,10 @@ pub fn analyze_structure(source: &str, tab_size: usize) -> StructureAnalysis {
             if vis_indent <= top_indent {
                 stack.pop();
                 if last_non_blank_seen > top_line && fold_regions.len() < MAX_FOLD_REGIONS {
-                    fold_regions.push(FoldRegion {
-                        start_line: top_line as u32,
-                        end_line: last_non_blank_seen as u32,
-                        collapsed: false,
-                    });
+                    fold_regions.push(FoldRegion::new(
+                        top_line as u32,
+                        last_non_blank_seen as u32,
+                    ));
                     if last_non_blank_seen > top_line + 1 {
                         guides.push(IndentGuide {
                             start: TextPosition {
@@ -74,11 +73,10 @@ pub fn analyze_structure(source: &str, tab_size: usize) -> StructureAnalysis {
 
     for (top_line, _, top_col) in stack {
         if last_non_blank_seen > top_line && fold_regions.len() < MAX_FOLD_REGIONS {
-            fold_regions.push(FoldRegion {
-                start_line: top_line as u32,
-                end_line: last_non_blank_seen as u32,
-                collapsed: false,
-            });
+            fold_regions.push(FoldRegion::new(
+                top_line as u32,
+                last_non_blank_seen as u32,
+            ));
             if last_non_blank_seen > top_line + 1 {
                 guides.push(IndentGuide {
                     start: TextPosition {

@@ -637,6 +637,7 @@ fn parse_vsix_manifest_from_dir(
         keywords,
         languages,
         lsp,
+        folding: Vec::new(),
         grammars,
         themes,
         snippets,

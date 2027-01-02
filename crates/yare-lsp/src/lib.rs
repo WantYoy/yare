@@ -233,7 +233,13 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": [
-                                        { "startLine": 0, "endLine": 4, "kind": "imports" },
+                                        {
+                                            "startLine": 0,
+                                            "startCharacter": 6,
+                                            "endLine": 4,
+                                            "kind": "imports",
+                                            "collapsedText": "..."
+                                        },
                                         { "startLine": 6, "endLine": 18 }
                                     ]
                                 }),
@@ -345,10 +351,15 @@ mod tests {
             .unwrap();
         assert_eq!(folds.len(), 2);
         assert_eq!(folds[0].start_line, 0);
+        assert_eq!(folds[0].start_character, Some(6));
         assert_eq!(folds[0].end_line, 4);
+        assert_eq!(folds[0].end_character, None);
         assert_eq!(folds[0].kind.as_deref(), Some("imports"));
+        assert_eq!(folds[0].collapsed_text.as_deref(), Some("..."));
         assert_eq!(folds[1].start_line, 6);
+        assert_eq!(folds[1].start_character, None);
         assert_eq!(folds[1].end_line, 18);
+        assert_eq!(folds[1].collapsed_text, None);
 
         // Plugin-provided semantic highlighting (`textDocument/semanticTokens/full`)
         assert!(client.supports_semantic_tokens());

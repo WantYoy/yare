@@ -9,8 +9,9 @@ use serde_json::Value;
 use crate::jsonc::parse_jsonc;
 use crate::vsix::load_language_configuration;
 use crate::{
-    GrammarContribution, GrammarEngine, PluginLanguage, PluginLspConfig, PluginManifest,
-    SnippetContribution, ThemeContribution, dir_size_bytes, find_doc_file, validate_manifest,
+    FoldDisplayRule, GrammarContribution, GrammarEngine, PluginLanguage, PluginLspConfig,
+    PluginManifest, SnippetContribution, ThemeContribution, dir_size_bytes, find_doc_file,
+    validate_manifest,
 };
 
 /// Unpacks a native `.yare` extension package (ZIP archive containing `plugin.toml` + assets)
@@ -302,6 +303,7 @@ pub fn load_yare_manifest(manifest_path: &Path) -> Result<PluginManifest> {
         keywords: parsed.keywords,
         languages,
         lsp,
+        folding: parsed.folding,
         grammars,
         themes,
         snippets,
@@ -352,6 +354,8 @@ struct RawYareManifest {
     snippets: Vec<RawYareSnippet>,
     #[serde(default)]
     lsp: Option<PluginLspConfig>,
+    #[serde(default)]
+    folding: Vec<FoldDisplayRule>,
 }
 
 fn default_version() -> String {

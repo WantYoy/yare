@@ -722,11 +722,59 @@ pub struct LayoutMetrics {
     pub gutter_visible: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Sentinel column value encoded on the wire when a `FoldRegion` has no column-level truncation/tail.
+pub const FOLD_COLUMN_UNSET: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FoldRegion {
     pub start_line: u32,
     pub end_line: u32,
     pub collapsed: bool,
+    /// Optional 0-based UTF-16 column on `start_line` where collapsed hiding begins.
+    /// Characters in `[0, start_column)` stay visible with full syntax highlighting;
+    /// `None` keeps the entire `start_line` visible before the placeholder.
+    pub start_column: Option<u32>,
+    /// Optional 0-based UTF-16 column on `end_line` where collapsed hiding ends.
+    /// When `Some(col)` and `col < end_line` length, non-whitespace content from `col` to the end
+    /// of `end_line` is projected inline after the fold placeholder; `None` disables tail projection.
+    pub end_column: Option<u32>,
+    /// Optional custom placeholder text displayed inside `VisualRunType::FoldPlaceholder` when
+    /// collapsed (e.g. `"import ..."`, `"{ ... }"`). `None` or empty falls back to default `"…"`.
+    pub collapsed_text: Option<String>,
+}
+
+impl FoldRegion {
+    pub fn new(start_line: u32, end_line: u32) -> Self {
+        Self {
+            start_line,
+            end_line,
+            collapsed: false,
+            start_column: None,
+            end_column: None,
+            collapsed_text: None,
+        }
+    }
+
+    pub fn with_collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
+        self
+    }
+
+    pub fn with_start_column(mut self, col: u32) -> Self {
+        self.start_column = Some(col);
+        self
+    }
+
+    pub fn with_end_column(mut self, col: u32) -> Self {
+        self.end_column = Some(col);
+        self
+    }
+
+    pub fn with_collapsed_text(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.collapsed_text = if text.is_empty() { None } else { Some(text) };
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

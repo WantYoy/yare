@@ -111,9 +111,15 @@ pub struct LspLocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspFoldingRange {
     pub start_line: u32,
+    /// Optional 0-based UTF-16 character offset on `start_line` where the folded range begins.
+    pub start_character: Option<u32>,
     pub end_line: u32,
+    /// Optional 0-based UTF-16 character offset on `end_line` where the folded range ends.
+    pub end_character: Option<u32>,
     /// Standard LSP kind: `"comment"`, `"imports"`, `"region"`, or plugin-defined.
     pub kind: Option<String>,
+    /// Optional LSP 3.17 collapsed placeholder text (e.g. `"import ..."` or `"{ ... }"`).
+    pub collapsed_text: Option<String>,
 }
 
 /// Legend advertised by an LSP server's `semanticTokensProvider`.
@@ -437,11 +443,21 @@ pub(crate) fn parse_folding_range(v: &Value) -> Option<LspFoldingRange> {
     if end_line <= start_line {
         return None;
     }
+    let start_character = v.get("startCharacter").and_then(Value::as_u64).map(|n| n as u32);
+    let end_character = v.get("endCharacter").and_then(Value::as_u64).map(|n| n as u32);
     let kind = v.get("kind").and_then(Value::as_str).map(String::from);
+    let collapsed_text = v
+        .get("collapsedText")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     Some(LspFoldingRange {
         start_line,
+        start_character,
         end_line,
+        end_character,
         kind,
+        collapsed_text,
     })
 }
 

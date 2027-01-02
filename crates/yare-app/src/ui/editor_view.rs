@@ -917,10 +917,13 @@ fn paint_render_model(
             let pos = origin + Vec2::new(run.x, top_y);
 
             if run.run_type == VisualRunType::FoldPlaceholder {
-                let pill_w = run.width.max(22.0);
+                let trimmed = run.text.trim();
+                let label = if trimmed.is_empty() { "…" } else { trimmed };
+                let margin = run.margin.max(2.0);
+                let pill_w = (run.width - margin * 2.0).max(16.0);
                 let pill_rect = Rect::from_min_size(
-                    Pos2::new(pos.x + 2.0, pos.y + 1.5),
-                    Vec2::new((pill_w - 4.0).max(16.0), (line_height - 3.0).max(12.0)),
+                    Pos2::new(pos.x + margin, pos.y + 1.5),
+                    Vec2::new(pill_w, (line_height - 3.0).max(12.0)),
                 );
                 text_painter.rect_filled(pill_rect, 3.0, theme::bg_elevated());
                 text_painter.rect_stroke(
@@ -932,7 +935,7 @@ fn paint_render_model(
                 text_painter.text(
                     pill_rect.center(),
                     Align2::CENTER_CENTER,
-                    "…",
+                    label,
                     font_id.clone(),
                     theme::text_secondary(),
                 );

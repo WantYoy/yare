@@ -819,6 +819,7 @@ fn show_custom_plugin_form(
                                 install_command: None,
                                 install_hint: None,
                             }),
+                            folding: Vec::new(),
                             grammars: Vec::new(),
                             themes: Vec::new(),
                             snippets: Vec::new(),
