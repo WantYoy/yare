@@ -178,15 +178,15 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Prefix truncation (`import` kept with keyword highlight + default ellipsis)
-        //    and optional tail projection on class block (`class App { ... }`).
+        // 1. Prefix truncation with tail hidden (`import` kept with keyword highlight + default ellipsis)
+        //    and default tail projection on class block (`end_column = None` projects `}` inline).
         editor
             .set_fold_regions(&[
                 FoldRegion::new(0, 1)
                     .with_start_column(6)
+                    .with_tail_hidden()
                     .with_collapsed(true),
                 FoldRegion::new(2, 4)
-                    .with_end_column(0)
                     .with_collapsed_text("...")
                     .with_collapsed(true),
             ])
@@ -235,7 +235,7 @@ mod tests {
         editor.goto_position(1, 5, &mut measurer).unwrap();
         assert_eq!(editor.cursor_position(), TextPosition { line: 0, column: 6 });
 
-        // Class block with `end_column = Some(0)` and `collapsed_text = "..."` projects `}` inline
+        // Class block with default `end_column = None` (`-1`) and `collapsed_text = "..."` projects `}` inline
         let line2 = model
             .lines
             .iter()
@@ -255,10 +255,11 @@ mod tests {
             .collect();
         assert_eq!(line2_source_text, "class App {}");
 
-        // 2. Full-line replacement (`start_column = Some(0)` + `collapsed_text = "import ..."`)
+        // 2. Full-line replacement (`start_column = Some(0)` + `with_tail_hidden()` + `collapsed_text = "import ..."`)
         editor
             .set_fold_regions(&[FoldRegion::new(0, 1)
                 .with_start_column(0)
+                .with_tail_hidden()
                 .with_collapsed_text("import ...")
                 .with_collapsed(true)])
             .unwrap();

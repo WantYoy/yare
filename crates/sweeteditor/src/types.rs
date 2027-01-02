@@ -793,8 +793,13 @@ pub struct LayoutMetrics {
     pub gutter_visible: bool,
 }
 
-/// Sentinel column value encoded on the wire when a `FoldRegion` has no column-level truncation/tail.
-pub const FOLD_COLUMN_UNSET: u32 = u32::MAX;
+/// Sentinel column value encoded on the wire meaning "unset / use default folding display":
+/// - On `start_column`: keep the entire `start_line` visible before the placeholder.
+/// - On `end_column`: preserve the default tail projection (project trimmed `end_line` from column 0).
+pub const FOLD_COLUMN_UNSET: i32 = -1;
+
+/// Sentinel `end_column` value that explicitly suppresses `end_line` tail projection.
+pub const FOLD_TAIL_HIDDEN: i32 = i32::MAX;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FoldRegion {
@@ -806,8 +811,10 @@ pub struct FoldRegion {
     /// `None` keeps the entire `start_line` visible before the placeholder.
     pub start_column: Option<u32>,
     /// Optional 0-based UTF-16 column on `end_line` where collapsed hiding ends.
-    /// When `Some(col)` and `col < end_line` length, non-whitespace content from `col` to the end
-    /// of `end_line` is projected inline after the fold placeholder; `None` disables tail projection.
+    /// - `None` (wire `-1`): preserves SweetEditor's default tail projection (trimmed `end_line` from col 0).
+    /// - `Some(col)` with `col < end_line` length: projects non-whitespace content from `col` onward.
+    /// - `Some(col)` with `col >= end_line` length (e.g. [`FOLD_TAIL_HIDDEN`] via [`Self::with_tail_hidden`]):
+    ///   suppresses tail projection completely.
     pub end_column: Option<u32>,
     /// Optional custom placeholder text displayed inside `VisualRunType::FoldPlaceholder` when
     /// collapsed (e.g. `"import ..."`, `"{ ... }"`). `None` or empty falls back to default `"…"`.
@@ -838,6 +845,11 @@ impl FoldRegion {
 
     pub fn with_end_column(mut self, col: u32) -> Self {
         self.end_column = Some(col);
+        self
+    }
+
+    pub fn with_tail_hidden(mut self) -> Self {
+        self.end_column = Some(FOLD_TAIL_HIDDEN as u32);
         self
     }
 

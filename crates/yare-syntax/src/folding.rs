@@ -298,7 +298,7 @@ pub fn analyze_structure_with_rules(
         .into_values()
         .take(MAX_FOLD_REGIONS)
         .map(|det| {
-            let mut region = FoldRegion::new(det.start_line, det.end_line);
+            let mut region = FoldRegion::new(det.start_line, det.end_line).with_tail_hidden();
             if let Some(start_line_text) = lines.get(det.start_line as usize) {
                 if let Some(owner_idx) = det.owner_rule
                     && let Some(owner) = rules.get(owner_idx)

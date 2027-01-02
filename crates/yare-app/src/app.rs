@@ -8775,7 +8775,7 @@ fn resolve_lsp_fold_regions(
     ranges
         .iter()
         .map(|r| {
-            let mut region = FoldRegion::new(r.start_line, r.end_line);
+            let mut region = FoldRegion::new(r.start_line, r.end_line).with_tail_hidden();
             region.collapsed_text = r.collapsed_text.clone();
             if let Some(sc) = r.start_character
                 && (sc > 0 || region.collapsed_text.is_some())
@@ -9586,11 +9586,19 @@ mod tests {
         assert_eq!(resolved[0].start_line, 0);
         assert_eq!(resolved[0].end_line, 1);
         assert_eq!(resolved[0].start_column, Some(6));
+        assert_eq!(
+            resolved[0].end_column,
+            Some(sweeteditor::FOLD_TAIL_HIDDEN as u32)
+        );
         assert_eq!(resolved[0].collapsed_text, None);
 
         assert_eq!(resolved[1].start_line, 2);
         assert_eq!(resolved[1].end_line, 4);
         assert_eq!(resolved[1].start_column, Some(2));
+        assert_eq!(
+            resolved[1].end_column,
+            Some(sweeteditor::FOLD_TAIL_HIDDEN as u32)
+        );
         assert_eq!(resolved[1].collapsed_text.as_deref(), Some("license..."));
     }
 

@@ -439,8 +439,16 @@ pub fn encode_fold_regions(regions: &[FoldRegion]) -> Vec<u8> {
         w.write_u32(r.start_line);
         w.write_u32(r.end_line);
         w.write_bool_u8(r.collapsed);
-        w.write_u32(r.start_column.unwrap_or(FOLD_COLUMN_UNSET));
-        w.write_u32(r.end_column.unwrap_or(FOLD_COLUMN_UNSET));
+        let start_col = r
+            .start_column
+            .map(|c| c.min(i32::MAX as u32) as i32)
+            .unwrap_or(FOLD_COLUMN_UNSET);
+        let end_col = r
+            .end_column
+            .map(|c| c.min(i32::MAX as u32) as i32)
+            .unwrap_or(FOLD_COLUMN_UNSET);
+        w.write_i32(start_col);
+        w.write_i32(end_col);
         w.write_utf8(r.collapsed_text.as_deref().unwrap_or(""));
     }
     w.into_bytes()
