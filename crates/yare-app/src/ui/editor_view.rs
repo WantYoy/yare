@@ -46,31 +46,28 @@ impl<'a> EguiTextMeasurer<'a> {
     }
 }
 
+fn measure_exact_text_width(ctx: &egui::Context, text: &str, font_id: FontId) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let mut job =
+        egui::text::LayoutJob::simple(text.to_string(), font_id, Color32::WHITE, f32::INFINITY);
+    job.break_on_newline = false;
+    job.round_output_to_gui = false;
+    ctx.fonts_mut(|fonts| fonts.layout_job(job).intrinsic_size().x)
+}
+
 impl TextMeasurer for EguiTextMeasurer<'_> {
     fn measure_text_width(&mut self, text: &str, _font_style: i32) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
-        let font_id = FontId::monospace(self.font_size);
-        self.ctx.fonts_mut(|fonts| {
-            fonts
-                .layout_no_wrap(text.to_string(), font_id, Color32::WHITE)
-                .size()
-                .x
-        })
+        measure_exact_text_width(self.ctx, text, FontId::monospace(self.font_size))
     }
 
     fn measure_inlay_hint_width(&mut self, text: &str) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
-        let font_id = FontId::monospace((self.font_size * 0.88).max(9.5));
-        self.ctx.fonts_mut(|fonts| {
-            fonts
-                .layout_no_wrap(text.to_string(), font_id, Color32::WHITE)
-                .size()
-                .x
-        })
+        measure_exact_text_width(
+            self.ctx,
+            text,
+            FontId::monospace((self.font_size * 0.88).max(9.5)),
+        )
     }
 
     fn font_metrics(&mut self) -> FontMetrics {
@@ -204,6 +201,7 @@ pub fn show_editor_view(
         tab.last_viewport = (vp_w, vp_h);
         let _ = tab.editor.set_viewport(vp_w, vp_h, &mut measurer);
         tab.render_model = None;
+        needs_rebuild = true;
     }
 
     if (request_focus
@@ -1116,14 +1114,40 @@ fn paint_render_model(
             );
         }
 
+        // Paint per-run text backgrounds before batched text galleys so glyphs always draw on top.
+        for run in &line.runs {
+            if run.text.is_empty()
+                || matches!(
+                    run.run_type,
+                    VisualRunType::CodeLens
+                        | VisualRunType::InlayHint
+                        | VisualRunType::FoldPlaceholder
+                )
+            {
+                continue;
+            }
+            if run.style.background_color != 0 {
+                let pos = origin + Vec2::new(run.x, run.y - ascent);
+                text_painter.rect_filled(
+                    Rect::from_min_size(pos, Vec2::new(run.width.max(1.0), line_height)),
+                    0.0,
+                    theme::argb_to_color32(run.style.background_color),
+                );
+            }
+        }
+
+        let mut text_batch: Option<TextRunBatch> = None;
+
         for run in &line.runs {
             if run.text.is_empty() {
+                flush_text_batch(&text_painter, ctx, origin, text_batch.take());
                 continue;
             }
             let top_y = run.y - ascent;
             let pos = origin + Vec2::new(run.x, top_y);
 
             if run.run_type == VisualRunType::CodeLens {
+                flush_text_batch(&text_painter, ctx, origin, text_batch.take());
                 let lens_font = FontId::proportional((font_size * 0.86).max(10.0));
                 let lens_color = if run.active {
                     theme::accent_blue()
@@ -1136,6 +1160,7 @@ fn paint_render_model(
             }
 
             if run.run_type == VisualRunType::InlayHint {
+                flush_text_batch(&text_painter, ctx, origin, text_batch.take());
                 if run.color_value != 0 {
                     let swatch_size = (line_height - 5.0).clamp(9.0, 14.0);
                     let sx = pos.x + ((run.width - swatch_size) * 0.5).max(1.0);
@@ -1175,6 +1200,7 @@ fn paint_render_model(
             }
 
             if run.run_type == VisualRunType::FoldPlaceholder {
+                flush_text_batch(&text_painter, ctx, origin, text_batch.take());
                 let trimmed = run.text.trim();
                 let label = if trimmed.is_empty() { "…" } else { trimmed };
                 let margin = run.margin.max(2.0);
@@ -1200,28 +1226,50 @@ fn paint_render_model(
                 continue;
             }
 
-            if run.style.background_color != 0 {
-                text_painter.rect_filled(
-                    Rect::from_min_size(pos, Vec2::new(run.width.max(1.0), line_height)),
-                    0.0,
-                    theme::argb_to_color32(run.style.background_color),
-                );
+            let color = resolve_visual_run_color(run);
+
+            // Tab runs carry SweetEditor's computed tab-stop width, so keep them standalone.
+            if run.run_type == VisualRunType::Tab {
+                flush_text_batch(&text_painter, ctx, origin, text_batch.take());
+                let standalone =
+                    TextRunBatch::new(ctx, origin, run.x, top_y, &run.text, &font_id, color, run.width);
+                flush_text_batch(&text_painter, ctx, origin, Some(standalone));
+                continue;
             }
 
-            let mut color = if run.style.color != 0 {
-                theme::argb_to_color32(run.style.color)
-            } else {
-                theme::text_primary()
-            };
-            if run.run_type == VisualRunType::PhantomText {
-                color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 128);
-            } else if run.run_type == VisualRunType::Whitespace || run.run_type == VisualRunType::Tab
+            let can_append = text_batch.as_ref().is_some_and(|b| {
+                (b.top_y - top_y).abs() <= 0.05 && (run.x - b.expected_end_x).abs() <= 0.05
+            });
+            if !can_append {
+                flush_text_batch(&text_painter, ctx, origin, text_batch.take());
+            }
+
+            match text_batch.as_mut() {
+                Some(batch) => batch.append(&run.text, &font_id, color, run.x + run.width),
+                None => {
+                    text_batch = Some(TextRunBatch::new(
+                        ctx, origin, run.x, top_y, &run.text, &font_id, color, run.width,
+                    ));
+                }
+            }
+        }
+
+        flush_text_batch(&text_painter, ctx, origin, text_batch.take());
+
+        // Paint run-level text overlays (link underlines & strikethroughs) above the batched text.
+        for run in &line.runs {
+            if run.text.is_empty()
+                || matches!(
+                    run.run_type,
+                    VisualRunType::CodeLens
+                        | VisualRunType::InlayHint
+                        | VisualRunType::FoldPlaceholder
+                )
             {
-                color = theme::text_muted();
+                continue;
             }
-
-            let galley = ctx.fonts_mut(|f| f.layout_no_wrap(run.text.clone(), font_id.clone(), color));
-            text_painter.galley(pos, galley, color);
+            let pos = origin + Vec2::new(run.x, run.y - ascent);
+            let color = resolve_visual_run_color(run);
 
             if run.run_type == VisualRunType::Link {
                 let uy = pos.y + ascent + 1.5;
@@ -1402,6 +1450,101 @@ fn paint_render_model(
     if show_real_h_scrollbar {
         paint_scrollbar(painter, origin, &model.horizontal_scrollbar, false, hover_pos);
     }
+}
+
+fn resolve_visual_run_color(run: &sweeteditor::VisualRun) -> Color32 {
+    let mut color = if run.style.color != 0 {
+        theme::argb_to_color32(run.style.color)
+    } else {
+        theme::text_primary()
+    };
+    if run.run_type == VisualRunType::PhantomText {
+        color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 128);
+    } else if run.run_type == VisualRunType::Whitespace || run.run_type == VisualRunType::Tab {
+        color = theme::text_muted();
+    }
+    color
+}
+
+/// Batches contiguous text runs on a `VisualLine` into a single `LayoutJob` anchored to an exact
+/// physical pixel boundary while forwarding the subpixel fractional offset via `leading_space`.
+///
+/// This prevents epaint's `galley_pos.round_to_pixels` and `SubpixelBin` phase resets from shifting
+/// glyphs when SweetEditor splits a run across selection, search, or document-highlight boundaries.
+struct TextRunBatch {
+    base_x: f32,
+    top_y: f32,
+    expected_end_x: f32,
+    job: egui::text::LayoutJob,
+}
+
+impl TextRunBatch {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ctx: &egui::Context,
+        origin: Pos2,
+        run_x: f32,
+        top_y: f32,
+        text: &str,
+        font_id: &FontId,
+        color: Color32,
+        width: f32,
+    ) -> Self {
+        let ppp = ctx.pixels_per_point();
+        let exact_x = origin.x + run_x;
+        let base_x = (exact_x * ppp).floor() / ppp;
+        let subpixel_lead = (exact_x - base_x).max(0.0);
+
+        let mut job = egui::text::LayoutJob {
+            wrap: egui::text::TextWrapping {
+                max_width: f32::INFINITY,
+                ..Default::default()
+            },
+            break_on_newline: false,
+            round_output_to_gui: false,
+            ..Default::default()
+        };
+        job.append(
+            text,
+            subpixel_lead,
+            egui::TextFormat::simple(font_id.clone(), color),
+        );
+        Self {
+            base_x,
+            top_y,
+            expected_end_x: run_x + width,
+            job,
+        }
+    }
+
+    fn append(&mut self, text: &str, font_id: &FontId, color: Color32, end_x: f32) {
+        // `LayoutJob::append` with `leading_space == 0.0` automatically merges adjacent runs that
+        // share the same `TextFormat` into a single section (keeping shaping/ligatures invariant)
+        // while letting differently colored runs share one continuous `cursor_x_px` subpixel stream.
+        self.job
+            .append(text, 0.0, egui::TextFormat::simple(font_id.clone(), color));
+        self.expected_end_x = end_x;
+    }
+}
+
+fn flush_text_batch(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    origin: Pos2,
+    batch: Option<TextRunBatch>,
+) {
+    let Some(batch) = batch else {
+        return;
+    };
+    if batch.job.is_empty() {
+        return;
+    }
+    let galley = ctx.fonts_mut(|f| f.layout_job(batch.job));
+    painter.galley(
+        Pos2::new(batch.base_x, origin.y + batch.top_y),
+        galley,
+        theme::text_primary(),
+    );
 }
 
 /// Ensures the active caret has comfortable vertical & horizontal breathing room when editing
@@ -2066,12 +2209,7 @@ pub fn hit_test_render_model(
                 let cw = if run.run_type == VisualRunType::Tab {
                     run.width
                 } else {
-                    ctx.fonts_mut(|f| {
-                        f.layout_no_wrap(ch.to_string(), font_id.clone(), Color32::WHITE)
-                            .size()
-                            .x
-                    })
-                    .max(1.0)
+                    measure_exact_text_width(ctx, &ch.to_string(), font_id.clone()).max(1.0)
                 };
                 if rel_x < acc_x + cw {
                     return Some((logical_line, col_u16 + acc_u16));
@@ -3433,5 +3571,232 @@ mod tests {
             sel_after_release,
             "moving mouse back after releasing outside editor canvas must not continue drag-selecting"
         );
+    }
+
+    #[test]
+    fn selection_run_splitting_produces_zero_glyph_vertex_shift_across_dpi_and_fg_override() {
+        let sample = "#if defined(TARGET_AMD64) || defined(TARGET_ARM64)\n\
+                      #include \"vxsort/do_vxsort.h\"\n\
+                      #define USE_VXSORT\n\
+                      #else\n";
+
+        for &ppp in &[1.0_f32, 1.25_f32, 1.5_f32] {
+            for &override_fg in &[0_i32, 0xFFFF_FFFF_u32 as i32] {
+                let ctx = egui::Context::default();
+                ctx.set_zoom_factor(ppp);
+                let focus_id = Id::unique(format!("test_zero_shift_{ppp}_{override_fg}"));
+                let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(680.0, 320.0));
+                // Warm up context so `pixels_per_point()` reflects `ppp` before `make_test_tab`.
+                let mut init_out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        ..Default::default()
+                    },
+                    |_| {},
+                );
+                init_out.textures_delta.clear();
+                assert!(
+                    (ctx.pixels_per_point() - ppp).abs() < 1e-4,
+                    "expected pixels_per_point={ppp}, got {}",
+                    ctx.pixels_per_point()
+                );
+                let mut tab = make_test_tab(&ctx, sample);
+
+                // Register realistic syntax styles matching `#include` + `"vxsort/do_vxsort.h"`
+                tab.editor
+                    .register_batch_text_styles(&[
+                        (
+                            1,
+                            sweeteditor::TextStyle {
+                                color: 0xFF56_9CD6_u32 as i32,
+                                background_color: 0,
+                                font_style: sweeteditor::FONT_STYLE_NORMAL,
+                            },
+                        ),
+                        (
+                            2,
+                            sweeteditor::TextStyle {
+                                color: 0xFFB5_CEA8_u32 as i32,
+                                background_color: 0,
+                                font_style: sweeteditor::FONT_STYLE_NORMAL,
+                            },
+                        ),
+                    ])
+                    .unwrap();
+                tab.editor
+                    .set_batch_line_spans(
+                        sweeteditor::SpanLayer::Syntax,
+                        &[(
+                            1,
+                            vec![
+                                sweeteditor::StyleSpan {
+                                    column: 0,
+                                    length: 8,
+                                    style_id: 1,
+                                },
+                                sweeteditor::StyleSpan {
+                                    column: 9,
+                                    length: 20,
+                                    style_id: 2,
+                                },
+                            ],
+                        )],
+                    )
+                    .unwrap();
+
+                let mut styles = theme::editor_range_effect_styles();
+                styles.selection.foreground_color = override_fg;
+                tab.editor.set_range_effect_styles(&styles).unwrap();
+                tab.render_model = None;
+
+                let mut find_bar = FindBarState::default();
+                let mut completion = CompletionPopupState::default();
+                let mut hover = HoverPopupState::default();
+
+                // Extract tessellated glyph vertices for every visible line from an editor frame.
+                    let capture_line_glyph_vertices =
+                    |tab: &mut EditorTab,
+                     find_bar: &mut FindBarState,
+                     completion: &mut CompletionPopupState,
+                     hover: &mut HoverPopupState,
+                     target_line: i32|
+                     -> Vec<([f32; 2], [f32; 2])> {
+                        let mut canvas_rect = Rect::NOTHING;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen_rect),
+                                ..Default::default()
+                            },
+                            |ui| {
+                                egui::CentralPanel::default().show(ui, |ui| {
+                                    let res = show_editor_view(
+                                        ui,
+                                        tab,
+                                        find_bar,
+                                        completion,
+                                        hover,
+                                        &[],
+                                        14.0,
+                                        false,
+                                        None,
+                                        focus_id,
+                                        false,
+                                    );
+                                    canvas_rect = res.canvas_rect;
+                                });
+                            },
+                        );
+                        out.textures_delta.clear();
+
+                        let model = tab.render_model.as_ref().expect("render model");
+                        let metrics = EguiTextMeasurer::new(&ctx, 14.0).font_metrics();
+                        let line = model
+                            .lines
+                            .iter()
+                            .find(|l| l.logical_line == target_line)
+                            .expect("target line visible");
+                        let line_top =
+                            canvas_rect.min.y + line.line_number_position.y - metrics.ascent;
+                        let line_bottom = line_top + metrics.line_height();
+                        let text_left = canvas_rect.min.x + model.split_x;
+
+                        let primitives = ctx.tessellate(out.shapes, ppp);
+                        let mut verts = Vec::new();
+                        for prim in primitives {
+                            if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                                for v in &mesh.vertices {
+                                    // Glyph quads carry non-zero font atlas UVs and lie inside the
+                                    // target line's text band to the right of the gutter split.
+                                    if (v.uv.x > 0.0 || v.uv.y > 0.0)
+                                        && v.pos.x >= text_left
+                                        && v.pos.y >= line_top - 2.0
+                                        && v.pos.y <= line_bottom + 2.0
+                                    {
+                                        verts.push(([v.pos.x, v.pos.y], [v.uv.x, v.uv.y]));
+                                    }
+                                }
+                            }
+                        }
+                        verts
+                    };
+
+                // Warm up viewport layout, then capture unselected glyph vertices on line 1.
+                let _ = capture_line_glyph_vertices(
+                    &mut tab,
+                    &mut find_bar,
+                    &mut completion,
+                    &mut hover,
+                    1,
+                );
+                let before = capture_line_glyph_vertices(
+                    &mut tab,
+                    &mut find_bar,
+                    &mut completion,
+                    &mut hover,
+                    1,
+                );
+                assert!(
+                    !before.is_empty(),
+                    "expected rendered glyph vertices on line 1 (ppp={ppp})"
+                );
+                let before_runs = tab
+                    .render_model
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .find(|l| l.logical_line == 1)
+                    .unwrap()
+                    .runs
+                    .len();
+
+                // Select `vxsort` inside `"vxsort/do_vxsort.h"` (cols 10..16), forcing SweetEditor
+                // to split the string literal VisualRun into 3 adjacent sub-runs.
+                let mut measurer = EguiTextMeasurer::new(&ctx, 14.0);
+                tab.editor.set_selection(1, 10, 1, 16, &mut measurer).unwrap();
+                assert_eq!(tab.editor.selected_text(), "vxsort");
+                tab.render_model = None;
+
+                let after = capture_line_glyph_vertices(
+                    &mut tab,
+                    &mut find_bar,
+                    &mut completion,
+                    &mut hover,
+                    1,
+                );
+                let after_runs = tab
+                    .render_model
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .find(|l| l.logical_line == 1)
+                    .unwrap()
+                    .runs
+                    .len();
+                assert!(
+                    after_runs > before_runs,
+                    "selection must split VisualRun to exercise the regression path: before={before_runs}, after={after_runs}"
+                );
+                assert_eq!(
+                    before.len(),
+                    after.len(),
+                    "glyph vertex count must match before/after selection (ppp={ppp}, fg={override_fg:#x})"
+                );
+
+                for (idx, ((b_pos, b_uv), (a_pos, a_uv))) in
+                    before.iter().zip(after.iter()).enumerate()
+                {
+                    assert!(
+                        (b_pos[0] - a_pos[0]).abs() < 1e-4 && (b_pos[1] - a_pos[1]).abs() < 1e-4,
+                        "glyph vertex {idx} shifted on selection (ppp={ppp}, fg={override_fg:#x}): before={b_pos:?}, after={a_pos:?}"
+                    );
+                    assert!(
+                        (b_uv[0] - a_uv[0]).abs() < 1e-5 && (b_uv[1] - a_uv[1]).abs() < 1e-5,
+                        "glyph vertex {idx} subpixel atlas UV changed on selection (ppp={ppp}, fg={override_fg:#x}): before={b_uv:?}, after={a_uv:?}"
+                    );
+                }
+            }
+        }
     }
 }
