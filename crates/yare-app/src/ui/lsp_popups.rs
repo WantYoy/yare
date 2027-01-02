@@ -2,11 +2,11 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, RichText, Sense, Stroke, Vec2,
     text::LayoutJob,
 };
-use yare_lsp::{LspCodeAction, LspParameterLabel};
+use yare_lsp::{LspCodeAction, LspParameterLabel, LspWorkspaceSymbol};
 
 use crate::state::{
-    CodeActionPopupState, ReferenceEntry, RenameModalState, SignatureHelpPopupState,
-    SymbolOutlineState,
+    CodeActionPopupState, LspScope, ReferenceEntry, RenameModalState, SignatureHelpPopupState,
+    SymbolOutlineState, WorkspaceSymbolState,
 };
 use crate::ui::problems_panel::ProblemJump;
 use crate::ui::theme;
@@ -563,4 +563,139 @@ fn symbol_kind_color(kind: u32) -> Color32 {
         2..=4 => theme::accent_green(),
         _ => theme::text_secondary(),
     }
+}
+
+pub enum WorkspaceSymbolAction {
+    QueryChanged,
+    Jump(LspWorkspaceSymbol),
+}
+
+/// Renders the `Ctrl+T` Go to Symbol in Workspace modal.
+pub fn show_workspace_symbol_modal(
+    ctx: &egui::Context,
+    state: &mut WorkspaceSymbolState,
+) -> Option<WorkspaceSymbolAction> {
+    if !state.open {
+        return None;
+    }
+
+    if !state.results.is_empty() {
+        state.selected = state.selected.min(state.results.len() - 1);
+    } else {
+        state.selected = 0;
+    }
+
+    let is_remote = state.scope == Some(LspScope::Remote);
+    let mut action: Option<WorkspaceSymbolAction> = None;
+    let mut keep_open = state.open;
+
+    egui::Window::new("Go to Symbol in Workspace (Ctrl+T)")
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_TOP, [0.0, 56.0])
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Search functions, structs, classes across workspace..."),
+            );
+            if state.request_focus {
+                resp.request_focus();
+                state.request_focus = false;
+            }
+            if resp.changed() {
+                state.query_changed_at = Some(std::time::Instant::now());
+                action = Some(WorkspaceSymbolAction::QueryChanged);
+            }
+            ui.input(|i| {
+                if i.key_pressed(Key::Escape) {
+                    state.open = false;
+                } else if !state.results.is_empty() && i.key_pressed(Key::ArrowDown) {
+                    state.selected = (state.selected + 1) % state.results.len();
+                } else if !state.results.is_empty() && i.key_pressed(Key::ArrowUp) {
+                    state.selected = if state.selected == 0 {
+                        state.results.len() - 1
+                    } else {
+                        state.selected - 1
+                    };
+                } else if !state.results.is_empty() && i.key_pressed(Key::Enter) {
+                    action = Some(WorkspaceSymbolAction::Jump(
+                        state.results[state.selected].clone(),
+                    ));
+                    state.open = false;
+                }
+            });
+            ui.add_space(4.0);
+            if state.results.is_empty() {
+                let msg = if state.query.trim().is_empty() {
+                    "Type a symbol name to query workspace LSP servers..."
+                } else {
+                    "No matching workspace symbols."
+                };
+                ui.label(RichText::new(msg).size(12.0).color(theme::text_muted()));
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("yare_ws_symbol_scroll")
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    for (idx, sym) in state.results.iter().enumerate() {
+                        let is_sel = idx == state.selected;
+                        let row_w = ui.available_width().max(300.0);
+                        let (rect, row_resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
+                        if is_sel {
+                            ui.painter().rect_filled(rect, 3.0, theme::bg_list_active());
+                        } else if row_resp.hovered() {
+                            ui.painter().rect_filled(rect, 3.0, theme::bg_hover());
+                        }
+                        let p = ui.painter_at(rect);
+                        let cy = rect.center().y;
+                        p.text(
+                            Pos2::new(rect.min.x + 8.0, cy),
+                            Align2::LEFT_CENTER,
+                            sym.kind_badge(),
+                            FontId::monospace(10.5),
+                            symbol_kind_color(sym.kind),
+                        );
+                        let display = if let Some(c) = &sym.container_name {
+                            format!("{}  ·  {c}", sym.name)
+                        } else {
+                            sym.name.clone()
+                        };
+                        p.text(
+                            Pos2::new(rect.min.x + 42.0, cy),
+                            Align2::LEFT_CENTER,
+                            &display,
+                            FontId::monospace(12.0),
+                            if is_sel {
+                                theme::text_bright()
+                            } else {
+                                theme::text_primary()
+                            },
+                        );
+                        let path = yare_lsp::uri_to_path(&sym.location.uri, is_remote);
+                        let file = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+                        p.text(
+                            Pos2::new(rect.max.x - 8.0, cy),
+                            Align2::RIGHT_CENTER,
+                            format!("{file}:{}", sym.location.range.start.line + 1),
+                            FontId::monospace(10.5),
+                            theme::text_muted(),
+                        );
+                        if row_resp.clicked() {
+                            action = Some(WorkspaceSymbolAction::Jump(sym.clone()));
+                            state.open = false;
+                        }
+                    }
+                });
+        });
+
+    if !keep_open {
+        state.open = false;
+    }
+    action
 }

@@ -7,14 +7,15 @@ pub use client::LspClient;
 pub use framing::{LspFrameDecoder, encode_lsp_message};
 pub use transport::LspTransport;
 pub use types::{
-    LspCodeAction, LspCompletionItem, LspContentChange, LspDiagnostic, LspDiagnosticRelated,
-    LspDocumentDiagnosticReport, LspDocumentHighlight, LspDocumentHighlightKind,
-    LspDocumentSymbol, LspEvent, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint,
-    LspInlayHintKind, LspLocation, LspParameterInfo, LspParameterLabel, LspPosition,
-    LspPrepareRename, LspProgress, LspProgressKind, LspRange, LspSemanticToken,
-    LspSemanticTokensLegend, LspSeverity, LspSignatureHelp, LspSignatureInfo,
-    LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, apply_text_edits_to_string,
-    decode_semantic_tokens, path_to_uri, strip_snippet_placeholders, uri_to_path,
+    LspCodeAction, LspCodeLens, LspCompletionItem, LspContentChange, LspDiagnostic,
+    LspDiagnosticRelated, LspDocumentDiagnosticReport, LspDocumentHighlight,
+    LspDocumentHighlightKind, LspDocumentLink, LspDocumentSymbol, LspEvent, LspFileChangeType,
+    LspFoldingRange, LspHover, LspInlayHint, LspInlayHintKind, LspLocation, LspParameterInfo,
+    LspParameterLabel, LspPosition, LspPrepareRename, LspProgress, LspProgressKind, LspRange,
+    LspSemanticToken, LspSemanticTokensLegend, LspSeverity, LspSignatureHelp, LspSignatureInfo,
+    LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
+    apply_text_edits_to_string, decode_semantic_tokens, path_to_uri, strip_snippet_placeholders,
+    uri_to_path,
 };
 
 #[cfg(test)]
@@ -148,6 +149,10 @@ mod tests {
                                             "referencesProvider": true,
                                             "documentHighlightProvider": true,
                                             "documentSymbolProvider": true,
+                                            "workspaceSymbolProvider": true,
+                                            "documentLinkProvider": { "resolveProvider": true },
+                                            "codeLensProvider": { "resolveProvider": true },
+                                            "executeCommandProvider": { "commands": ["mock.runTest"] },
                                             "inlayHintProvider": true,
                                             "codeActionProvider": { "resolveProvider": true },
                                             "renameProvider": { "prepareProvider": true },
@@ -637,6 +642,92 @@ mod tests {
                                 }),
                             );
                         }
+                        "workspace/symbol" => {
+                            let query = msg["params"]["query"].as_str().unwrap_or("");
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "name": format!("App_{query}"),
+                                        "kind": 23,
+                                        "containerName": "yare",
+                                        "location": {
+                                            "uri": "file:///workspace/app.rs",
+                                            "range": {
+                                                "start": { "line": 12, "character": 4 },
+                                                "end": { "line": 12, "character": 10 }
+                                            }
+                                        }
+                                    }]
+                                }),
+                            );
+                        }
+                        "textDocument/documentLink" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "range": {
+                                            "start": { "line": 0, "character": 7 },
+                                            "end": { "line": 0, "character": 26 }
+                                        },
+                                        "data": { "id": 42 }
+                                    }]
+                                }),
+                            );
+                        }
+                        "documentLink/resolve" => {
+                            let mut link = msg["params"].clone();
+                            link["target"] = json!("https://example.com/docs");
+                            link["tooltip"] = json!("Open docs");
+                            send(
+                                &server_out_tx,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": link }),
+                            );
+                        }
+                        "textDocument/codeLens" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "range": {
+                                            "start": { "line": 1, "character": 0 },
+                                            "end": { "line": 1, "character": 10 }
+                                        },
+                                        "data": { "test": "test_one" }
+                                    }]
+                                }),
+                            );
+                        }
+                        "codeLens/resolve" => {
+                            let mut lens = msg["params"].clone();
+                            lens["command"] = json!({
+                                "title": "Run Test",
+                                "command": "mock.runTest",
+                                "arguments": ["test_one"]
+                            });
+                            send(
+                                &server_out_tx,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": lens }),
+                            );
+                        }
+                        "workspace/executeCommand" => {
+                            let cmd = msg["params"]["command"].as_str().unwrap_or("");
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "ran": cmd }
+                                }),
+                            );
+                        }
                         "shutdown" => {
                             send(
                                 &server_out_tx,
@@ -801,6 +892,10 @@ mod tests {
             .unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].insert_text, "println!(\"msg\")");
+        assert_eq!(
+            items[0].raw_snippet.as_deref(),
+            Some("println!(\"${1:msg}\")$0")
+        );
         assert!(client.supports_completion_resolve());
         let resolved_item = client
             .resolve_completion_item(items[0].raw_item.as_ref().unwrap())
@@ -874,6 +969,60 @@ mod tests {
         assert_eq!(syms[1].name, "run");
         assert_eq!(syms[1].depth, 1);
         assert_eq!(syms[1].container_name.as_deref(), Some("App"));
+
+        // Workspace symbols (`workspace/symbol`)
+        assert!(client.supports_workspace_symbol());
+        let ws_syms = client.workspace_symbols("Main").await.unwrap();
+        assert_eq!(ws_syms.len(), 1);
+        assert_eq!(ws_syms[0].name, "App_Main");
+        assert_eq!(ws_syms[0].container_name.as_deref(), Some("yare"));
+        assert_eq!(ws_syms[0].location.uri, "file:///workspace/app.rs");
+
+        // Document links + lazy `documentLink/resolve`
+        assert!(client.supports_document_link());
+        assert!(client.supports_document_link_resolve());
+        let links = client
+            .document_links("file:///workspace/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert!(links[0].target.is_none());
+        let resolved_link = client
+            .resolve_document_link(links[0].raw_link.as_ref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved_link.target.as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert_eq!(resolved_link.tooltip.as_deref(), Some("Open docs"));
+
+        // CodeLens + lazy `codeLens/resolve` + `workspace/executeCommand`
+        assert!(client.supports_code_lens());
+        assert!(client.supports_code_lens_resolve());
+        assert!(client.supports_execute_command());
+        let lenses = client
+            .code_lenses("file:///workspace/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(lenses.len(), 1);
+        assert!(lenses[0].title.is_none());
+        let resolved_lens = client
+            .resolve_code_lens(lenses[0].raw_lens.as_ref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_lens.title.as_deref(), Some("Run Test"));
+        assert_eq!(resolved_lens.command.as_deref(), Some("mock.runTest"));
+        let exec_res = client
+            .execute_command(
+                resolved_lens.command.as_deref().unwrap(),
+                &resolved_lens.arguments,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_res["ran"], "mock.runTest");
 
         // Code actions + lazy `codeAction/resolve`
         let actions = client

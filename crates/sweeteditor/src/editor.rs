@@ -376,6 +376,54 @@ impl Editor {
         })
     }
 
+    pub fn set_batch_line_links(
+        &mut self,
+        entries: &[(u32, Vec<LinkSpan>)],
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let bytes = protocol::encode_set_batch_line_links(entries);
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_set_batch_line_links(self.handle, bytes.as_ptr(), bytes.len(), out_size)
+        })
+    }
+
+    pub fn clear_links(&mut self) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_clear_links(self.handle, out_size)
+        })
+    }
+
+    pub fn link_target_at(&self, line: usize, column: usize) -> Option<String> {
+        unsafe {
+            let ptr = sys::editor_get_link_target_at(self.handle, line, column);
+            if ptr.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            sys::free_u8_string(ptr as isize);
+            if s.is_empty() { None } else { Some(s) }
+        }
+    }
+
+    pub fn set_batch_line_codelens(
+        &mut self,
+        entries: &[(u32, Vec<CodeLensItem>)],
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let bytes = protocol::encode_set_batch_line_codelens(entries);
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_set_batch_line_codelens(self.handle, bytes.as_ptr(), bytes.len(), out_size)
+        })
+    }
+
+    pub fn clear_codelens(
+        &mut self,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_clear_codelens(self.handle, out_size)
+        })
+    }
+
     pub fn set_fold_regions(
         &mut self,
         regions: &[FoldRegion],
@@ -588,6 +636,68 @@ impl Editor {
     ) -> Result<EditorActionResult, ProtocolError> {
         self.call_action(measurer, |out_size| unsafe {
             sys::editor_select_all(self.handle, out_size)
+        })
+    }
+
+    pub fn set_selection(
+        &mut self,
+        start_line: usize,
+        start_column: usize,
+        end_line: usize,
+        end_column: usize,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_set_selection(
+                self.handle,
+                start_line,
+                start_column,
+                end_line,
+                end_column,
+                out_size,
+            )
+        })
+    }
+
+    pub fn insert_snippet(
+        &mut self,
+        snippet_template: &str,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let ctext = cstring_sanitized(snippet_template);
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_insert_snippet(self.handle, ctext.as_ptr(), out_size)
+        })
+    }
+
+    pub fn is_in_linked_editing(&self) -> bool {
+        unsafe { sys::editor_is_in_linked_editing(self.handle) != 0 }
+    }
+
+    pub fn linked_editing_next(
+        &mut self,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_linked_editing_next(self.handle, out_size)
+        })
+    }
+
+    pub fn linked_editing_prev(
+        &mut self,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_linked_editing_prev(self.handle, out_size)
+        })
+    }
+
+    pub fn cancel_linked_editing(
+        &mut self,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_cancel_linked_editing(self.handle, out_size)
         })
     }
 

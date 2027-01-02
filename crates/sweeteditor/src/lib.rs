@@ -388,4 +388,100 @@ mod tests {
             ))
         );
     }
+
+    #[test]
+    fn links_codelens_and_snippet_linked_editing_work_end_to_end() {
+        let mut measurer = FixedMonospaceMeasurer::default();
+        let mut editor = Editor::new(&EditorOptions::default(), &mut measurer);
+        let doc = Document::from_utf8("// see https://example.com\nfn\n");
+        editor.set_document(doc, &mut measurer).unwrap();
+        editor.set_viewport(800, 400, &mut measurer).unwrap();
+
+        // 1. Document Links (`LinkSpan` + `VisualRunType::Link` + `link_target_at`)
+        editor
+            .set_batch_line_links(&[(
+                0,
+                vec![LinkSpan {
+                    column: 7,
+                    length: 19,
+                    target: "https://example.com".into(),
+                }],
+            )])
+            .unwrap();
+        assert_eq!(
+            editor.link_target_at(0, 10).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(editor.link_target_at(0, 0), None);
+        let link_model = editor.build_render_model(&mut measurer).unwrap();
+        assert!(
+            link_model
+                .lines
+                .iter()
+                .flat_map(|l| l.runs.iter())
+                .any(|r| r.run_type == VisualRunType::Link),
+            "expected VisualRunType::Link in render model"
+        );
+        editor.clear_links().unwrap();
+        assert_eq!(editor.link_target_at(0, 10), None);
+
+        // 2. CodeLens (`CodeLensItem` + `VisualRunType::CodeLens`)
+        editor
+            .set_batch_line_codelens(
+                &[(
+                    1,
+                    vec![CodeLensItem {
+                        column: 0,
+                        command_id: 1,
+                        text: "Run Test".into(),
+                    }],
+                )],
+                &mut measurer,
+            )
+            .unwrap();
+        let lens_model = editor.build_render_model(&mut measurer).unwrap();
+        assert!(
+            lens_model
+                .lines
+                .iter()
+                .flat_map(|l| l.runs.iter())
+                .any(|r| r.run_type == VisualRunType::CodeLens && r.text == "Run Test"),
+            "expected VisualRunType::CodeLens run `Run Test`"
+        );
+        editor.clear_codelens(&mut measurer).unwrap();
+        let cleared_lens = editor.build_render_model(&mut measurer).unwrap();
+        assert!(
+            !cleared_lens
+                .lines
+                .iter()
+                .flat_map(|l| l.runs.iter())
+                .any(|r| r.run_type == VisualRunType::CodeLens)
+        );
+
+        // 3. VS Code Snippet Tabstops via SweetEditor LinkedEditing
+        editor.set_selection(1, 0, 1, 2, &mut measurer).unwrap();
+        editor
+            .insert_snippet("fn ${1:greet}(${2:who}: &str) { $0 }", &mut measurer)
+            .unwrap();
+        assert!(editor.is_in_linked_editing());
+        assert_eq!(editor.selected_text(), "greet");
+        assert!(
+            editor
+                .document()
+                .unwrap()
+                .text_utf8()
+                .contains("fn greet(who: &str) {  }")
+        );
+
+        editor.linked_editing_next(&mut measurer).unwrap();
+        assert!(editor.is_in_linked_editing());
+        assert_eq!(editor.selected_text(), "who");
+
+        editor.linked_editing_prev(&mut measurer).unwrap();
+        assert!(editor.is_in_linked_editing());
+        assert_eq!(editor.selected_text(), "greet");
+
+        editor.cancel_linked_editing(&mut measurer).unwrap();
+        assert!(!editor.is_in_linked_editing());
+    }
 }

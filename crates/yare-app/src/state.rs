@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState, TextChange};
 use yare_lsp::{
-    LspClient, LspCodeAction, LspCompletionItem, LspDiagnostic, LspDocumentHighlight,
-    LspDocumentSymbol, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint, LspLocation,
-    LspProgress, LspSemanticToken, LspSeverity, LspSignatureHelp, LspTextEdit, LspWorkspaceEdit,
+    LspClient, LspCodeAction, LspCodeLens, LspCompletionItem, LspDiagnostic, LspDocumentHighlight,
+    LspDocumentLink, LspDocumentSymbol, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint,
+    LspLocation, LspProgress, LspSemanticToken, LspSeverity, LspSignatureHelp, LspTextEdit,
+    LspWorkspaceEdit, LspWorkspaceSymbol,
 };
 use yare_plugin::{OpenVsxExtension, OpenVsxExtensionDetails};
 use yare_remote::{
@@ -190,6 +191,18 @@ pub struct SymbolOutlineState {
     pub tab_path: String,
     pub query: String,
     pub symbols: Vec<LspDocumentSymbol>,
+    pub selected: usize,
+    pub request_focus: bool,
+}
+
+#[derive(Default)]
+pub struct WorkspaceSymbolState {
+    pub open: bool,
+    pub scope: Option<LspScope>,
+    pub query: String,
+    pub last_queried: String,
+    pub query_changed_at: Option<Instant>,
+    pub results: Vec<LspWorkspaceSymbol>,
     pub selected: usize,
     pub request_focus: bool,
 }
@@ -441,6 +454,23 @@ pub enum AppEvent {
         tab_path: String,
         symbols: Vec<LspDocumentSymbol>,
     },
+    LspWorkspaceSymbolsResult {
+        scope: LspScope,
+        query: String,
+        symbols: Vec<LspWorkspaceSymbol>,
+    },
+    LspDocumentLinks {
+        scope: LspScope,
+        uri: String,
+        version: i32,
+        links: Vec<LspDocumentLink>,
+    },
+    LspCodeLenses {
+        scope: LspScope,
+        uri: String,
+        version: i32,
+        lenses: Vec<LspCodeLens>,
+    },
     LspAdditionalEdits {
         tab_path: String,
         edits: Vec<LspTextEdit>,
@@ -519,6 +549,8 @@ pub struct EditorTab {
     pub last_highlight_cursor: Option<(usize, usize)>,
     pub highlight_pending_since: Option<Instant>,
     pub diagnostics: Vec<LspDiagnostic>,
+    /// Active resolved CodeLens entries indexed by 1-based `command_id` (`id - 1`).
+    pub code_lenses: Vec<LspCodeLens>,
 }
 
 #[derive(Clone)]

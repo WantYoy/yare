@@ -542,6 +542,9 @@ pub struct TextChange {
     pub new_text: String,
 }
 
+pub const HIT_TARGET_CODELENS: i32 = 4;
+pub const HIT_TARGET_LINK: i32 = 5;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HitTarget {
     pub target_type: i32,
@@ -825,6 +828,20 @@ pub struct DocumentHighlight {
     pub column: u32,
     pub length: u32,
     pub kind: DocumentHighlightKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkSpan {
+    pub column: u32,
+    pub length: u32,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeLensItem {
+    pub column: i32,
+    pub command_id: i32,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy)]

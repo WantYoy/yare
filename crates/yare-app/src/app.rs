@@ -5,14 +5,15 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, RichText, Stroke, Vec2, Window};
 use sweeteditor::{
-    AutoIndentMode, CurrentLineRenderMode, DiagnosticSeverity, DiagnosticSpan, Document,
-    DocumentHighlight, DocumentHighlightKind, Editor, EditorOptions, FoldArrowMode, FoldRegion,
-    IndentGuide, InlayHint, ScrollbarConfig, SpanLayer, StyleSpan, TextPosition, WrapMode,
+    AutoIndentMode, CodeLensItem, CurrentLineRenderMode, DiagnosticSeverity, DiagnosticSpan,
+    Document, DocumentHighlight, DocumentHighlightKind, Editor, EditorOptions, FoldArrowMode,
+    FoldRegion, IndentGuide, InlayHint, LinkSpan, ScrollbarConfig, SpanLayer, StyleSpan,
+    TextPosition, WrapMode,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use yare_lsp::{
-    LspClient, LspCodeAction, LspCompletionItem, LspContentChange, LspDiagnostic,
+    LspClient, LspCodeAction, LspCodeLens, LspCompletionItem, LspContentChange, LspDiagnostic,
     LspDocumentDiagnosticReport, LspDocumentHighlightKind, LspEvent, LspFileChangeType,
     LspFoldingRange, LspPosition, LspProgressKind, LspRange, LspSeverity,
     LspTextDocumentSyncKind, LspTextEdit, LspTransport, LspWorkspaceEdit,
@@ -44,6 +45,7 @@ use crate::state::{
     LspServerSlot, MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState,
     QuickRunState, ReferenceEntry, RenameModalState, SidebarView, SignatureHelpPopupState,
     SymbolOutlineState, TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt,
+    WorkspaceSymbolState,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
@@ -51,8 +53,8 @@ use crate::ui::editor_view::{EguiTextMeasurer, extract_identifier_prefix, show_e
 use crate::ui::extension_detail::{ExtensionDetailAction, show_extension_detail};
 use crate::ui::file_tree::{FileTreeAction, show_file_tree};
 use crate::ui::lsp_popups::{
-    show_code_action_popup, show_references_panel, show_rename_modal, show_signature_help_popup,
-    show_symbol_outline_modal,
+    WorkspaceSymbolAction, show_code_action_popup, show_references_panel, show_rename_modal,
+    show_signature_help_popup, show_symbol_outline_modal, show_workspace_symbol_modal,
 };
 use crate::ui::plugins_panel::{
     PluginRuntimeStatus, PluginsPanelAction, show_plugins_panel,
@@ -113,6 +115,7 @@ pub struct YareApp {
     code_action: CodeActionPopupState,
     rename_modal: RenameModalState,
     symbol_outline: SymbolOutlineState,
+    workspace_symbol: WorkspaceSymbolState,
     references_title: String,
     references: Vec<ReferenceEntry>,
     last_editor_canvas_rect: Rect,
@@ -210,6 +213,7 @@ impl YareApp {
             code_action: CodeActionPopupState::default(),
             rename_modal: RenameModalState::default(),
             symbol_outline: SymbolOutlineState::default(),
+            workspace_symbol: WorkspaceSymbolState::default(),
             references_title: String::new(),
             references: Vec::new(),
             last_editor_canvas_rect: Rect::NOTHING,
@@ -1012,6 +1016,7 @@ impl YareApp {
             last_highlight_cursor: None,
             highlight_pending_since: None,
             diagnostics: initial_diags,
+            code_lenses: Vec::new(),
         };
         apply_diagnostics_to_tab(&mut tab);
 
@@ -1273,6 +1278,9 @@ impl YareApp {
                             );
                             let _ = self.tabs[i].editor.clear_inlay_hints(&mut measurer);
                             let _ = self.tabs[i].editor.clear_document_highlights();
+                            let _ = self.tabs[i].editor.clear_links();
+                            let _ = self.tabs[i].editor.clear_codelens(&mut measurer);
+                            self.tabs[i].code_lenses.clear();
                             self.tabs[i].render_model = None;
                             if self.tabs[i].lsp_folding_active {
                                 self.tabs[i].lsp_folding_active = false;
@@ -1736,6 +1744,125 @@ impl YareApp {
                             selected: 0,
                             request_focus: true,
                         };
+                    }
+                }
+                AppEvent::LspWorkspaceSymbolsResult {
+                    scope,
+                    query,
+                    symbols,
+                } => {
+                    if self.workspace_symbol.open
+                        && self.workspace_symbol.scope == Some(scope)
+                        && self.workspace_symbol.query == query
+                    {
+                        for sym in symbols {
+                            if self.workspace_symbol.results.len() >= 250 {
+                                break;
+                            }
+                            let dup = self.workspace_symbol.results.iter().any(|existing| {
+                                existing.name == sym.name
+                                    && existing.location.uri == sym.location.uri
+                                    && existing.location.range.start == sym.location.range.start
+                            });
+                            if !dup {
+                                self.workspace_symbol.results.push(sym);
+                            }
+                        }
+                    }
+                }
+                AppEvent::LspDocumentLinks {
+                    scope,
+                    uri,
+                    version,
+                    links,
+                } => {
+                    let is_remote = scope == LspScope::Remote;
+                    let path = uri_to_path(&uri, is_remote);
+                    let mut by_line: BTreeMap<u32, Vec<LinkSpan>> = BTreeMap::new();
+                    for link in links {
+                        let Some(target) = link.target.filter(|t| !t.is_empty()) else {
+                            continue;
+                        };
+                        if link.range.start.line != link.range.end.line {
+                            continue;
+                        }
+                        let len = link
+                            .range
+                            .end
+                            .character
+                            .saturating_sub(link.range.start.character);
+                        if len == 0 {
+                            continue;
+                        }
+                        by_line.entry(link.range.start.line).or_default().push(LinkSpan {
+                            column: link.range.start.character,
+                            length: len,
+                            target,
+                        });
+                    }
+                    let batch: Vec<(u32, Vec<LinkSpan>)> = by_line
+                        .into_iter()
+                        .map(|(line, mut spans)| {
+                            spans.sort_by_key(|s| s.column);
+                            (line, spans)
+                        })
+                        .collect();
+                    for tab in &mut self.tabs {
+                        if tab.source.is_remote() == is_remote
+                            && tab.lsp_version == version
+                            && (tab.lsp_uri.as_deref() == Some(uri.as_str())
+                                || paths_equivalent(&tab.path, &path, is_remote))
+                        {
+                            let _ = tab.editor.clear_links();
+                            if !batch.is_empty() {
+                                let _ = tab.editor.set_batch_line_links(&batch);
+                            }
+                            tab.render_model = None;
+                        }
+                    }
+                }
+                AppEvent::LspCodeLenses {
+                    scope,
+                    uri,
+                    version,
+                    lenses,
+                } => {
+                    let is_remote = scope == LspScope::Remote;
+                    let path = uri_to_path(&uri, is_remote);
+                    let resolved: Vec<LspCodeLens> = lenses
+                        .into_iter()
+                        .filter(|l| l.title.as_deref().is_some_and(|t| !t.trim().is_empty()))
+                        .collect();
+                    let mut by_line: BTreeMap<u32, Vec<CodeLensItem>> = BTreeMap::new();
+                    for (idx, lens) in resolved.iter().enumerate() {
+                        let text = lens.title.clone().unwrap_or_default();
+                        by_line
+                            .entry(lens.range.start.line)
+                            .or_default()
+                            .push(CodeLensItem {
+                                column: lens.range.start.character as i32,
+                                command_id: (idx + 1) as i32,
+                                text,
+                            });
+                    }
+                    let batch: Vec<(u32, Vec<CodeLensItem>)> = by_line.into_iter().collect();
+                    let mut measurer =
+                        EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+                    for tab in &mut self.tabs {
+                        if tab.source.is_remote() == is_remote
+                            && tab.lsp_version == version
+                            && (tab.lsp_uri.as_deref() == Some(uri.as_str())
+                                || paths_equivalent(&tab.path, &path, is_remote))
+                        {
+                            tab.code_lenses = resolved.clone();
+                            let _ = tab.editor.clear_codelens(&mut measurer);
+                            if !batch.is_empty() {
+                                let _ = tab
+                                    .editor
+                                    .set_batch_line_codelens(&batch, &mut measurer);
+                            }
+                            tab.render_model = None;
+                        }
                     }
                 }
                 AppEvent::LspAdditionalEdits { tab_path, edits } => {
@@ -3201,6 +3328,7 @@ impl YareApp {
                     text_edit: None,
                     additional_text_edits: Vec::new(),
                     is_snippet: true,
+                    raw_snippet: Some(snip.body.clone()),
                     raw_item: None,
                 });
             }
@@ -3412,7 +3540,7 @@ impl YareApp {
         let pos = tab.editor.cursor_position();
         let cur_line = pos.line.max(0) as usize;
         let cur_col = pos.column.max(0) as usize;
-        let applied = if let Some(edit) = item.text_edit {
+        let (start_line, start_col, end_line, end_col, plain_text) = if let Some(edit) = item.text_edit {
             // If the user kept typing identifier characters while the completion popup was open,
             // extend the single-line replacement end column to the live cursor position so typed
             // suffix characters are replaced cleanly instead of duplicated!
@@ -3423,23 +3551,42 @@ impl YareApp {
             } else {
                 edit.range.end.character as usize
             };
-            tab.editor.replace_text(
+            (
                 edit.range.start.line as usize,
                 edit.range.start.character as usize,
                 edit.range.end.line as usize,
                 end_col,
-                &edit.new_text,
-                &mut measurer,
+                edit.new_text,
             )
         } else {
             let prefix_len = extract_identifier_prefix(tab).encode_utf16().count();
             let start_col = cur_col.saturating_sub(prefix_len);
+            (cur_line, start_col, cur_line, cur_col, item.insert_text)
+        };
+        let applied = if item.is_snippet
+            && let Some(raw_snip) = item.raw_snippet.as_deref()
+            && raw_snip.contains('$')
+        {
+            if start_line != end_line || start_col != end_col {
+                let _ = tab.editor.set_selection(
+                    start_line,
+                    start_col,
+                    end_line,
+                    end_col,
+                    &mut measurer,
+                );
+            } else {
+                let _ = tab.editor.goto_position(start_line, start_col, &mut measurer);
+            }
+            let normalized = normalize_snippet_for_sweeteditor(raw_snip);
+            tab.editor.insert_snippet(&normalized, &mut measurer)
+        } else {
             tab.editor.replace_text(
-                cur_line,
+                start_line,
                 start_col,
-                cur_line,
-                cur_col,
-                &item.insert_text,
+                end_line,
+                end_col,
+                &plain_text,
                 &mut measurer,
             )
         };
@@ -3956,6 +4103,169 @@ impl YareApp {
         });
     }
 
+    fn open_workspace_symbols(&mut self) {
+        let preferred_scope = if let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) {
+            if tab.source.is_remote() {
+                LspScope::Remote
+            } else {
+                LspScope::Local
+            }
+        } else if self.explorer_mode == ExplorerMode::Remote && self.backend.is_some() {
+            LspScope::Remote
+        } else {
+            LspScope::Local
+        };
+        let has_ready = |scope: LspScope| {
+            self.lsp_servers.iter().any(|((s, _), slot)| {
+                *s == scope
+                    && matches!(slot, LspServerSlot::Ready { client, .. } if client.supports_workspace_symbol())
+            })
+        };
+        let scope = if has_ready(preferred_scope) {
+            preferred_scope
+        } else {
+            let alt = match preferred_scope {
+                LspScope::Local => LspScope::Remote,
+                LspScope::Remote => LspScope::Local,
+            };
+            if has_ready(alt) {
+                alt
+            } else {
+                self.show_toast("No active LSP server advertises Workspace Symbols", false);
+                return;
+            }
+        };
+        self.workspace_symbol = WorkspaceSymbolState {
+            open: true,
+            scope: Some(scope),
+            query: String::new(),
+            last_queried: String::new(),
+            query_changed_at: None,
+            results: Vec::new(),
+            selected: 0,
+            request_focus: true,
+        };
+        self.dispatch_workspace_symbol_query(scope, String::new());
+    }
+
+    fn dispatch_workspace_symbol_query(&mut self, scope: LspScope, query: String) {
+        let clients: Vec<Arc<LspClient>> = self
+            .lsp_servers
+            .iter()
+            .filter_map(|((s, _), slot)| {
+                if *s == scope
+                    && let LspServerSlot::Ready { client, .. } = slot
+                    && client.supports_workspace_symbol()
+                {
+                    Some(Arc::clone(client))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.workspace_symbol.last_queried = query.clone();
+        self.workspace_symbol.results.clear();
+        self.workspace_symbol.selected = 0;
+        for client in clients {
+            let q = query.clone();
+            let tx = self.event_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.rt.spawn(async move {
+                if let Ok(symbols) = client.workspace_symbols(&q).await {
+                    let _ = tx.send(AppEvent::LspWorkspaceSymbolsResult {
+                        scope,
+                        query: q,
+                        symbols,
+                    });
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
+    fn open_document_link_target(&mut self, tab_idx: usize, target: String) {
+        let is_remote = self
+            .tabs
+            .get(tab_idx)
+            .is_some_and(|t| t.source.is_remote());
+        if let Some((path, line, col)) = parse_file_link_target(&target, is_remote) {
+            self.jump_to_location(path, is_remote, line, col);
+            return;
+        }
+        if target.starts_with("http://") || target.starts_with("https://") {
+            let spawn_res = {
+                #[cfg(target_os = "windows")]
+                {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &target])
+                        .spawn()
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    std::process::Command::new("open").arg(&target).spawn()
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    std::process::Command::new("xdg-open").arg(&target).spawn()
+                }
+            };
+            match spawn_res {
+                Ok(_) => self.show_toast(format!("Opened link: {target}"), false),
+                Err(e) => self.show_toast(format!("Failed to open `{target}`: {e}"), true),
+            }
+            return;
+        }
+        self.show_toast(format!("Link target: {target}"), false);
+    }
+
+    fn handle_codelens_click(&mut self, tab_idx: usize, command_id: i32) {
+        if command_id <= 0 {
+            return;
+        }
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let Some(lens) = tab.code_lenses.get((command_id - 1) as usize).cloned() else {
+            return;
+        };
+        let title = lens.title.clone().unwrap_or_default();
+        let line = lens.range.start.line as usize;
+        let col = lens.range.start.character as usize;
+
+        if let Some(cmd) = lens.command.clone() {
+            let lower = cmd.to_ascii_lowercase();
+            if lower.contains("showreference") || lower.contains("findreference") {
+                self.request_lsp_references(tab_idx, line, col);
+                return;
+            }
+            if let Some((_, _, client)) = self.ready_lsp_client(tab)
+                && client.supports_execute_command()
+            {
+                let args = lens.arguments;
+                let tx = self.event_tx.clone();
+                let ctx = self.egui_ctx.clone();
+                self.rt.spawn(async move {
+                    let message = match client.execute_command(&cmd, &args).await {
+                        Ok(_) => format!("Executed CodeLens `{title}`"),
+                        Err(err) => format!("CodeLens `{cmd}` failed: {err}"),
+                    };
+                    let _ = tx.send(AppEvent::RemoteWorkspaceEditDone { message });
+                    ctx.request_repaint();
+                });
+                return;
+            }
+            if title.to_ascii_lowercase().contains("reference") {
+                self.request_lsp_references(tab_idx, line, col);
+                return;
+            }
+            self.show_toast(format!("CodeLens command `{cmd}` ({title})"), false);
+        } else if title.to_ascii_lowercase().contains("reference") {
+            self.request_lsp_references(tab_idx, line, col);
+        } else if !title.is_empty() {
+            self.show_toast(format!("CodeLens: {title}"), false);
+        }
+    }
+
     fn poll_document_highlights(&mut self, tab_idx: usize) {
         let Some(tab) = self.tabs.get(tab_idx) else {
             return;
@@ -4457,6 +4767,7 @@ impl YareApp {
             ctrl_shift_o,
             ctrl_s,
             ctrl_shift_s,
+            ctrl_t,
             ctrl_w,
             ctrl_shift_x,
             alt_z,
@@ -4475,6 +4786,7 @@ impl YareApp {
                 ctrl && shift && i.key_pressed(Key::O),
                 ctrl && !shift && i.key_pressed(Key::S),
                 ctrl && shift && i.key_pressed(Key::S),
+                ctrl && !shift && i.key_pressed(Key::T),
                 ctrl && !shift && i.key_pressed(Key::W),
                 ctrl && shift && i.key_pressed(Key::X),
                 alt && !ctrl && i.key_pressed(Key::Z),
@@ -4494,10 +4806,13 @@ impl YareApp {
         if ctrl_n {
             self.create_untitled_tab();
         }
-        if ctrl_shift_o {
+        if ctrl_shift_o && !editor_has_focus {
             self.spawn_file_dialog(DialogKind::OpenFolder);
         } else if ctrl_o {
             self.spawn_file_dialog(DialogKind::OpenFile);
+        }
+        if ctrl_t && !editor_has_focus {
+            self.open_workspace_symbols();
         }
         if ctrl_shift_s
             && let Some(idx) = self.active_tab
@@ -5757,6 +6072,15 @@ impl eframe::App for YareApp {
                     if ev_out.request_document_symbols {
                         self.request_lsp_document_symbols(active_idx);
                     }
+                    if ev_out.request_workspace_symbols {
+                        self.open_workspace_symbols();
+                    }
+                    if let Some(target) = ev_out.open_link_target {
+                        self.open_document_link_target(active_idx, target);
+                    }
+                    if let Some(cmd_id) = ev_out.click_codelens_id {
+                        self.handle_codelens_click(active_idx, cmd_id);
+                    }
                     if ev_out.request_format {
                         self.request_lsp_format(active_idx);
                     }
@@ -5896,6 +6220,39 @@ impl eframe::App for YareApp {
                 self.tabs[active_idx].ensure_cursor_comfort = true;
                 self.tabs[active_idx].render_model = None;
                 self.pending_editor_focus = true;
+            }
+        }
+
+        if self.workspace_symbol.open {
+            if let Some(changed_at) = self.workspace_symbol.query_changed_at {
+                if changed_at.elapsed() >= Duration::from_millis(140) {
+                    self.workspace_symbol.query_changed_at = None;
+                    if let Some(scope) = self.workspace_symbol.scope
+                        && self.workspace_symbol.query != self.workspace_symbol.last_queried
+                    {
+                        let q = self.workspace_symbol.query.clone();
+                        self.dispatch_workspace_symbol_query(scope, q);
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+            if let Some(act) = show_workspace_symbol_modal(&ctx, &mut self.workspace_symbol) {
+                match act {
+                    WorkspaceSymbolAction::QueryChanged => {
+                        ctx.request_repaint_after(Duration::from_millis(150));
+                    }
+                    WorkspaceSymbolAction::Jump(sym) => {
+                        let is_remote = self.workspace_symbol.scope == Some(LspScope::Remote);
+                        let path = uri_to_path(&sym.location.uri, is_remote);
+                        self.jump_to_location(
+                            path,
+                            is_remote,
+                            sym.location.range.start.line as usize,
+                            sym.location.range.start.character as usize,
+                        );
+                    }
+                }
             }
         }
 
@@ -6632,6 +6989,68 @@ fn spawn_lsp_document_enhancements(
             ctx.clone(),
         );
     }
+    if client.supports_document_link() {
+        let client_l = Arc::clone(&client);
+        let uri_l = uri.clone();
+        let tx_l = tx.clone();
+        let ctx_l = ctx.clone();
+        rt.spawn(async move {
+            if let Ok(mut links) = client_l.document_links(&uri_l).await {
+                if client_l.supports_document_link_resolve() {
+                    let mut resolved_count = 0usize;
+                    for link in &mut links {
+                        if link.target.is_none()
+                            && let Some(raw) = link.raw_link.as_ref()
+                            && resolved_count < 24
+                        {
+                            resolved_count += 1;
+                            if let Ok(Some(resolved)) = client_l.resolve_document_link(raw).await {
+                                *link = resolved;
+                            }
+                        }
+                    }
+                }
+                let _ = tx_l.send(AppEvent::LspDocumentLinks {
+                    scope,
+                    uri: uri_l,
+                    version,
+                    links,
+                });
+                ctx_l.request_repaint();
+            }
+        });
+    }
+    if client.supports_code_lens() {
+        let client_c = Arc::clone(&client);
+        let uri_c = uri.clone();
+        let tx_c = tx.clone();
+        let ctx_c = ctx.clone();
+        rt.spawn(async move {
+            if let Ok(mut lenses) = client_c.code_lenses(&uri_c).await {
+                if client_c.supports_code_lens_resolve() {
+                    let mut resolved_count = 0usize;
+                    for lens in &mut lenses {
+                        if lens.title.is_none()
+                            && let Some(raw) = lens.raw_lens.as_ref()
+                            && resolved_count < 32
+                        {
+                            resolved_count += 1;
+                            if let Ok(Some(resolved)) = client_c.resolve_code_lens(raw).await {
+                                *lens = resolved;
+                            }
+                        }
+                    }
+                }
+                let _ = tx_c.send(AppEvent::LspCodeLenses {
+                    scope,
+                    uri: uri_c,
+                    version,
+                    lenses,
+                });
+                ctx_c.request_repaint();
+            }
+        });
+    }
     if client.supports_semantic_tokens() {
         rt.spawn(async move {
             if let Ok(tokens) = client.semantic_tokens_full(&uri).await {
@@ -6645,6 +7064,76 @@ fn spawn_lsp_document_enhancements(
             }
         });
     }
+}
+
+/// Converts VS Code snippet choice syntax `${N|first,second|}` into SweetEditor's
+/// `${N:first}` tabstop form while preserving `$N`, `${N}`, `${N:default}`, and escapes.
+fn normalize_snippet_for_sweeteditor(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push('\\');
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j < bytes.len() && bytes[j] == b'|' {
+                let num = &raw[i + 2..j];
+                let rest = &raw[j + 1..];
+                if let Some(end_rel) = rest.find("|}") {
+                    let choices = &rest[..end_rel];
+                    let first = choices.split(',').next().unwrap_or("");
+                    out.push_str("${");
+                    out.push_str(num);
+                    out.push(':');
+                    out.push_str(first);
+                    out.push('}');
+                    i = j + 1 + end_rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Parses a `file://` document link target with optional `#L12`, `#L12C4`, `#12,4`, or `#L12,4`
+/// fragment into `(path, 0_based_line, 0_based_col)`.
+fn parse_file_link_target(target: &str, is_remote: bool) -> Option<(String, usize, usize)> {
+    if !target.starts_with("file://") {
+        return None;
+    }
+    let (base_uri, fragment) = match target.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (target, None),
+    };
+    let path = uri_to_path(base_uri, is_remote);
+    let (mut line, mut col) = (0usize, 0usize);
+    if let Some(frag) = fragment {
+        let trimmed = frag.trim_start_matches(['L', 'l']);
+        if let Some((l_str, c_str)) = trimmed.split_once([',', ':', 'C', 'c']) {
+            if let Ok(l) = l_str.parse::<usize>() {
+                line = l.saturating_sub(1);
+            }
+            let c_clean = c_str.trim_start_matches(['C', 'c', 'L', 'l']);
+            if let Ok(c) = c_clean.parse::<usize>() {
+                col = c.saturating_sub(1);
+            }
+        } else if let Ok(l) = trimmed.parse::<usize>() {
+            line = l.saturating_sub(1);
+        }
+    }
+    Some((path, line, col))
 }
 
 #[cfg(test)]
@@ -6919,5 +7408,30 @@ mod tests {
         let formatted = format_diagnostic_with_related(&diag, true);
         assert!(formatted.contains("use of moved value: `buf`"));
         assert!(formatted.contains("main.rs:2 — value moved here"));
+    }
+
+    #[test]
+    fn normalizes_vscode_choice_snippets_and_parses_file_link_fragments() {
+        assert_eq!(
+            normalize_snippet_for_sweeteditor("fn ${1:run}() -> ${2|Result,Option|} { $0 }"),
+            "fn ${1:run}() -> ${2:Result} { $0 }"
+        );
+        assert_eq!(
+            normalize_snippet_for_sweeteditor("cost = \\$10; ${1:val}"),
+            "cost = \\$10; ${1:val}"
+        );
+
+        assert_eq!(
+            parse_file_link_target("file:///workspace/src/lib.rs#L12C5", true),
+            Some(("/workspace/src/lib.rs".into(), 11, 4))
+        );
+        assert_eq!(
+            parse_file_link_target("file:///workspace/src/lib.rs#20,3", true),
+            Some(("/workspace/src/lib.rs".into(), 19, 2))
+        );
+        assert_eq!(
+            parse_file_link_target("https://example.com/docs", true),
+            None
+        );
     }
 }

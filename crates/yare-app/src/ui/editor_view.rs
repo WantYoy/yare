@@ -6,9 +6,9 @@ use egui::{
 };
 use sweeteditor::{
     CurrentLineRenderMode, EditorActionResult, EditorRenderModel, FoldState, FontMetrics,
-    GestureEvent, GestureEventType, KeyCode, MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META,
-    MODIFIER_NONE, MODIFIER_SHIFT, PointerCursorType, RangeEffectUnderlineStyle, TextMeasurer,
-    VisualLineKind, VisualRunType,
+    GestureEvent, GestureEventType, HIT_TARGET_CODELENS, HIT_TARGET_LINK, KeyCode, MODIFIER_ALT,
+    MODIFIER_CTRL, MODIFIER_META, MODIFIER_NONE, MODIFIER_SHIFT, PointerCursorType,
+    RangeEffectUnderlineStyle, TextMeasurer, VisualLineKind, VisualRunType,
 };
 
 use yare_lsp::{LspCompletionItem, LspSeverity};
@@ -99,6 +99,9 @@ pub struct EditorViewOutput {
     pub request_code_action: Option<(usize, usize)>,
     pub request_rename: Option<(usize, usize)>,
     pub request_document_symbols: bool,
+    pub request_workspace_symbols: bool,
+    pub open_link_target: Option<String>,
+    pub click_codelens_id: Option<i32>,
     pub request_format: bool,
     pub canvas_rect: Rect,
     /// Set when the user clicks a choice on the inline multi-highlighter conflict banner.
@@ -138,6 +141,9 @@ pub fn show_editor_view(
         request_code_action: None,
         request_rename: None,
         request_document_symbols: false,
+        request_workspace_symbols: false,
+        open_link_target: None,
+        click_codelens_id: None,
         request_format: false,
         canvas_rect: Rect::NOTHING,
         select_grammar: None,
@@ -252,14 +258,32 @@ pub fn show_editor_view(
                             hover.open = false;
                         }
                         let ge = GestureEvent::mouse(gt, local.x, local.y, map_modifiers(*mods));
+                        let mut hit_link_target: Option<String> = None;
                         if let Ok(res) = tab.editor.handle_gesture_event(&ge, &mut measurer) {
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            if res.hit_target.target_type == HIT_TARGET_CODELENS
+                                && res.hit_target.icon_id > 0
+                            {
+                                output.click_codelens_id = Some(res.hit_target.icon_id);
+                            } else if res.hit_target.target_type == HIT_TARGET_LINK {
+                                hit_link_target = tab.editor.link_target_at(
+                                    res.hit_target.line.max(0) as usize,
+                                    res.hit_target.column.max(0) as usize,
+                                );
+                            }
                         }
-                        // VS Code Ctrl+Click -> Go to Definition at clicked symbol
-                        if gt == GestureEventType::MouseUp && (mods.ctrl || mods.command) {
+                        if let Some(target) = hit_link_target {
+                            output.open_link_target = Some(target);
+                        } else if gt == GestureEventType::MouseUp && (mods.ctrl || mods.command) {
+                            // VS Code Ctrl+Click -> open DocumentLink if present, else Go to Definition
                             let pos = tab.editor.cursor_position();
-                            output.request_definition =
-                                Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                            let line_u = pos.line.max(0) as usize;
+                            let col_u = pos.column.max(0) as usize;
+                            if let Some(target) = tab.editor.link_target_at(line_u, col_u) {
+                                output.open_link_target = Some(target);
+                            } else {
+                                output.request_definition = Some((line_u, col_u));
+                            }
                         }
                     }
                 }
@@ -485,6 +509,26 @@ pub fn show_editor_view(
                     }
                     if key == Key::Escape {
                         output.dismiss_signature_help = true;
+                        if tab.editor.is_in_linked_editing() {
+                            if let Ok(res) = tab.editor.cancel_linked_editing(&mut measurer) {
+                                apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Linked Editing (VS Code snippet tabstops): Tab / Shift+Tab jumps between $1, $2, $0
+                    if !ctrl && !mods.alt && key == Key::Tab && tab.editor.is_in_linked_editing() {
+                        let nav_res = if mods.shift {
+                            tab.editor.linked_editing_prev(&mut measurer)
+                        } else {
+                            tab.editor.linked_editing_next(&mut measurer)
+                        };
+                        if let Ok(res) = nav_res {
+                            apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
+                            keep_cursor_comfortable = true;
+                        }
+                        continue;
                     }
 
                     // LSP keyboard shortcuts (VS Code bindings)
@@ -547,6 +591,10 @@ pub fn show_editor_view(
                     }
                     if ctrl && mods.shift && !mods.alt && key == Key::O {
                         output.request_document_symbols = true;
+                        continue;
+                    }
+                    if ctrl && !mods.shift && !mods.alt && key == Key::T {
+                        output.request_workspace_symbols = true;
                         continue;
                     }
                     if ctrl && !mods.shift && key == Key::K {
@@ -1007,6 +1055,18 @@ fn paint_render_model(
             let top_y = run.y - ascent;
             let pos = origin + Vec2::new(run.x, top_y);
 
+            if run.run_type == VisualRunType::CodeLens {
+                let lens_font = FontId::proportional((font_size * 0.86).max(10.0));
+                let lens_color = if run.active {
+                    theme::accent_blue()
+                } else {
+                    theme::text_muted()
+                };
+                let galley = ctx.fonts_mut(|f| f.layout_no_wrap(run.text.clone(), lens_font, lens_color));
+                text_painter.galley(Pos2::new(pos.x, pos.y + 1.0), galley, lens_color);
+                continue;
+            }
+
             if run.run_type == VisualRunType::InlayHint {
                 let margin = run.margin.max(1.5);
                 let pill_w = (run.width - margin * 2.0).max(8.0);
@@ -1075,6 +1135,21 @@ fn paint_render_model(
 
             let galley = ctx.fonts_mut(|f| f.layout_no_wrap(run.text.clone(), font_id.clone(), color));
             text_painter.galley(pos, galley, color);
+
+            if run.run_type == VisualRunType::Link {
+                let uy = pos.y + ascent + 1.5;
+                text_painter.line_segment(
+                    [Pos2::new(pos.x, uy), Pos2::new(pos.x + run.width, uy)],
+                    Stroke::new(
+                        1.0,
+                        if run.active {
+                            theme::accent_blue()
+                        } else {
+                            color.gamma_multiply(0.7)
+                        },
+                    ),
+                );
+            }
 
             if (run.style.font_style & sweeteditor::FONT_STYLE_STRIKETHROUGH) != 0 {
                 let sy = pos.y + ascent * 0.55;
@@ -2133,6 +2208,7 @@ mod tests {
             last_highlight_cursor: None,
             highlight_pending_since: None,
             diagnostics: Vec::new(),
+            code_lenses: Vec::new(),
         }
     }
 
@@ -2559,6 +2635,7 @@ mod tests {
                     text_edit: None,
                     additional_text_edits: Vec::new(),
                     is_snippet: false,
+                    raw_snippet: None,
                     raw_item: None,
                 },
                 LspCompletionItem {
@@ -2572,6 +2649,7 @@ mod tests {
                     text_edit: None,
                     additional_text_edits: Vec::new(),
                     is_snippet: false,
+                    raw_snippet: None,
                     raw_item: None,
                 },
             ],

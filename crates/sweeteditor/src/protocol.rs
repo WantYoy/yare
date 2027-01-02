@@ -372,6 +372,36 @@ pub fn encode_set_batch_line_document_highlights(
     w.into_bytes()
 }
 
+pub fn encode_set_batch_line_links(entries: &[(u32, Vec<LinkSpan>)]) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4 + entries.len() * 32);
+    w.write_u32(entries.len() as u32);
+    for (line, links) in entries {
+        w.write_u32(*line);
+        w.write_u32(links.len() as u32);
+        for l in links {
+            w.write_u32(l.column);
+            w.write_u32(l.length);
+            w.write_utf8(&l.target);
+        }
+    }
+    w.into_bytes()
+}
+
+pub fn encode_set_batch_line_codelens(entries: &[(u32, Vec<CodeLensItem>)]) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4 + entries.len() * 32);
+    w.write_u32(entries.len() as u32);
+    for (line, items) in entries {
+        w.write_u32(*line);
+        w.write_u32(items.len() as u32);
+        for item in items {
+            w.write_i32(item.column);
+            w.write_i32(item.command_id);
+            w.write_utf8(&item.text);
+        }
+    }
+    w.into_bytes()
+}
+
 pub fn encode_search_request(pattern: &str, opts: &SearchOptions) -> Vec<u8> {
     let mut w = Writer::with_capacity(24 + pattern.len());
     w.write_utf8(pattern);

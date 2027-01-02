@@ -343,6 +343,51 @@ unsafe extern "C" {
         editor_handle: isize,
         out_size: *mut usize,
     ) -> *const u8;
+    pub fn editor_set_batch_line_links(
+        editor_handle: isize,
+        data: *const u8,
+        size: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_clear_links(
+        editor_handle: isize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_get_link_target_at(
+        editor_handle: isize,
+        line: usize,
+        column: usize,
+    ) -> *const c_char;
+    pub fn editor_set_batch_line_codelens(
+        editor_handle: isize,
+        data: *const u8,
+        size: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_clear_codelens(
+        editor_handle: isize,
+        out_size: *mut usize,
+    ) -> *const u8;
+
+    // Linked editing / VS Code snippets
+    pub fn editor_insert_snippet(
+        editor_handle: isize,
+        snippet_template: *const c_char,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_is_in_linked_editing(editor_handle: isize) -> c_int;
+    pub fn editor_linked_editing_next(
+        editor_handle: isize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_linked_editing_prev(
+        editor_handle: isize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_cancel_linked_editing(
+        editor_handle: isize,
+        out_size: *mut usize,
+    ) -> *const u8;
 
     // Code folding, structural guides & bracket matching
     pub fn editor_set_indent_guides(

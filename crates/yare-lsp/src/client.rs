@@ -11,15 +11,17 @@ use yare_remote::StdioEvent;
 use crate::framing::{LspFrameDecoder, encode_lsp_message};
 use crate::transport::LspTransport;
 use crate::types::{
-    LspCodeAction, LspCompletionItem, LspContentChange, LspDiagnostic, LspDocumentDiagnosticReport,
-    LspDocumentHighlight, LspDocumentSymbol, LspEvent, LspFileChangeType, LspFoldingRange,
-    LspHover, LspInlayHint, LspLocation, LspPrepareRename, LspRange, LspSemanticToken,
-    LspSemanticTokensLegend, LspSignatureHelp, LspTextDocumentSyncKind, LspTextEdit,
-    LspWorkspaceEdit, decode_semantic_tokens, extract_markup_text, parse_code_action,
+    LspCodeAction, LspCodeLens, LspCompletionItem, LspContentChange, LspDiagnostic,
+    LspDocumentDiagnosticReport, LspDocumentHighlight, LspDocumentLink, LspDocumentSymbol,
+    LspEvent, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint, LspLocation,
+    LspPrepareRename, LspRange, LspSemanticToken, LspSemanticTokensLegend, LspSignatureHelp,
+    LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
+    decode_semantic_tokens, extract_markup_text, parse_code_action, parse_code_lens,
     parse_completion_item, parse_diagnostic, parse_document_diagnostic_report,
-    parse_document_highlight, parse_document_symbols, parse_folding_range, parse_inlay_hint,
-    parse_locations, parse_prepare_rename, parse_progress, parse_range, parse_signature_help,
-    parse_text_edit, parse_workspace_edit, sort_text_edits_descending,
+    parse_document_highlight, parse_document_link, parse_document_symbols, parse_folding_range,
+    parse_inlay_hint, parse_locations, parse_prepare_rename, parse_progress, parse_range,
+    parse_signature_help, parse_text_edit, parse_workspace_edit, parse_workspace_symbols,
+    sort_text_edits_descending,
 };
 
 type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
@@ -47,6 +49,12 @@ pub struct LspClient {
     supports_implementation: bool,
     supports_type_definition: bool,
     supports_document_symbol: bool,
+    supports_workspace_symbol: bool,
+    supports_document_link: bool,
+    supports_document_link_resolve: bool,
+    supports_code_lens: bool,
+    supports_code_lens_resolve: bool,
+    supports_execute_command: bool,
     supports_code_action: bool,
     supports_code_action_resolve: bool,
     supports_rename: bool,
@@ -163,6 +171,12 @@ impl LspClient {
             supports_implementation: false,
             supports_type_definition: false,
             supports_document_symbol: false,
+            supports_workspace_symbol: false,
+            supports_document_link: false,
+            supports_document_link_resolve: false,
+            supports_code_lens: false,
+            supports_code_lens_resolve: false,
+            supports_execute_command: false,
             supports_code_action: false,
             supports_code_action_resolve: false,
             supports_rename: false,
@@ -243,6 +257,13 @@ impl LspClient {
                     "inlayHint": {
                         "dynamicRegistration": false
                     },
+                    "documentLink": {
+                        "dynamicRegistration": false,
+                        "tooltipSupport": true
+                    },
+                    "codeLens": {
+                        "dynamicRegistration": false
+                    },
                     "codeAction": {
                         "dynamicRegistration": false,
                         "isPreferredSupport": true,
@@ -319,6 +340,12 @@ impl LspClient {
                 "workspace": {
                     "workspaceFolders": true,
                     "configuration": true,
+                    "symbol": {
+                        "dynamicRegistration": false
+                    },
+                    "executeCommand": {
+                        "dynamicRegistration": false
+                    },
                     "didChangeWatchedFiles": {
                         "dynamicRegistration": true,
                         "relativePatternSupport": true
@@ -412,6 +439,28 @@ impl LspClient {
             client.supports_implementation = cap_enabled("implementationProvider");
             client.supports_type_definition = cap_enabled("typeDefinitionProvider");
             client.supports_document_symbol = cap_enabled("documentSymbolProvider");
+            client.supports_workspace_symbol = cap_enabled("workspaceSymbolProvider");
+            if let Some(dl_cap) = caps.get("documentLinkProvider")
+                && !dl_cap.is_null()
+                && dl_cap.as_bool() != Some(false)
+            {
+                client.supports_document_link = true;
+                client.supports_document_link_resolve = dl_cap
+                    .get("resolveProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            if let Some(cl_cap) = caps.get("codeLensProvider")
+                && !cl_cap.is_null()
+                && cl_cap.as_bool() != Some(false)
+            {
+                client.supports_code_lens = true;
+                client.supports_code_lens_resolve = cl_cap
+                    .get("resolveProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            client.supports_execute_command = cap_enabled("executeCommandProvider");
             if let Some(ca_cap) = caps.get("codeActionProvider")
                 && !ca_cap.is_null()
                 && ca_cap.as_bool() != Some(false)
@@ -577,6 +626,30 @@ impl LspClient {
 
     pub fn supports_document_symbol(&self) -> bool {
         self.supports_document_symbol
+    }
+
+    pub fn supports_workspace_symbol(&self) -> bool {
+        self.supports_workspace_symbol
+    }
+
+    pub fn supports_document_link(&self) -> bool {
+        self.supports_document_link
+    }
+
+    pub fn supports_document_link_resolve(&self) -> bool {
+        self.supports_document_link_resolve
+    }
+
+    pub fn supports_code_lens(&self) -> bool {
+        self.supports_code_lens
+    }
+
+    pub fn supports_code_lens_resolve(&self) -> bool {
+        self.supports_code_lens_resolve
+    }
+
+    pub fn supports_execute_command(&self) -> bool {
+        self.supports_execute_command
     }
 
     pub fn supports_code_action(&self) -> bool {
@@ -1089,6 +1162,94 @@ impl LspClient {
             )
             .await?;
         Ok(parse_document_symbols(&val))
+    }
+
+    /// Searches symbols across the entire workspace (`workspace/symbol`).
+    pub async fn workspace_symbols(&self, query: &str) -> Result<Vec<LspWorkspaceSymbol>> {
+        if !self.supports_workspace_symbol {
+            return Ok(Vec::new());
+        }
+        let params = json!({ "query": query });
+        let val = self
+            .request_with_timeout("workspace/symbol", params, Duration::from_secs(6))
+            .await?;
+        let mut syms = parse_workspace_symbols(&val);
+        syms.truncate(120);
+        Ok(syms)
+    }
+
+    /// Requests clickable document links (`textDocument/documentLink`).
+    pub async fn document_links(&self, uri: &str) -> Result<Vec<LspDocumentLink>> {
+        if !self.supports_document_link {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+        });
+        let val = self
+            .request_with_timeout("textDocument/documentLink", params, Duration::from_secs(5))
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr.iter().filter_map(parse_document_link).collect())
+    }
+
+    /// Resolves a lazy `DocumentLink`'s target URL/URI (`documentLink/resolve`).
+    pub async fn resolve_document_link(&self, raw_link: &Value) -> Result<Option<LspDocumentLink>> {
+        if !self.supports_document_link_resolve {
+            return Ok(None);
+        }
+        let val = self
+            .request_with_timeout(
+                "documentLink/resolve",
+                raw_link.clone(),
+                Duration::from_secs(5),
+            )
+            .await?;
+        Ok(parse_document_link(&val))
+    }
+
+    /// Requests inline CodeLens annotations (`textDocument/codeLens`).
+    pub async fn code_lenses(&self, uri: &str) -> Result<Vec<LspCodeLens>> {
+        if !self.supports_code_lens {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+        });
+        let val = self
+            .request_with_timeout("textDocument/codeLens", params, Duration::from_secs(5))
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr.iter().filter_map(parse_code_lens).collect())
+    }
+
+    /// Resolves a lazy `CodeLens`'s title and command (`codeLens/resolve`).
+    pub async fn resolve_code_lens(&self, raw_lens: &Value) -> Result<Option<LspCodeLens>> {
+        if !self.supports_code_lens_resolve {
+            return Ok(None);
+        }
+        let val = self
+            .request_with_timeout(
+                "codeLens/resolve",
+                raw_lens.clone(),
+                Duration::from_secs(5),
+            )
+            .await?;
+        Ok(parse_code_lens(&val))
+    }
+
+    /// Executes an LSP server command (`workspace/executeCommand`).
+    pub async fn execute_command(&self, command: &str, arguments: &[Value]) -> Result<Value> {
+        let params = json!({
+            "command": command,
+            "arguments": arguments,
+        });
+        self.request_with_timeout("workspace/executeCommand", params, Duration::from_secs(10))
+            .await
     }
 
     /// Requests Quick Fixes and refactorings at `range` (`textDocument/codeAction`).

@@ -448,6 +448,24 @@ impl UiTheme {
                 border_color: argb(0xCC, 0x88, 0x88, 0x88),
                 ..Default::default()
             },
+            linked_editing_active: RangeEffectStyle {
+                background_color: if self.is_light {
+                    argb(0x30, 0x00, 0x66, 0xCC)
+                } else {
+                    argb(0x44, 0x3B, 0x82, 0xF6)
+                },
+                border_color: color32_to_argb(self.accent_blue),
+                ..Default::default()
+            },
+            linked_editing_inactive: RangeEffectStyle {
+                background_color: if self.is_light {
+                    argb(0x18, 0x64, 0x74, 0x8B)
+                } else {
+                    argb(0x28, 0x64, 0x74, 0x8B)
+                },
+                border_color: color32_to_argb(self.border_strong),
+                ..Default::default()
+            },
             ime_composition: RangeEffectStyle {
                 underline_color: color32_to_argb(self.accent_blue),
                 underline_style: RangeEffectUnderlineStyle::Solid as i32,
@@ -473,7 +491,6 @@ impl UiTheme {
                 underline_style: RangeEffectUnderlineStyle::Dashed as i32,
                 ..Default::default()
             },
-            ..Default::default()
         }
     }
 

@@ -137,6 +137,8 @@ pub struct LspCompletionItem {
     pub text_edit: Option<LspTextEdit>,
     pub additional_text_edits: Vec<LspTextEdit>,
     pub is_snippet: bool,
+    /// Raw VS Code snippet template (`$1`, `${1:name}`, `$0`) retained for SweetEditor LinkedEditing.
+    pub raw_snippet: Option<String>,
     /// Optional raw JSON item retained for lazy `completionItem/resolve` (e.g. auto-imports).
     pub raw_item: Option<Value>,
 }
@@ -311,28 +313,63 @@ pub struct LspDocumentSymbol {
 
 impl LspDocumentSymbol {
     pub fn kind_badge(&self) -> &'static str {
-        match self.kind {
-            2 => "mod",
-            3 => "ns",
-            4 => "pkg",
-            5 => "cls",
-            6 => "mth",
-            7 => "prp",
-            8 => "fld",
-            9 => "new",
-            10 => "enm",
-            11 => "ifc",
-            12 => "fn",
-            13 => "var",
-            14 => "cst",
-            22 => "mem",
-            23 => "str",
-            24 => "evt",
-            25 => "op",
-            26 => "typ",
-            _ => "sym",
-        }
+        symbol_kind_badge(self.kind)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspWorkspaceSymbol {
+    pub name: String,
+    pub kind: u32,
+    pub container_name: Option<String>,
+    pub location: LspLocation,
+}
+
+impl LspWorkspaceSymbol {
+    pub fn kind_badge(&self) -> &'static str {
+        symbol_kind_badge(self.kind)
+    }
+}
+
+fn symbol_kind_badge(kind: u32) -> &'static str {
+    match kind {
+        2 => "mod",
+        3 => "ns",
+        4 => "pkg",
+        5 => "cls",
+        6 => "mth",
+        7 => "prp",
+        8 => "fld",
+        9 => "new",
+        10 => "enm",
+        11 => "ifc",
+        12 => "fn",
+        13 => "var",
+        14 => "cst",
+        22 => "mem",
+        23 => "str",
+        24 => "evt",
+        25 => "op",
+        26 => "typ",
+        _ => "sym",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDocumentLink {
+    pub range: LspRange,
+    pub target: Option<String>,
+    pub tooltip: Option<String>,
+    pub raw_link: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCodeLens {
+    pub range: LspRange,
+    pub title: Option<String>,
+    pub command: Option<String>,
+    pub arguments: Vec<Value>,
+    pub raw_lens: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -630,10 +667,12 @@ pub(crate) fn parse_completion_item(v: &Value) -> Option<LspCompletionItem> {
         .and_then(Value::as_u64)
         .is_some_and(|fmt| fmt == 2);
 
+    let mut raw_snippet: Option<String> = None;
     let text_edit = v.get("textEdit").and_then(|te| {
         let range = parse_range(te.get("range").or_else(|| te.get("replace"))?)?;
         let raw = te.get("newText")?.as_str()?;
         let new_text = if is_snippet {
+            raw_snippet = Some(raw.to_string());
             strip_snippet_placeholders(raw)
         } else {
             raw.to_string()
@@ -646,6 +685,9 @@ pub(crate) fn parse_completion_item(v: &Value) -> Option<LspCompletionItem> {
         .and_then(Value::as_str)
         .unwrap_or(&label);
     let insert_text = if is_snippet {
+        if raw_snippet.is_none() {
+            raw_snippet = Some(raw_insert.to_string());
+        }
         strip_snippet_placeholders(raw_insert)
     } else {
         raw_insert.to_string()
@@ -683,6 +725,7 @@ pub(crate) fn parse_completion_item(v: &Value) -> Option<LspCompletionItem> {
         text_edit,
         additional_text_edits,
         is_snippet,
+        raw_snippet,
         raw_item: None,
     })
 }
@@ -1025,6 +1068,93 @@ pub(crate) fn parse_document_symbols(v: &Value) -> Vec<LspDocumentSymbol> {
     let mut out = Vec::new();
     flatten_hierarchical(arr, None, 0, &mut out);
     out
+}
+
+pub(crate) fn parse_workspace_symbols(v: &Value) -> Vec<LspWorkspaceSymbol> {
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.to_string();
+            let kind = item.get("kind").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let container_name = item
+                .get("containerName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let loc = item.get("location")?;
+            let uri = loc.get("uri")?.as_str()?.to_string();
+            let range = loc
+                .get("range")
+                .and_then(parse_range)
+                .unwrap_or_default();
+            Some(LspWorkspaceSymbol {
+                name,
+                kind,
+                container_name,
+                location: LspLocation { uri, range },
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn parse_document_link(v: &Value) -> Option<LspDocumentLink> {
+    let range = parse_range(v.get("range")?)?;
+    let target = v
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let tooltip = v
+        .get("tooltip")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let raw_link = if target.is_none() {
+        Some(v.clone())
+    } else {
+        None
+    };
+    Some(LspDocumentLink {
+        range,
+        target,
+        tooltip,
+        raw_link,
+    })
+}
+
+pub(crate) fn parse_code_lens(v: &Value) -> Option<LspCodeLens> {
+    let range = parse_range(v.get("range")?)?;
+    let cmd_obj = v.get("command");
+    let title = cmd_obj
+        .and_then(|c| c.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let command = cmd_obj
+        .and_then(|c| c.get("command"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let arguments = cmd_obj
+        .and_then(|c| c.get("arguments"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let raw_lens = if title.is_none() {
+        Some(v.clone())
+    } else {
+        None
+    };
+    Some(LspCodeLens {
+        range,
+        title,
+        command,
+        arguments,
+        raw_lens,
+    })
 }
 
 pub(crate) fn parse_text_edit(v: &Value) -> Option<LspTextEdit> {
