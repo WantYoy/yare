@@ -1,31 +1,15 @@
 use std::path::Path;
 
 use egui::{Align2, Pos2, RichText, Sense, Stroke, Vec2, Window};
-use yare_remote::{EntryKind, RemoteEntry, join_remote_path, parent_remote_path};
+use yare_remote::{EntryKind, join_remote_path, parent_remote_path};
+#[cfg(test)]
+use yare_remote::RemoteEntry;
 
 use crate::local_fs::{join_local_path, parent_local_path};
 use crate::state::{ExplorerMode, FileTreeState, FsDialogState};
 use crate::ui::theme;
 
-pub enum FileTreeAction {
-    SwitchMode(ExplorerMode),
-    OpenLocalFolderDialog,
-    AddWorkspaceFolderDialog,
-    SelectWorkspaceFolder(String),
-    RemoveWorkspaceFolder(String),
-    OpenLocalFileDialog,
-    NewUntitledFile,
-    OpenConnectModal,
-    ChangeRoot(String),
-    RefreshDir(String),
-    ExpandDir(String),
-    OpenFile(RemoteEntry),
-    CreateFile { parent_dir: String, path: String },
-    CreateDir { parent_dir: String, path: String },
-    Rename { old_path: String, new_path: String },
-    Delete(RemoteEntry),
-    OpenTerminalInDir(String),
-}
+pub use yare_workbench::actions::FileTreeAction;
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_file_tree(

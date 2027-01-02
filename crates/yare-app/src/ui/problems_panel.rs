@@ -1,20 +1,9 @@
 use egui::{Align2, Pos2, RichText, Sense, Vec2};
-use yare_lsp::{LspDiagnostic, LspSeverity};
+use yare_lsp::LspSeverity;
 
 use crate::ui::theme;
 
-pub struct ProblemEntry {
-    pub path: String,
-    pub is_remote: bool,
-    pub diagnostic: LspDiagnostic,
-}
-
-pub struct ProblemJump {
-    pub path: String,
-    pub is_remote: bool,
-    pub line: usize,
-    pub column: usize,
-}
+pub use yare_workbench::actions::{ProblemEntry, ProblemJump};
 
 pub fn show_problems_panel(ui: &mut egui::Ui, problems: &[ProblemEntry]) -> Option<ProblemJump> {
     let mut jump = None;

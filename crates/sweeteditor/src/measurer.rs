@@ -17,6 +17,24 @@ pub trait TextMeasurer {
     fn font_metrics(&mut self) -> FontMetrics;
 }
 
+impl TextMeasurer for Box<dyn TextMeasurer> {
+    fn measure_text_width(&mut self, text: &str, font_style: i32) -> f32 {
+        (**self).measure_text_width(text, font_style)
+    }
+
+    fn measure_inlay_hint_width(&mut self, text: &str) -> f32 {
+        (**self).measure_inlay_hint_width(text)
+    }
+
+    fn measure_icon_width(&mut self, icon_id: i32) -> f32 {
+        (**self).measure_icon_width(icon_id)
+    }
+
+    fn font_metrics(&mut self) -> FontMetrics {
+        (**self).font_metrics()
+    }
+}
+
 /// Simple deterministic monospace measurer for tests and fallback use.
 #[derive(Debug, Clone, Copy)]
 pub struct FixedMonospaceMeasurer {

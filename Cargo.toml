@@ -12,6 +12,7 @@ members = [
     "crates/yare-syntax",
     "crates/yare-plugin",
     "crates/yare-lsp",
+    "crates/yare-workbench",
     "crates/yare-app",
 ]
 

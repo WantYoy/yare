@@ -373,10 +373,12 @@ pub struct HoverPopupState {
     pub diagnostics: Vec<(LspSeverity, String)>,
     /// True when opened by mouse dwell (auto-closes when pointer leaves symbol & popup).
     pub from_mouse: bool,
-    pub pointer_pos: Option<egui::Pos2>,
+    /// Last hovered screen pointer coordinate `[x, y]` in logical points.
+    pub pointer_pos: Option<[f32; 2]>,
     pub pointer_still_since: Option<Instant>,
     pub queried_pos: Option<(usize, usize)>,
-    pub popup_rect: Option<egui::Rect>,
+    /// Last rendered popup bounding box `[min_x, min_y, max_x, max_y]` in logical points.
+    pub popup_rect: Option<[f32; 4]>,
 }
 
 pub struct PendingGoto {
@@ -761,32 +763,37 @@ pub struct EditorTab {
     pub mouse_primary_down: bool,
 }
 
-#[derive(Clone)]
-pub struct CachedBgRect {
-    pub row: u16,
-    pub col_start: u16,
-    pub col_span: u16,
-    pub color: egui::Color32,
+/// Extracts the identifier prefix immediately preceding the active caret in `tab`.
+pub fn extract_identifier_prefix(tab: &EditorTab) -> String {
+    let Some(doc) = tab.editor.document() else {
+        return String::new();
+    };
+    let pos = tab.editor.cursor_position();
+    let line_idx = pos.line.max(0) as usize;
+    let col_utf16 = pos.column.max(0) as usize;
+    let text = doc.text_utf8();
+    let Some(line_str) = text.split('\n').nth(line_idx) else {
+        return String::new();
+    };
+    let line_clean = line_str.strip_suffix('\r').unwrap_or(line_str);
+    let byte_end = utf16_col_to_byte_idx(line_clean, col_utf16);
+    let before = &line_clean[..byte_end];
+    let start = before
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    before[start..].to_string()
 }
 
-#[derive(Clone)]
-pub struct CachedTextRun {
-    pub row: u16,
-    pub col_start: u16,
-    pub col_span: u16,
-    pub color: egui::Color32,
-    pub underline: bool,
-    pub galley: Arc<egui::Galley>,
-}
-
-#[derive(Default)]
-pub struct CachedTerminalGrid {
-    pub revision: u64,
-    pub rows: u16,
-    pub cols: u16,
-    pub font_size_bits: u32,
-    pub bg_rects: Vec<CachedBgRect>,
-    pub text_runs: Vec<CachedTextRun>,
+pub fn utf16_col_to_byte_idx(line: &str, col_utf16: usize) -> usize {
+    let mut acc = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if acc >= col_utf16 {
+            return byte_idx;
+        }
+        acc += ch.len_utf16();
+    }
+    line.len()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -839,7 +846,8 @@ pub struct TerminalTab {
     pub exit_code: Option<u32>,
     pub scrollback_offset: usize,
     pub render_revision: u64,
-    pub render_cache: CachedTerminalGrid,
+    /// Opaque frontend-owned render cache slot (downcast by the active UI backend).
+    pub render_cache: Option<Box<dyn std::any::Any + Send>>,
     pub initial_resize_sent: bool,
     pub pending_remote_resize: Option<(u16, u16)>,
     pub last_resize_at: Option<Instant>,
@@ -865,7 +873,7 @@ impl TerminalTab {
             exit_code: None,
             scrollback_offset: 0,
             render_revision: 1,
-            render_cache: CachedTerminalGrid::default(),
+            render_cache: None,
             initial_resize_sent: false,
             pending_remote_resize: None,
             last_resize_at: None,

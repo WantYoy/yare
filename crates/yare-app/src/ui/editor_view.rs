@@ -16,11 +16,63 @@ use yare_lsp::{LspCompletionItem, LspSeverity};
 use crate::state::{CompletionPopupState, EditorTab, FindBarState, HoverPopupState};
 use crate::ui::theme;
 
-/// Implements SweetEditor's `TextMeasurer` against egui's font shaping engine.
+/// Implements SweetEditor's `TextMeasurer` against egui's font shaping engine (borrowed ctx).
 pub struct EguiTextMeasurer<'a> {
     ctx: &'a egui::Context,
     font_size: f32,
     cached_row_height: Option<f32>,
+}
+
+/// Owned variant of [`EguiTextMeasurer`] for [`yare_workbench::TextMeasurerFactory`].
+pub struct OwnedEguiTextMeasurer {
+    ctx: egui::Context,
+    font_size: f32,
+    cached_row_height: Option<f32>,
+}
+
+impl OwnedEguiTextMeasurer {
+    pub fn new(ctx: egui::Context, font_size: f32) -> Self {
+        Self {
+            ctx,
+            font_size,
+            cached_row_height: None,
+        }
+    }
+}
+
+impl TextMeasurer for OwnedEguiTextMeasurer {
+    fn measure_text_width(&mut self, text: &str, font_style: i32) -> f32 {
+        let mut inner = EguiTextMeasurer {
+            ctx: &self.ctx,
+            font_size: self.font_size,
+            cached_row_height: self.cached_row_height,
+        };
+        let w = inner.measure_text_width(text, font_style);
+        self.cached_row_height = inner.cached_row_height;
+        w
+    }
+
+    fn measure_inlay_hint_width(&mut self, text: &str) -> f32 {
+        let mut inner = EguiTextMeasurer {
+            ctx: &self.ctx,
+            font_size: self.font_size,
+            cached_row_height: self.cached_row_height,
+        };
+        let w = inner.measure_inlay_hint_width(text);
+        self.cached_row_height = inner.cached_row_height;
+        w
+    }
+
+    fn font_metrics(&mut self) -> FontMetrics {
+        let mut inner = EguiTextMeasurer {
+            ctx: &self.ctx,
+            font_size: self.font_size,
+            cached_row_height: self.cached_row_height,
+        };
+        let m = inner.font_metrics();
+        self.cached_row_height = inner.cached_row_height;
+        m
+    }
 }
 
 impl<'a> EguiTextMeasurer<'a> {
@@ -929,9 +981,11 @@ pub fn show_editor_view(
             let any_down = ui.input(|i| i.pointer.any_down());
             let pointer_in_popup = hover.open
                 && hover_pos.is_some_and(|p| {
-                    hover
-                        .popup_rect
-                        .is_some_and(|r| r.expand(12.0).contains(p))
+                    hover.popup_rect.is_some_and(|r| {
+                        Rect::from_min_max(Pos2::new(r[0], r[1]), Pos2::new(r[2], r[3]))
+                            .expand(12.0)
+                            .contains(p)
+                    })
                 });
             if pointer_in_popup {
                 // Keep sticky hover card open while user moves mouse inside it to read/scroll
@@ -941,9 +995,9 @@ pub fn show_editor_view(
             {
                 let moved = hover
                     .pointer_pos
-                    .is_none_or(|prev| prev.distance(pos) > 4.0);
+                    .is_none_or(|prev| Pos2::new(prev[0], prev[1]).distance(pos) > 4.0);
                 if moved {
-                    hover.pointer_pos = Some(pos);
+                    hover.pointer_pos = Some([pos.x, pos.y]);
                     hover.pointer_still_since = Some(Instant::now());
                     if hover.open && hover.from_mouse {
                         let still_same_symbol = hit_test_render_model(
@@ -2139,7 +2193,8 @@ fn show_hover_popup(
             });
     });
     if hover.open {
-        hover.popup_rect = Some(area_resp.response.rect);
+        let r = area_resp.response.rect;
+        hover.popup_rect = Some([r.min.x, r.min.y, r.max.x, r.max.y]);
     }
 }
 
@@ -2267,37 +2322,7 @@ fn completion_kind_color(kind: u32) -> Color32 {
     }
 }
 
-pub fn extract_identifier_prefix(tab: &EditorTab) -> String {
-    let Some(doc) = tab.editor.document() else {
-        return String::new();
-    };
-    let pos = tab.editor.cursor_position();
-    let line_idx = pos.line.max(0) as usize;
-    let col_utf16 = pos.column.max(0) as usize;
-    let text = doc.text_utf8();
-    let Some(line_str) = text.split('\n').nth(line_idx) else {
-        return String::new();
-    };
-    let line_clean = line_str.strip_suffix('\r').unwrap_or(line_str);
-    let byte_end = utf16_col_to_byte_idx(line_clean, col_utf16);
-    let before = &line_clean[..byte_end];
-    let start = before
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
-        .unwrap_or(0);
-    before[start..].to_string()
-}
-
-fn utf16_col_to_byte_idx(line: &str, col_utf16: usize) -> usize {
-    let mut acc = 0usize;
-    for (byte_idx, ch) in line.char_indices() {
-        if acc >= col_utf16 {
-            return byte_idx;
-        }
-        acc += ch.len_utf16();
-    }
-    line.len()
-}
+pub use yare_workbench::state::{extract_identifier_prefix, utf16_col_to_byte_idx};
 
 fn filter_completion_indices(items: &[LspCompletionItem], prefix: &str) -> Vec<usize> {
     if prefix.is_empty() {

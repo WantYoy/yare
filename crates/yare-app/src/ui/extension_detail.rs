@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use egui::{CornerRadius, Pos2, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2};
 use yare_plugin::{
     GrammarEngine, InstallScope, InstalledPlugin, LspBinarySource, LspInstallMethod,
@@ -13,40 +11,7 @@ use crate::state::{
 use crate::ui::plugins_panel::PluginRuntimeStatus;
 use crate::ui::theme;
 
-pub enum ExtensionDetailAction {
-    Close,
-    InstallOpenVsx(Box<OpenVsxExtension>),
-    ToggleEnabled {
-        id: String,
-        enabled: bool,
-    },
-    RemovePlugin {
-        id: String,
-        manifest_path: PathBuf,
-    },
-    OpenManifest(PathBuf),
-    OpenDirectory(PathBuf),
-    ApplyTheme(Option<String>),
-    SaveLspConfig {
-        ext_root: PathBuf,
-        plugin_id: String,
-        lsp: Option<Box<PluginLspConfig>>,
-    },
-    RestartLsp(String),
-    ProbeEnvironment,
-    CheckLspBinary(String),
-    CheckUpstreamUpdate(String),
-    InstallLspServer {
-        plugin_id: String,
-        plugin_name: String,
-        command: String,
-        interactive: bool,
-    },
-    UninstallLspSandbox {
-        plugin_id: String,
-        plugin_name: String,
-    },
-}
+pub use yare_workbench::actions::ExtensionDetailAction;
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_extension_detail(

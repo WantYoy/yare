@@ -1,12 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod crash;
-mod dialogs;
 mod fonts;
-mod local_fs;
-mod state;
 mod ui;
+
+pub use yare_workbench::{crash, dialogs, local_fs, state};
 
 use std::path::PathBuf;
 

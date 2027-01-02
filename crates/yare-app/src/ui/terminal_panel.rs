@@ -1,4 +1,5 @@
 use std::num::NonZeroU16;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -6,11 +7,50 @@ use egui::{
     RichText, Sense, Vec2,
 };
 
-use crate::state::{
-    CachedBgRect, CachedTerminalGrid, CachedTextRun, TerminalPoint, TerminalSelection,
-    TerminalSelectionMode, TerminalTab,
-};
+use crate::state::{TerminalPoint, TerminalSelection, TerminalSelectionMode, TerminalTab};
 use crate::ui::theme;
+
+#[derive(Clone)]
+struct CachedBgRect {
+    row: u16,
+    col_start: u16,
+    col_span: u16,
+    color: Color32,
+}
+
+#[derive(Clone)]
+struct CachedTextRun {
+    row: u16,
+    col_start: u16,
+    col_span: u16,
+    color: Color32,
+    underline: bool,
+    galley: Arc<egui::Galley>,
+}
+
+#[derive(Default)]
+struct CachedTerminalGrid {
+    revision: u64,
+    rows: u16,
+    cols: u16,
+    font_size_bits: u32,
+    bg_rects: Vec<CachedBgRect>,
+    text_runs: Vec<CachedTextRun>,
+}
+
+fn terminal_cache_mut(
+    slot: &mut Option<Box<dyn std::any::Any + Send>>,
+) -> &mut CachedTerminalGrid {
+    let needs_init = slot
+        .as_ref()
+        .is_none_or(|b| !b.is::<CachedTerminalGrid>());
+    if needs_init {
+        *slot = Some(Box::new(CachedTerminalGrid::default()));
+    }
+    slot.as_mut()
+        .and_then(|b| b.downcast_mut::<CachedTerminalGrid>())
+        .expect("terminal cache initialized")
+}
 
 pub enum TerminalPanelAction {
     NewTerminal,
@@ -485,10 +525,11 @@ pub fn show_terminal_panel(
     };
 
     let font_size_bits = font_size.to_bits();
-    if term.render_cache.revision != term.render_revision
-        || term.render_cache.rows != rows
-        || term.render_cache.cols != cols
-        || term.render_cache.font_size_bits != font_size_bits
+    let cache = terminal_cache_mut(&mut term.render_cache);
+    if cache.revision != term.render_revision
+        || cache.rows != rows
+        || cache.cols != cols
+        || cache.font_size_bits != font_size_bits
     {
         rebuild_terminal_cache(
             ui.ctx(),
@@ -496,12 +537,12 @@ pub fn show_terminal_panel(
             &font_id,
             font_size_bits,
             term.render_revision,
-            &mut term.render_cache,
+            cache,
         );
     }
 
     // 1. Batched non-default cell background rectangles
-    for bg in &term.render_cache.bg_rects {
+    for bg in &cache.bg_rects {
         let x = origin.x + f32::from(bg.col_start) * cell_w;
         let y = origin.y + f32::from(bg.row) * cell_h;
         painter.rect_filled(
@@ -546,7 +587,7 @@ pub fn show_terminal_panel(
     }
 
     // 2. Cached row-batched text galleys + underlines
-    for run in &term.render_cache.text_runs {
+    for run in &cache.text_runs {
         let x = origin.x + f32::from(run.col_start) * cell_w;
         let y = origin.y + f32::from(run.row) * cell_h;
         painter.galley(Pos2::new(x, y), run.galley.clone(), run.color);
@@ -1700,7 +1741,7 @@ mod tests {
         // Initial render flushes initial resize & builds batched row cache (1 run for the whole ASCII line!)
         run_at_width(&mut terminals, 720.0, false);
         assert_eq!(
-            terminals[0].render_cache.text_runs.len(),
+            terminal_cache_mut(&mut terminals[0].render_cache).text_runs.len(),
             1,
             "entire ASCII sentence should be batched into 1 galley instead of per-cell galleys"
         );

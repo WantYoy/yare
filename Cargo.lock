@@ -6568,7 +6568,6 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui",
- "rfd",
  "serde",
  "sweeteditor",
  "tokio",
@@ -6580,6 +6579,7 @@ dependencies = [
  "yare-plugin",
  "yare-remote",
  "yare-syntax",
+ "yare-workbench",
 ]
 
 [[package]]
@@ -6690,6 +6690,24 @@ dependencies = [
  "syntect",
  "tracing",
  "yare-plugin",
+]
+
+[[package]]
+name = "yare-workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sweeteditor",
+ "tokio",
+ "tracing",
+ "vt100",
+ "yare-lsp",
+ "yare-plugin",
+ "yare-remote",
+ "yare-syntax",
 ]
 
 [[package]]

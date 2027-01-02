@@ -1,69 +1,18 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use egui::{CornerRadius, Pos2, RichText, ScrollArea, Stroke, Vec2};
+#[cfg(test)]
+use yare_plugin::OpenVsxExtension;
 use yare_plugin::{
-    GrammarEngine, InstallScope, OpenVsxExtension, PluginFormat, PluginLanguage, PluginLspConfig,
-    PluginManifest, PluginRegistry, PluginSource, ResolvedBinarySource, TargetEnvironment,
+    GrammarEngine, InstallScope, PluginFormat, PluginLanguage, PluginLspConfig, PluginManifest, PluginRegistry, PluginSource, ResolvedBinarySource, TargetEnvironment,
     is_newer_version,
 };
 
 use crate::state::{LspBinaryStatus, LspUpstreamStatus, PluginFormState, PluginsPanelTab};
 use crate::ui::theme;
 
-#[derive(Debug, Clone)]
-pub enum PluginRuntimeStatus {
-    Running {
-        scope: &'static str,
-        server_name: String,
-        semantic_tokens: bool,
-        folding: bool,
-        formatting: bool,
-    },
-    Starting {
-        scope: &'static str,
-    },
-    Failed {
-        scope: &'static str,
-        error: String,
-    },
-}
-
-pub enum PluginsPanelAction {
-    Reload,
-    ImportExtensionDialog,
-    OpenInstalledDetail(String),
-    OpenOpenVsxDetail(Box<OpenVsxExtension>),
-    ToggleEnabled {
-        id: String,
-        enabled: bool,
-    },
-    RemovePlugin {
-        id: String,
-        manifest_path: PathBuf,
-    },
-    CreatePlugin(Box<PluginManifest>),
-    EditManifest(PathBuf),
-    RestartLsp(String),
-    InstallLspServer {
-        plugin_id: String,
-        plugin_name: String,
-        command: String,
-        interactive: bool,
-    },
-    OpenPluginsFolder,
-    ApplyTheme(Option<String>),
-    SaveExtensionLsp {
-        ext_root: PathBuf,
-        plugin_id: String,
-        lsp: Option<Box<PluginLspConfig>>,
-    },
-    SearchOpenVsx {
-        query: String,
-        category: String,
-    },
-    InstallOpenVsx(Box<OpenVsxExtension>),
-}
+pub use yare_workbench::actions::{PluginRuntimeStatus, PluginsPanelAction};
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_plugins_panel(
