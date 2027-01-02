@@ -1524,7 +1524,11 @@ fn show_find_bar(
                             tab.dirty = true;
                             tab.needs_highlight = true;
                             tab.last_edit_at = Some(Instant::now());
+                            tab.lsp_dirty_sync = true;
+                            tab.last_lsp_edit_at = Some(Instant::now());
                             tab.pending_text_changes
+                                .extend(res.text_changes.iter().cloned());
+                            tab.pending_lsp_changes
                                 .extend(res.text_changes.iter().cloned());
                         }
                         find_bar.last_state = tab.editor.search_state().ok();
@@ -1540,7 +1544,11 @@ fn show_find_bar(
                             tab.dirty = true;
                             tab.needs_highlight = true;
                             tab.last_edit_at = Some(Instant::now());
+                            tab.lsp_dirty_sync = true;
+                            tab.last_lsp_edit_at = Some(Instant::now());
                             tab.pending_text_changes
+                                .extend(res.text_changes.iter().cloned());
+                            tab.pending_lsp_changes
                                 .extend(res.text_changes.iter().cloned());
                         }
                         find_bar.last_state = tab.editor.search_state().ok();
@@ -1923,6 +1931,7 @@ fn apply_action_result(
         tab.lsp_dirty_sync = true;
         tab.last_lsp_edit_at = Some(Instant::now());
         tab.pending_text_changes.extend(res.text_changes.iter().cloned());
+        tab.pending_lsp_changes.extend(res.text_changes.iter().cloned());
     }
     if res.animation_flags != 0 {
         let delay = res.next_animation_delay_ms.max(16) as u64;
@@ -1991,6 +2000,8 @@ mod tests {
             sweetline_viewport_dirty: false,
             sweetline_last_viewport: None,
             pending_text_changes: Vec::new(),
+            pending_lsp_changes: Vec::new(),
+            lsp_force_full_sync: false,
             editor,
             render_model: None,
             dirty: false,
@@ -2006,6 +2017,7 @@ mod tests {
             lsp_opened: false,
             lsp_dirty_sync: false,
             lsp_folding_active: false,
+            lsp_diagnostic_result_id: None,
             last_lsp_edit_at: None,
             diagnostics: Vec::new(),
         }

@@ -11,10 +11,11 @@ use yare_remote::StdioEvent;
 use crate::framing::{LspFrameDecoder, encode_lsp_message};
 use crate::transport::LspTransport;
 use crate::types::{
-    LspCompletionItem, LspEvent, LspFoldingRange, LspHover, LspLocation, LspSemanticToken,
-    LspSemanticTokensLegend, LspTextEdit, decode_semantic_tokens, extract_markup_text,
-    parse_completion_item, parse_diagnostic, parse_folding_range, parse_locations, parse_range,
-    parse_text_edit,
+    LspCompletionItem, LspContentChange, LspDocumentDiagnosticReport, LspEvent, LspFileChangeType,
+    LspFoldingRange, LspHover, LspLocation, LspRange, LspSemanticToken, LspSemanticTokensLegend,
+    LspTextDocumentSyncKind, LspTextEdit, decode_semantic_tokens, extract_markup_text,
+    parse_completion_item, parse_diagnostic, parse_document_diagnostic_report, parse_folding_range,
+    parse_locations, parse_progress, parse_range, parse_text_edit,
 };
 
 type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
@@ -26,8 +27,13 @@ pub struct LspClient {
     pending: PendingMap,
     next_id: AtomicI64,
     trigger_chars: Vec<String>,
+    sync_kind: LspTextDocumentSyncKind,
+    save_include_text: bool,
     supports_formatting: bool,
+    supports_range_formatting: bool,
     supports_folding_range: bool,
+    supports_pull_diagnostics: bool,
+    diagnostic_identifier: Option<String>,
     semantic_tokens_legend: Option<LspSemanticTokensLegend>,
     _closer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -123,8 +129,13 @@ impl LspClient {
             pending,
             next_id: AtomicI64::new(1),
             trigger_chars: vec![".".to_string(), ":".to_string()],
+            sync_kind: LspTextDocumentSyncKind::Full,
+            save_include_text: false,
             supports_formatting: true,
+            supports_range_formatting: false,
             supports_folding_range: false,
+            supports_pull_diagnostics: false,
+            diagnostic_identifier: None,
             semantic_tokens_legend: None,
             _closer: Mutex::new(Some(closer)),
         };
@@ -170,6 +181,9 @@ impl LspClient {
                     "formatting": {
                         "dynamicRegistration": false
                     },
+                    "rangeFormatting": {
+                        "dynamicRegistration": false
+                    },
                     "foldingRange": {
                         "dynamicRegistration": false,
                         "lineFoldingOnly": true,
@@ -179,6 +193,10 @@ impl LspClient {
                         "foldingRange": {
                             "collapsedText": true
                         }
+                    },
+                    "diagnostic": {
+                        "dynamicRegistration": false,
+                        "relatedDocumentSupport": false
                     },
                     "semanticTokens": {
                         "dynamicRegistration": false,
@@ -201,12 +219,19 @@ impl LspClient {
                         "multilineTokenSupport": false
                     },
                     "publishDiagnostics": {
-                        "relatedInformation": false
+                        "relatedInformation": true
                     }
+                },
+                "window": {
+                    "workDoneProgress": true
                 },
                 "workspace": {
                     "workspaceFolders": true,
-                    "configuration": true
+                    "configuration": true,
+                    "didChangeWatchedFiles": {
+                        "dynamicRegistration": true,
+                        "relativePatternSupport": true
+                    }
                 }
             }
         });
@@ -222,6 +247,22 @@ impl LspClient {
             .context("LSP initialize handshake failed")?;
 
         if let Some(caps) = init_res.get("capabilities") {
+            if let Some(sync_cap) = caps.get("textDocumentSync") {
+                let change_kind = sync_cap
+                    .as_u64()
+                    .or_else(|| sync_cap.get("change").and_then(Value::as_u64));
+                client.sync_kind = match change_kind {
+                    Some(0) => LspTextDocumentSyncKind::None,
+                    Some(2) => LspTextDocumentSyncKind::Incremental,
+                    _ => LspTextDocumentSyncKind::Full,
+                };
+                if let Some(save_cap) = sync_cap.get("save") {
+                    client.save_include_text = save_cap
+                        .get("includeText")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                }
+            }
             if let Some(chars) = caps
                 .get("completionProvider")
                 .and_then(|c| c.get("triggerCharacters"))
@@ -240,9 +281,24 @@ impl LspClient {
                 client.supports_formatting =
                     !fmt_cap.is_null() && fmt_cap.as_bool() != Some(false);
             }
+            if let Some(rfmt_cap) = caps.get("documentRangeFormattingProvider") {
+                client.supports_range_formatting =
+                    !rfmt_cap.is_null() && rfmt_cap.as_bool() != Some(false);
+            }
             if let Some(fold_cap) = caps.get("foldingRangeProvider") {
                 client.supports_folding_range =
                     !fold_cap.is_null() && fold_cap.as_bool() != Some(false);
+            }
+            if let Some(diag_cap) = caps.get("diagnosticProvider")
+                && !diag_cap.is_null()
+                && diag_cap.as_bool() != Some(false)
+            {
+                client.supports_pull_diagnostics = true;
+                client.diagnostic_identifier = diag_cap
+                    .get("identifier")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
             }
             if let Some(sem_cap) = caps.get("semanticTokensProvider")
                 && !sem_cap.is_null()
@@ -300,12 +356,32 @@ impl LspClient {
         &self.trigger_chars
     }
 
+    pub fn sync_kind(&self) -> LspTextDocumentSyncKind {
+        self.sync_kind
+    }
+
+    pub fn supports_incremental_sync(&self) -> bool {
+        self.sync_kind == LspTextDocumentSyncKind::Incremental
+    }
+
+    pub fn save_include_text(&self) -> bool {
+        self.save_include_text
+    }
+
     pub fn supports_formatting(&self) -> bool {
         self.supports_formatting
     }
 
+    pub fn supports_range_formatting(&self) -> bool {
+        self.supports_range_formatting
+    }
+
     pub fn supports_folding_range(&self) -> bool {
         self.supports_folding_range
+    }
+
+    pub fn supports_pull_diagnostics(&self) -> bool {
+        self.supports_pull_diagnostics
     }
 
     pub fn supports_semantic_tokens(&self) -> bool {
@@ -327,6 +403,35 @@ impl LspClient {
     }
 
     pub fn did_change(&self, uri: &str, version: i32, text: &str) -> Result<()> {
+        self.did_change_incremental(uri, version, &[LspContentChange::full(text)])
+    }
+
+    /// Sends an ordered batch of incremental or full `TextDocumentContentChangeEvent` deltas.
+    pub fn did_change_incremental(
+        &self,
+        uri: &str,
+        version: i32,
+        changes: &[LspContentChange],
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<Value> = changes
+            .iter()
+            .map(|c| {
+                if let Some(range) = c.range {
+                    json!({
+                        "range": {
+                            "start": { "line": range.start.line, "character": range.start.character },
+                            "end": { "line": range.end.line, "character": range.end.character },
+                        },
+                        "text": c.text,
+                    })
+                } else {
+                    json!({ "text": c.text })
+                }
+            })
+            .collect();
         self.notify(
             "textDocument/didChange",
             json!({
@@ -334,10 +439,28 @@ impl LspClient {
                     "uri": uri,
                     "version": version,
                 },
-                "contentChanges": [{
-                    "text": text,
-                }]
+                "contentChanges": encoded,
             }),
+        )
+    }
+
+    /// Notifies the language server of workspace file create/change/delete events.
+    pub fn did_change_watched_files(&self, changes: &[(String, LspFileChangeType)]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<Value> = changes
+            .iter()
+            .map(|(uri, kind)| {
+                json!({
+                    "uri": uri,
+                    "type": *kind as u32,
+                })
+            })
+            .collect();
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": encoded }),
         )
     }
 
@@ -458,18 +581,64 @@ impl LspClient {
         let val = self
             .request_with_timeout("textDocument/formatting", params, Duration::from_secs(8))
             .await?;
-        let Some(arr) = val.as_array() else {
+        Ok(parse_sorted_text_edits(&val))
+    }
+
+    /// Formats a specific selection range (`textDocument/rangeFormatting`).
+    pub async fn format_range(
+        &self,
+        uri: &str,
+        range: LspRange,
+        tab_size: u8,
+        insert_spaces: bool,
+    ) -> Result<Vec<LspTextEdit>> {
+        if !self.supports_range_formatting {
             return Ok(Vec::new());
-        };
-        let mut edits: Vec<LspTextEdit> = arr.iter().filter_map(parse_text_edit).collect();
-        // Sort bottom-to-top so applying edits sequentially never shifts earlier coordinates.
-        edits.sort_by(|a, b| {
-            b.range
-                .start
-                .cmp(&a.range.start)
-                .then_with(|| b.range.end.cmp(&a.range.end))
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": range.start.line, "character": range.start.character },
+                "end": { "line": range.end.line, "character": range.end.character },
+            },
+            "options": {
+                "tabSize": tab_size,
+                "insertSpaces": insert_spaces,
+            }
         });
-        Ok(edits)
+        let val = self
+            .request_with_timeout(
+                "textDocument/rangeFormatting",
+                params,
+                Duration::from_secs(8),
+            )
+            .await?;
+        Ok(parse_sorted_text_edits(&val))
+    }
+
+    /// Pulls document diagnostics using LSP 3.17 `textDocument/diagnostic` with optional
+    /// `previousResultId` so unchanged files transfer minimal payload over remote links.
+    pub async fn document_diagnostic(
+        &self,
+        uri: &str,
+        previous_result_id: Option<&str>,
+    ) -> Result<Option<LspDocumentDiagnosticReport>> {
+        if !self.supports_pull_diagnostics {
+            return Ok(None);
+        }
+        let mut params = json!({
+            "textDocument": { "uri": uri },
+        });
+        if let Some(id) = &self.diagnostic_identifier {
+            params["identifier"] = Value::String(id.clone());
+        }
+        if let Some(prev) = previous_result_id {
+            params["previousResultId"] = Value::String(prev.to_string());
+        }
+        let val = self
+            .request_with_timeout("textDocument/diagnostic", params, Duration::from_secs(8))
+            .await?;
+        Ok(parse_document_diagnostic_report(&val))
     }
 
     /// Requests semantic code folding ranges from the language plugin (`textDocument/foldingRange`).
@@ -568,6 +737,21 @@ impl LspClient {
     }
 }
 
+fn parse_sorted_text_edits(val: &Value) -> Vec<LspTextEdit> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut edits: Vec<LspTextEdit> = arr.iter().filter_map(parse_text_edit).collect();
+    // Sort bottom-to-top so applying edits sequentially never shifts earlier coordinates.
+    edits.sort_by(|a, b| {
+        b.range
+            .start
+            .cmp(&a.range.start)
+            .then_with(|| b.range.end.cmp(&a.range.end))
+    });
+    edits
+}
+
 async fn handle_incoming_message(
     msg: Value,
     pending: &PendingMap,
@@ -634,6 +818,13 @@ async fn handle_incoming_message(
                         uri: uri.to_string(),
                         diagnostics: diags,
                     });
+                }
+            }
+            "$/progress" => {
+                if let Some(params) = msg.get("params")
+                    && let Some(progress) = parse_progress(params)
+                {
+                    let _ = event_tx.send(LspEvent::Progress(progress));
                 }
             }
             "window/logMessage" | "window/showMessage" => {

@@ -119,6 +119,13 @@ mod tests {
         let gesture = GestureEvent::mouse(GestureEventType::MouseDown, 100.0, 25.0, MODIFIER_NONE);
         let g_res = editor.handle_gesture_event(&gesture, &mut measurer).unwrap();
         assert!(g_res.handled);
+
+        // Selection range query
+        assert!(editor.selection_range().is_none());
+        editor.select_all(&mut measurer).unwrap();
+        let sel = editor.selection_range().expect("select_all should yield a selection range");
+        assert_eq!(sel.start, TextPosition { line: 0, column: 0 });
+        assert!(sel.end.line >= 4);
     }
 
     #[test]

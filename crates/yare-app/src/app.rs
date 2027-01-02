@@ -12,8 +12,9 @@ use sweeteditor::{
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use yare_lsp::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspEvent, LspFoldingRange, LspSeverity,
-    LspTextEdit, LspTransport, path_to_uri, uri_to_path,
+    LspClient, LspCompletionItem, LspContentChange, LspDiagnostic, LspDocumentDiagnosticReport,
+    LspEvent, LspFileChangeType, LspFoldingRange, LspPosition, LspProgressKind, LspRange,
+    LspSeverity, LspTextDocumentSyncKind, LspTextEdit, LspTransport, path_to_uri, uri_to_path,
 };
 use yare_plugin::{
     FoldDisplayRule, GrammarEngine, LoadedSnippet, OpenVsxExtension, PluginRegistry,
@@ -37,9 +38,9 @@ use crate::local_fs;
 use crate::state::{
     AppEvent, BottomPanelTab, CompletionPopupState, ConnectModalState, DialogKind, EditorTab,
     ExplorerMode, ExtensionDetailState, ExtensionDetailTab, FileTreeState, FindBarState,
-    GrammarChoice, HoverPopupState, LspKey, LspScope, LspServerSlot, MAX_DIRECT_OPEN_BYTES,
-    PathPromptState, PendingGoto, PluginFormState, QuickRunState, SidebarView, TabSource,
-    TerminalTab, ToastMessage, UnsavedClosePrompt,
+    GrammarChoice, HoverPopupState, LspKey, LspProgressEntry, LspScope, LspServerSlot,
+    MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState, QuickRunState,
+    SidebarView, TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
@@ -97,6 +98,7 @@ pub struct YareApp {
     plugin_form: PluginFormState,
     extension_detail: Option<ExtensionDetailState>,
     lsp_servers: HashMap<LspKey, LspServerSlot>,
+    lsp_progress: HashMap<(LspKey, String), LspProgressEntry>,
     workspace_diagnostics: HashMap<(LspScope, String), Vec<LspDiagnostic>>,
     completion: CompletionPopupState,
     hover: HoverPopupState,
@@ -186,6 +188,7 @@ impl YareApp {
             plugin_form: PluginFormState::default(),
             extension_detail: None,
             lsp_servers: HashMap::new(),
+            lsp_progress: HashMap::new(),
             workspace_diagnostics: HashMap::new(),
             completion: CompletionPopupState::default(),
             hover: HoverPopupState::default(),
@@ -469,6 +472,9 @@ impl YareApp {
                 if uri_changed {
                     tab.lsp_opened = false;
                     tab.lsp_folding_active = false;
+                    tab.lsp_diagnostic_result_id = None;
+                    tab.pending_lsp_changes.clear();
+                    tab.lsp_force_full_sync = false;
                     let _ = tab.editor.clear_highlights_layer(SpanLayer::Semantic);
                 }
 
@@ -478,6 +484,10 @@ impl YareApp {
                 }
                 self.resolve_tab_highlighter(tab_idx);
                 self.notify_lsp_saved(tab_idx);
+                self.notify_lsp_watched_files(
+                    LspScope::Local,
+                    &[(path_to_uri(&path_str, false), LspFileChangeType::Changed)],
+                );
                 self.ensure_lsp_for_tab(tab_idx);
                 let is_plugin_manifest = dest
                     .file_name()
@@ -959,6 +969,8 @@ impl YareApp {
             sweetline_viewport_dirty: false,
             sweetline_last_viewport: None,
             pending_text_changes: Vec::new(),
+            pending_lsp_changes: Vec::new(),
+            lsp_force_full_sync: false,
             editor,
             render_model: None,
             dirty: initial_dirty,
@@ -974,6 +986,7 @@ impl YareApp {
             lsp_opened: false,
             lsp_dirty_sync: false,
             lsp_folding_active: false,
+            lsp_diagnostic_result_id: None,
             last_lsp_edit_at: None,
             diagnostics: initial_diags,
         };
@@ -1134,6 +1147,10 @@ impl YareApp {
                         self.tabs[idx].saving = false;
                         self.notify_lsp_saved(idx);
                     }
+                    self.notify_lsp_watched_files(
+                        LspScope::Remote,
+                        &[(path_to_uri(&path, true), LspFileChangeType::Changed)],
+                    );
                     self.show_toast(format!("Saved {path}"), false);
                 }
                 AppEvent::FileSaveFailed { path, error } => {
@@ -1149,7 +1166,9 @@ impl YareApp {
                 AppEvent::FsMutationDone {
                     parent_dir,
                     message,
+                    watched_changes,
                 } => {
+                    self.notify_lsp_watched_files(LspScope::Remote, &watched_changes);
                     self.show_toast(message, false);
                     self.request_list_remote_dir(parent_dir);
                 }
@@ -1211,11 +1230,15 @@ impl YareApp {
                 }
                 AppEvent::LspServerExited { key } => {
                     self.lsp_servers.remove(&key);
+                    self.lsp_progress.retain(|(k, _), _| k != &key);
                     for i in 0..self.tabs.len() {
                         if self.tab_lsp_binding(&self.tabs[i]).map(|(k, _, _)| k)
                             == Some(key.clone())
                         {
                             self.tabs[i].lsp_opened = false;
+                            self.tabs[i].lsp_diagnostic_result_id = None;
+                            self.tabs[i].pending_lsp_changes.clear();
+                            self.tabs[i].lsp_force_full_sync = false;
                             let _ = self.tabs[i]
                                 .editor
                                 .clear_highlights_layer(SpanLayer::Semantic);
@@ -1227,27 +1250,74 @@ impl YareApp {
                         }
                     }
                 }
+                AppEvent::LspProgress { key, progress } => {
+                    let map_key = (key, progress.token.clone());
+                    match progress.kind {
+                        LspProgressKind::Begin => {
+                            let title = progress.title.unwrap_or_else(|| progress.token.clone());
+                            self.lsp_progress.insert(
+                                map_key,
+                                LspProgressEntry {
+                                    title,
+                                    message: progress.message,
+                                    percentage: progress.percentage,
+                                    updated_at: Instant::now(),
+                                },
+                            );
+                        }
+                        LspProgressKind::Report => {
+                            if let Some(entry) = self.lsp_progress.get_mut(&map_key) {
+                                if let Some(msg) = progress.message {
+                                    entry.message = Some(msg);
+                                }
+                                if let Some(pct) = progress.percentage {
+                                    entry.percentage = Some(pct);
+                                }
+                                entry.updated_at = Instant::now();
+                            } else {
+                                self.lsp_progress.insert(
+                                    map_key,
+                                    LspProgressEntry {
+                                        title: progress
+                                            .title
+                                            .unwrap_or_else(|| progress.token.clone()),
+                                        message: progress.message,
+                                        percentage: progress.percentage,
+                                        updated_at: Instant::now(),
+                                    },
+                                );
+                            }
+                        }
+                        LspProgressKind::End => {
+                            self.lsp_progress.remove(&map_key);
+                        }
+                    }
+                }
                 AppEvent::LspDiagnostics {
                     scope,
                     uri,
                     diagnostics,
                 } => {
+                    self.apply_workspace_diagnostics(scope, &uri, diagnostics);
+                }
+                AppEvent::LspPullDiagnostics {
+                    scope,
+                    uri,
+                    result_id,
+                    diagnostics,
+                } => {
                     let is_remote = scope == LspScope::Remote;
                     let path = uri_to_path(&uri, is_remote);
-                    if diagnostics.is_empty() {
-                        self.workspace_diagnostics.remove(&(scope, path.clone()));
-                    } else {
-                        self.workspace_diagnostics
-                            .insert((scope, path.clone()), diagnostics.clone());
-                    }
                     for tab in &mut self.tabs {
                         if tab.source.is_remote() == is_remote
                             && (tab.lsp_uri.as_deref() == Some(uri.as_str())
                                 || paths_equivalent(&tab.path, &path, is_remote))
                         {
-                            tab.diagnostics = diagnostics.clone();
-                            apply_diagnostics_to_tab(tab);
+                            tab.lsp_diagnostic_result_id = result_id.clone();
                         }
+                    }
+                    if let Some(diags) = diagnostics {
+                        self.apply_workspace_diagnostics(scope, &uri, diags);
                     }
                 }
                 AppEvent::LspCompletions {
@@ -1299,11 +1369,15 @@ impl YareApp {
                     }
                     let mut diag_msgs = Vec::new();
                     if let Some(tab) = self.tabs.iter().find(|t| t.path == tab_path) {
+                        let is_remote = tab.source.is_remote();
                         for d in &tab.diagnostics {
                             if d.range.start.line as usize <= line
                                 && line <= d.range.end.line as usize
                             {
-                                diag_msgs.push((d.severity, d.message.clone()));
+                                diag_msgs.push((
+                                    d.severity,
+                                    format_diagnostic_with_related(d, is_remote),
+                                ));
                             }
                         }
                     }
@@ -2583,6 +2657,7 @@ impl YareApp {
             let ctx_bridge = ctx.clone();
             let server_name_log = server_name.clone();
             let exited_key = key.clone();
+            let progress_key = key.clone();
             tokio::spawn(async move {
                 while let Some(ev) = lsp_ev_rx.recv().await {
                     match ev {
@@ -2591,6 +2666,13 @@ impl YareApp {
                                 scope,
                                 uri,
                                 diagnostics,
+                            });
+                            ctx_bridge.request_repaint();
+                        }
+                        LspEvent::Progress(progress) => {
+                            let _ = tx_bridge.send(AppEvent::LspProgress {
+                                key: progress_key.clone(),
+                                progress,
                             });
                             ctx_bridge.request_repaint();
                         }
@@ -2645,6 +2727,48 @@ impl YareApp {
         }
     }
 
+    fn apply_workspace_diagnostics(
+        &mut self,
+        scope: LspScope,
+        uri: &str,
+        diagnostics: Vec<LspDiagnostic>,
+    ) {
+        let is_remote = scope == LspScope::Remote;
+        let path = uri_to_path(uri, is_remote);
+        if diagnostics.is_empty() {
+            self.workspace_diagnostics.remove(&(scope, path.clone()));
+        } else {
+            self.workspace_diagnostics
+                .insert((scope, path.clone()), diagnostics.clone());
+        }
+        for tab in &mut self.tabs {
+            if tab.source.is_remote() == is_remote
+                && (tab.lsp_uri.as_deref() == Some(uri)
+                    || paths_equivalent(&tab.path, &path, is_remote))
+            {
+                tab.diagnostics = diagnostics.clone();
+                apply_diagnostics_to_tab(tab);
+            }
+        }
+    }
+
+    fn notify_lsp_watched_files(
+        &self,
+        scope: LspScope,
+        changes: &[(String, LspFileChangeType)],
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        for ((s, _), slot) in &self.lsp_servers {
+            if *s == scope
+                && let LspServerSlot::Ready { client, .. } = slot
+            {
+                let _ = client.did_change_watched_files(changes);
+            }
+        }
+    }
+
     fn sync_tabs_to_lsp(&mut self) {
         let mut need_repaint = false;
         for i in 0..self.tabs.len() {
@@ -2665,12 +2789,15 @@ impl YareApp {
                     {
                         tab.lsp_opened = true;
                         tab.lsp_dirty_sync = false;
+                        tab.pending_lsp_changes.clear();
+                        tab.lsp_force_full_sync = false;
                         spawn_lsp_document_enhancements(
                             &self.rt,
                             Arc::clone(&client),
                             key.0,
                             uri.clone(),
                             tab.lsp_version,
+                            tab.lsp_diagnostic_result_id.clone(),
                             self.event_tx.clone(),
                             self.egui_ctx.clone(),
                         );
@@ -2685,17 +2812,14 @@ impl YareApp {
                     need_repaint = true;
                     continue;
                 }
-                if let Some(doc) = tab.editor.document() {
-                    tab.lsp_version += 1;
-                    let text = doc.text_utf8();
-                    let _ = client.did_change(&uri, tab.lsp_version, &text);
-                    tab.lsp_dirty_sync = false;
+                if send_tab_lsp_changes(&client, &uri, tab) {
                     spawn_lsp_document_enhancements(
                         &self.rt,
                         Arc::clone(&client),
                         key.0,
                         uri.clone(),
                         tab.lsp_version,
+                        tab.lsp_diagnostic_result_id.clone(),
                         self.event_tx.clone(),
                         self.egui_ctx.clone(),
                     );
@@ -2721,17 +2845,17 @@ impl YareApp {
         };
         let client = Arc::clone(client);
         let tab = &mut self.tabs[tab_idx];
-        if let Some(doc) = tab.editor.document() {
-            let text = doc.text_utf8();
-            if !tab.lsp_opened {
+        if !tab.lsp_opened {
+            if let Some(doc) = tab.editor.document() {
+                let text = doc.text_utf8();
                 let _ = client.did_open(&uri, &plugin.language_id, tab.lsp_version, &text);
                 tab.lsp_opened = true;
                 tab.lsp_dirty_sync = false;
-            } else if tab.lsp_dirty_sync {
-                tab.lsp_version += 1;
-                let _ = client.did_change(&uri, tab.lsp_version, &text);
-                tab.lsp_dirty_sync = false;
+                tab.pending_lsp_changes.clear();
+                tab.lsp_force_full_sync = false;
             }
+        } else if tab.lsp_dirty_sync {
+            let _ = send_tab_lsp_changes(&client, &uri, tab);
         }
     }
 
@@ -2740,11 +2864,25 @@ impl YareApp {
         let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
-        if let Some((_, uri, client)) = self.ready_lsp_client(tab)
-            && let Some(doc) = tab.editor.document()
-        {
-            let text = doc.text_utf8();
-            let _ = client.did_save(&uri, Some(&text));
+        let prev_diag_id = tab.lsp_diagnostic_result_id.clone();
+        if let Some((key, uri, client)) = self.ready_lsp_client(tab) {
+            let text_opt = if client.save_include_text() {
+                tab.editor.document().map(Document::text_utf8)
+            } else {
+                None
+            };
+            let _ = client.did_save(&uri, text_opt.as_deref());
+            if client.supports_pull_diagnostics() {
+                spawn_lsp_pull_diagnostics(
+                    &self.rt,
+                    Arc::clone(&client),
+                    key.0,
+                    uri,
+                    prev_diag_id,
+                    self.event_tx.clone(),
+                    self.egui_ctx.clone(),
+                );
+            }
         }
     }
 
@@ -2760,6 +2898,7 @@ impl YareApp {
     }
 
     fn shutdown_lsp_scope(&mut self, scope: LspScope) {
+        self.lsp_progress.retain(|((s, _), _), _| *s != scope);
         let keys: Vec<LspKey> = self
             .lsp_servers
             .keys()
@@ -2872,11 +3011,12 @@ impl YareApp {
             return;
         };
         let tab_path = tab.path.clone();
+        let is_remote = tab.source.is_remote();
         let diag_msgs: Vec<(LspSeverity, String)> = tab
             .diagnostics
             .iter()
             .filter(|d| d.range.start.line as usize <= line && line <= d.range.end.line as usize)
-            .map(|d| (d.severity, d.message.clone()))
+            .map(|d| (d.severity, format_diagnostic_with_related(d, is_remote)))
             .collect();
 
         let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
@@ -2938,11 +3078,26 @@ impl YareApp {
             return;
         };
         let tab_path = tab.path.clone();
+        let selection_range = tab
+            .editor
+            .selection_range()
+            .filter(|r| r.start != r.end)
+            .map(|r| LspRange {
+                start: LspPosition {
+                    line: r.start.line.max(0) as u32,
+                    character: r.start.column.max(0) as u32,
+                },
+                end: LspPosition {
+                    line: r.end.line.max(0) as u32,
+                    character: r.end.column.max(0) as u32,
+                },
+            });
         let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
             self.show_toast("LSP not ready for Format Document", false);
             return;
         };
-        if !client.supports_formatting() {
+        let use_range = selection_range.is_some() && client.supports_range_formatting();
+        if !use_range && !client.supports_formatting() {
             self.show_toast(
                 format!("{} does not advertise document formatting", client.server_name()),
                 false,
@@ -2954,7 +3109,12 @@ impl YareApp {
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            if let Ok(edits) = client.format_document(&uri, tab_size, insert_spaces).await {
+            let res = if let (true, Some(range)) = (use_range, selection_range) {
+                client.format_range(&uri, range, tab_size, insert_spaces).await
+            } else {
+                client.format_document(&uri, tab_size, insert_spaces).await
+            };
+            if let Ok(edits) = res {
                 let _ = tx.send(AppEvent::LspFormatResult { tab_path, edits });
                 ctx.request_repaint();
             }
@@ -3000,12 +3160,17 @@ impl YareApp {
                 &mut measurer,
             )
         };
-        if applied.is_ok() {
+        if let Ok(res) = applied {
             tab.dirty = true;
             tab.needs_highlight = true;
             tab.last_edit_at = Some(Instant::now());
             tab.lsp_dirty_sync = true;
             tab.last_lsp_edit_at = Some(Instant::now());
+            if res.text_changes.is_empty() {
+                tab.lsp_force_full_sync = true;
+            } else {
+                tab.pending_lsp_changes.extend(res.text_changes);
+            }
             tab.render_model = None;
             tab.cursor_blink_epoch = Instant::now();
             tab.ensure_cursor_comfort = true;
@@ -3025,14 +3190,21 @@ impl YareApp {
         };
         let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
         for edit in edits {
-            let _ = tab.editor.replace_text(
+            match tab.editor.replace_text(
                 edit.range.start.line as usize,
                 edit.range.start.character as usize,
                 edit.range.end.line as usize,
                 edit.range.end.character as usize,
                 &edit.new_text,
                 &mut measurer,
-            );
+            ) {
+                Ok(res) if !res.text_changes.is_empty() => {
+                    tab.pending_lsp_changes.extend(res.text_changes);
+                }
+                _ => {
+                    tab.lsp_force_full_sync = true;
+                }
+            }
         }
         tab.dirty = true;
         tab.needs_highlight = true;
@@ -3207,6 +3379,10 @@ impl YareApp {
                     let p = PathBuf::from(&path);
                     match local_fs::create_local_file(&p) {
                         Ok(()) => {
+                            self.notify_lsp_watched_files(
+                                LspScope::Local,
+                                &[(path_to_uri(&path, false), LspFileChangeType::Created)],
+                            );
                             self.refresh_local_dir(&parent_dir);
                             self.open_local_file(p);
                             self.show_toast(format!("Created {path}"), false);
@@ -3223,9 +3399,11 @@ impl YareApp {
                     self.rt.spawn(async move {
                         match backend.create_file(&path).await {
                             Ok(()) => {
+                                let uri = path_to_uri(&path, true);
                                 let _ = tx.send(AppEvent::FsMutationDone {
                                     parent_dir,
                                     message: format!("Created file {path}"),
+                                    watched_changes: vec![(uri, LspFileChangeType::Created)],
                                 });
                                 let _ = tx.send(AppEvent::FileLoaded {
                                     path,
@@ -3243,6 +3421,10 @@ impl YareApp {
             FileTreeAction::CreateDir { parent_dir, path } => match self.explorer_mode {
                 ExplorerMode::Local => match local_fs::create_local_dir(Path::new(&path)) {
                     Ok(()) => {
+                        self.notify_lsp_watched_files(
+                            LspScope::Local,
+                            &[(path_to_uri(&path, false), LspFileChangeType::Created)],
+                        );
                         self.refresh_local_dir(&parent_dir);
                         self.show_toast(format!("Created folder {path}"), false);
                     }
@@ -3257,9 +3439,11 @@ impl YareApp {
                     self.rt.spawn(async move {
                         match backend.create_dir(&path).await {
                             Ok(()) => {
+                                let uri = path_to_uri(&path, true);
                                 let _ = tx.send(AppEvent::FsMutationDone {
                                     parent_dir,
                                     message: format!("Created directory {path}"),
+                                    watched_changes: vec![(uri, LspFileChangeType::Created)],
                                 });
                             }
                             Err(err) => {
@@ -3279,6 +3463,7 @@ impl YareApp {
                             let resolved = self.plugins.resolve_language_for_path(&new_path);
                             let renamed_idx = self.tabs.iter().position(|t| t.path == old_path);
                             if let Some(idx) = renamed_idx {
+                                self.notify_lsp_closed(idx);
                                 let tab = &mut self.tabs[idx];
                                 tab.source = TabSource::Local(new_pb.clone());
                                 tab.path = new_path.clone();
@@ -3288,9 +3473,22 @@ impl YareApp {
                                     .as_ref()
                                     .map(|l| l.display_name.clone())
                                     .unwrap_or_else(|| "Plain Text".to_string());
+                                tab.lsp_uri = Some(path_to_uri(&new_path, false));
+                                tab.lsp_opened = false;
+                                tab.lsp_diagnostic_result_id = None;
+                                tab.pending_lsp_changes.clear();
+                                tab.lsp_force_full_sync = false;
                                 apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
                                 self.resolve_tab_highlighter(idx);
+                                self.ensure_lsp_for_tab(idx);
                             }
+                            self.notify_lsp_watched_files(
+                                LspScope::Local,
+                                &[
+                                    (path_to_uri(&old_path, false), LspFileChangeType::Deleted),
+                                    (path_to_uri(&new_path, false), LspFileChangeType::Created),
+                                ],
+                            );
                             self.refresh_local_dir(&parent_dir);
                             self.show_toast(format!("Renamed to {new_path}"), false);
                         }
@@ -3305,6 +3503,7 @@ impl YareApp {
                     let resolved = self.plugins.resolve_language_for_path(&new_path);
                     let renamed_idx = self.tabs.iter().position(|t| t.path == old_path);
                     if let Some(idx) = renamed_idx {
+                        self.notify_lsp_closed(idx);
                         let tab = &mut self.tabs[idx];
                         tab.source = TabSource::Remote(new_path.clone());
                         tab.path = new_path.clone();
@@ -3314,17 +3513,29 @@ impl YareApp {
                             .as_ref()
                             .map(|l| l.display_name.clone())
                             .unwrap_or_else(|| "Plain Text".to_string());
+                        tab.lsp_uri = Some(path_to_uri(&new_path, true));
+                        tab.lsp_opened = false;
+                        tab.lsp_diagnostic_result_id = None;
+                        tab.pending_lsp_changes.clear();
+                        tab.lsp_force_full_sync = false;
                         apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
                         self.resolve_tab_highlighter(idx);
+                        self.ensure_lsp_for_tab(idx);
                     }
                     let tx = self.event_tx.clone();
                     let ctx = self.egui_ctx.clone();
                     self.rt.spawn(async move {
                         match backend.rename(&old_path, &new_path).await {
                             Ok(()) => {
+                                let old_uri = path_to_uri(&old_path, true);
+                                let new_uri = path_to_uri(&new_path, true);
                                 let _ = tx.send(AppEvent::FsMutationDone {
                                     parent_dir,
                                     message: format!("Renamed to {new_path}"),
+                                    watched_changes: vec![
+                                        (old_uri, LspFileChangeType::Deleted),
+                                        (new_uri, LspFileChangeType::Created),
+                                    ],
                                 });
                             }
                             Err(err) => {
@@ -3341,6 +3552,10 @@ impl YareApp {
                     let is_dir = entry.kind == EntryKind::Directory;
                     match local_fs::remove_local_entry(Path::new(&entry.path), is_dir) {
                         Ok(()) => {
+                            self.notify_lsp_watched_files(
+                                LspScope::Local,
+                                &[(path_to_uri(&entry.path, false), LspFileChangeType::Deleted)],
+                            );
                             self.refresh_local_dir(&parent_dir);
                             self.show_toast(format!("Deleted {}", entry.path), false);
                         }
@@ -3362,9 +3577,11 @@ impl YareApp {
                         };
                         match res {
                             Ok(()) => {
+                                let uri = path_to_uri(&entry.path, true);
                                 let _ = tx.send(AppEvent::FsMutationDone {
                                     parent_dir,
                                     message: format!("Deleted {}", entry.path),
+                                    watched_changes: vec![(uri, LspFileChangeType::Deleted)],
                                 });
                             }
                             Err(err) => {
@@ -4039,6 +4256,7 @@ impl YareApp {
                             .clicked()
                         {
                             let root = self.workspace_root_for_tab(tab);
+                            self.lsp_progress.retain(|(k, _), _| k != &lsp_key);
                             if let Some(LspServerSlot::Ready { client, .. }) =
                                 self.lsp_servers.remove(&lsp_key)
                             {
@@ -4048,7 +4266,38 @@ impl YareApp {
                             } else {
                                 self.lsp_servers.remove(&lsp_key);
                             }
-                            self.start_lsp_server(lsp_key, plugin, root);
+                            self.start_lsp_server(lsp_key.clone(), plugin, root);
+                        }
+
+                        // Live LSP background progress indicator (`$/progress` workDoneProgress)
+                        if let Some(prog) = self
+                            .lsp_progress
+                            .iter()
+                            .filter(|((k, _), _)| k == &lsp_key)
+                            .max_by_key(|(_, entry)| entry.updated_at)
+                            .map(|(_, entry)| entry)
+                        {
+                            let mut label = format!("⟳ {}", prog.title);
+                            if let Some(pct) = prog.percentage {
+                                label.push_str(&format!(" {pct}%"));
+                            } else if let Some(msg) = &prog.message {
+                                let short: String = msg.chars().take(28).collect();
+                                label.push_str(&format!(": {short}"));
+                            }
+                            let mut tip = prog.title.clone();
+                            if let Some(msg) = &prog.message {
+                                tip.push('\n');
+                                tip.push_str(msg);
+                            }
+                            if let Some(pct) = prog.percentage {
+                                tip.push_str(&format!(" ({pct}%)"));
+                            }
+                            ui.label(
+                                RichText::new(label)
+                                    .size(11.5)
+                                    .color(theme::accent_amber()),
+                            )
+                            .on_hover_text(tip);
                         }
                     }
 
@@ -5296,12 +5545,107 @@ fn resolve_lsp_fold_regions(
         .collect()
 }
 
+fn send_tab_lsp_changes(client: &LspClient, uri: &str, tab: &mut EditorTab) -> bool {
+    let changes = std::mem::take(&mut tab.pending_lsp_changes);
+    let force_full = std::mem::take(&mut tab.lsp_force_full_sync);
+    tab.lsp_dirty_sync = false;
+
+    if client.sync_kind() == LspTextDocumentSyncKind::None {
+        return false;
+    }
+
+    tab.lsp_version += 1;
+    if client.supports_incremental_sync()
+        && !force_full
+        && !changes.is_empty()
+        && changes.len() <= 512
+    {
+        let lsp_changes: Vec<LspContentChange> = changes
+            .into_iter()
+            .map(|c| {
+                LspContentChange::incremental(
+                    LspRange {
+                        start: LspPosition {
+                            line: c.range.start.line.max(0) as u32,
+                            character: c.range.start.column.max(0) as u32,
+                        },
+                        end: LspPosition {
+                            line: c.range.end.line.max(0) as u32,
+                            character: c.range.end.column.max(0) as u32,
+                        },
+                    },
+                    c.new_text,
+                )
+            })
+            .collect();
+        return client
+            .did_change_incremental(uri, tab.lsp_version, &lsp_changes)
+            .is_ok();
+    }
+
+    if let Some(doc) = tab.editor.document() {
+        let text = doc.text_utf8();
+        return client.did_change(uri, tab.lsp_version, &text).is_ok();
+    }
+    false
+}
+
+fn format_diagnostic_with_related(d: &LspDiagnostic, is_remote: bool) -> String {
+    if d.related.is_empty() {
+        return d.message.clone();
+    }
+    let mut out = d.message.clone();
+    for rel in d.related.iter().take(4) {
+        let path = uri_to_path(&rel.location.uri, is_remote);
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+        out.push_str(&format!(
+            "\n  ↳ {file}:{} — {}",
+            rel.location.range.start.line + 1,
+            rel.message.lines().next().unwrap_or(&rel.message)
+        ));
+    }
+    out
+}
+
+fn spawn_lsp_pull_diagnostics(
+    rt: &Runtime,
+    client: Arc<LspClient>,
+    scope: LspScope,
+    uri: String,
+    previous_result_id: Option<String>,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    rt.spawn(async move {
+        if let Ok(Some(report)) = client
+            .document_diagnostic(&uri, previous_result_id.as_deref())
+            .await
+        {
+            let (result_id, diagnostics) = match report {
+                LspDocumentDiagnosticReport::Full { result_id, items } => (result_id, Some(items)),
+                LspDocumentDiagnosticReport::Unchanged { result_id } => {
+                    (result_id.or(previous_result_id), None)
+                }
+            };
+            let _ = tx.send(AppEvent::LspPullDiagnostics {
+                scope,
+                uri,
+                result_id,
+                diagnostics,
+            });
+            ctx.request_repaint();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_lsp_document_enhancements(
     rt: &Runtime,
     client: Arc<LspClient>,
     scope: LspScope,
     uri: String,
     version: i32,
+    previous_diag_result_id: Option<String>,
     tx: mpsc::UnboundedSender<AppEvent>,
     ctx: egui::Context,
 ) {
@@ -5321,6 +5665,17 @@ fn spawn_lsp_document_enhancements(
                 ctx_f.request_repaint();
             }
         });
+    }
+    if client.supports_pull_diagnostics() {
+        spawn_lsp_pull_diagnostics(
+            rt,
+            Arc::clone(&client),
+            scope,
+            uri.clone(),
+            previous_diag_result_id,
+            tx.clone(),
+            ctx.clone(),
+        );
     }
     if client.supports_semantic_tokens() {
         rt.spawn(async move {
@@ -5582,5 +5937,32 @@ mod tests {
         assert_eq!(resolved[1].end_line, 4);
         assert_eq!(resolved[1].start_column, Some(2));
         assert_eq!(resolved[1].collapsed_text.as_deref(), Some("license..."));
+    }
+
+    #[test]
+    fn format_diagnostic_with_related_appends_file_and_line_notes() {
+        let diag = LspDiagnostic {
+            range: LspRange {
+                start: LspPosition { line: 4, character: 2 },
+                end: LspPosition { line: 4, character: 8 },
+            },
+            severity: LspSeverity::Error,
+            code: Some("E0382".into()),
+            source: Some("rustc".into()),
+            message: "use of moved value: `buf`".into(),
+            related: vec![yare_lsp::LspDiagnosticRelated {
+                location: yare_lsp::LspLocation {
+                    uri: "file:///workspace/src/main.rs".into(),
+                    range: LspRange {
+                        start: LspPosition { line: 1, character: 8 },
+                        end: LspPosition { line: 1, character: 11 },
+                    },
+                },
+                message: "value moved here".into(),
+            }],
+        };
+        let formatted = format_diagnostic_with_related(&diag, true);
+        assert!(formatted.contains("use of moved value: `buf`"));
+        assert!(formatted.contains("main.rs:2 — value moved here"));
     }
 }

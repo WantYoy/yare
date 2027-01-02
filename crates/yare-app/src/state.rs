@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState, TextChange};
 use yare_lsp::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspFoldingRange, LspHover, LspLocation,
-    LspSemanticToken, LspSeverity, LspTextEdit,
+    LspClient, LspCompletionItem, LspDiagnostic, LspFileChangeType, LspFoldingRange, LspHover,
+    LspLocation, LspProgress, LspSemanticToken, LspSeverity, LspTextEdit,
 };
 use yare_plugin::{OpenVsxExtension, OpenVsxExtensionDetails};
 use yare_remote::{
@@ -163,6 +163,14 @@ pub enum LspServerSlot {
     Failed(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct LspProgressEntry {
+    pub title: String,
+    pub message: Option<String>,
+    pub percentage: Option<u32>,
+    pub updated_at: Instant,
+}
+
 #[derive(Default)]
 pub struct CompletionPopupState {
     pub open: bool,
@@ -254,6 +262,7 @@ pub enum AppEvent {
     FsMutationDone {
         parent_dir: String,
         message: String,
+        watched_changes: Vec<(String, LspFileChangeType)>,
     },
     FsMutationFailed(String),
     TerminalOpened {
@@ -288,6 +297,16 @@ pub enum AppEvent {
         scope: LspScope,
         uri: String,
         diagnostics: Vec<LspDiagnostic>,
+    },
+    LspPullDiagnostics {
+        scope: LspScope,
+        uri: String,
+        result_id: Option<String>,
+        diagnostics: Option<Vec<LspDiagnostic>>,
+    },
+    LspProgress {
+        key: LspKey,
+        progress: LspProgress,
     },
     LspCompletions {
         request_seq: u64,
@@ -369,6 +388,10 @@ pub struct EditorTab {
     pub sweetline_viewport_dirty: bool,
     pub sweetline_last_viewport: Option<(u32, u32)>,
     pub pending_text_changes: Vec<TextChange>,
+    /// Ordered UTF-16 edits queued since the last `textDocument/didChange` flush.
+    pub pending_lsp_changes: Vec<TextChange>,
+    /// Set when an edit could not be represented as incremental deltas; forces full sync once.
+    pub lsp_force_full_sync: bool,
     pub editor: Editor,
     pub render_model: Option<EditorRenderModel>,
     pub dirty: bool,
@@ -385,6 +408,7 @@ pub struct EditorTab {
     pub lsp_opened: bool,
     pub lsp_dirty_sync: bool,
     pub lsp_folding_active: bool,
+    pub lsp_diagnostic_result_id: Option<String>,
     pub last_lsp_edit_at: Option<Instant>,
     pub diagnostics: Vec<LspDiagnostic>,
 }

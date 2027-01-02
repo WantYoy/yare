@@ -7,8 +7,10 @@ pub use client::LspClient;
 pub use framing::{LspFrameDecoder, encode_lsp_message};
 pub use transport::LspTransport;
 pub use types::{
-    LspCompletionItem, LspDiagnostic, LspEvent, LspFoldingRange, LspHover, LspLocation,
-    LspPosition, LspRange, LspSemanticToken, LspSemanticTokensLegend, LspSeverity, LspTextEdit,
+    LspCompletionItem, LspContentChange, LspDiagnostic, LspDiagnosticRelated,
+    LspDocumentDiagnosticReport, LspEvent, LspFileChangeType, LspFoldingRange, LspHover,
+    LspLocation, LspPosition, LspProgress, LspProgressKind, LspRange, LspSemanticToken,
+    LspSemanticTokensLegend, LspSeverity, LspTextDocumentSyncKind, LspTextEdit,
     decode_semantic_tokens, path_to_uri, strip_snippet_placeholders, uri_to_path,
 };
 
@@ -98,11 +100,22 @@ mod tests {
                                     "id": id,
                                     "result": {
                                         "capabilities": {
+                                            "textDocumentSync": {
+                                                "openClose": true,
+                                                "change": 2,
+                                                "save": { "includeText": false }
+                                            },
                                             "completionProvider": { "triggerCharacters": [".", ":"] },
                                             "hoverProvider": true,
                                             "definitionProvider": true,
                                             "documentFormattingProvider": true,
+                                            "documentRangeFormattingProvider": true,
                                             "foldingRangeProvider": true,
+                                            "diagnosticProvider": {
+                                                "identifier": "mock-pull",
+                                                "interFileDependencies": false,
+                                                "workspaceDiagnostics": false
+                                            },
                                             "semanticTokensProvider": {
                                                 "legend": {
                                                     "tokenTypes": ["keyword", "function", "variable", "type"],
@@ -126,8 +139,17 @@ mod tests {
                                     "params": { "items": [{"section": "rust-analyzer"}] }
                                 }),
                             );
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1000,
+                                    "method": "window/workDoneProgress/create",
+                                    "params": { "token": "idx-1" }
+                                }),
+                            );
                         }
-                        "textDocument/didOpen" | "textDocument/didChange" => {
+                        "textDocument/didOpen" => {
                             let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap();
                             send(
                                 &server_out_tx,
@@ -143,11 +165,123 @@ mod tests {
                                             },
                                             "severity": 1,
                                             "source": "mock-lsp",
-                                            "message": "unresolved symbol `hello`"
+                                            "message": "unresolved symbol `hello`",
+                                            "relatedInformation": [{
+                                                "location": {
+                                                    "uri": "file:///workspace/lib.rs",
+                                                    "range": {
+                                                        "start": { "line": 2, "character": 0 },
+                                                        "end": { "line": 2, "character": 10 }
+                                                    }
+                                                },
+                                                "message": "similar symbol defined here"
+                                            }]
                                         }]
                                     }
                                 }),
                             );
+                        }
+                        "textDocument/didChange" => {
+                            let changes = msg["params"]["contentChanges"].as_array().unwrap();
+                            assert!(
+                                changes[0].get("range").is_some(),
+                                "expected incremental range in didChange: {changes:?}"
+                            );
+                            let uri = msg["params"]["textDocument"]["uri"].as_str().unwrap();
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "textDocument/publishDiagnostics",
+                                    "params": { "uri": uri, "diagnostics": [] }
+                                }),
+                            );
+                        }
+                        "workspace/didChangeWatchedFiles" => {
+                            let changes = msg["params"]["changes"].as_array().unwrap();
+                            assert_eq!(changes.len(), 2);
+                            assert_eq!(changes[0]["type"], 1);
+                            assert_eq!(changes[1]["type"], 3);
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/progress",
+                                    "params": {
+                                        "token": "idx-1",
+                                        "value": { "kind": "begin", "title": "Indexing", "percentage": 0 }
+                                    }
+                                }),
+                            );
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/progress",
+                                    "params": {
+                                        "token": "idx-1",
+                                        "value": { "kind": "report", "message": "crates", "percentage": 60 }
+                                    }
+                                }),
+                            );
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "$/progress",
+                                    "params": {
+                                        "token": "idx-1",
+                                        "value": { "kind": "end", "message": "done" }
+                                    }
+                                }),
+                            );
+                        }
+                        "textDocument/rangeFormatting" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "range": msg["params"]["range"],
+                                        "newText": "let x = 1;"
+                                    }]
+                                }),
+                            );
+                        }
+                        "textDocument/diagnostic" => {
+                            let prev = msg["params"].get("previousResultId").and_then(Value::as_str);
+                            if prev == Some("rev-1") {
+                                send(
+                                    &server_out_tx,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "kind": "unchanged", "resultId": "rev-1" }
+                                    }),
+                                );
+                            } else {
+                                send(
+                                    &server_out_tx,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "kind": "full",
+                                            "resultId": "rev-1",
+                                            "items": [{
+                                                "range": {
+                                                    "start": { "line": 0, "character": 0 },
+                                                    "end": { "line": 0, "character": 3 }
+                                                },
+                                                "severity": 2,
+                                                "source": "mock-pull",
+                                                "message": "unused variable"
+                                            }]
+                                        }
+                                    }),
+                                );
+                            }
                         }
                         "textDocument/completion" => {
                             send(
@@ -291,11 +425,17 @@ mod tests {
         .unwrap();
 
         assert_eq!(client.trigger_characters(), &[".", ":"]);
+        assert_eq!(client.sync_kind(), LspTextDocumentSyncKind::Incremental);
+        assert!(client.supports_incremental_sync());
+        assert!(!client.save_include_text());
+        assert!(client.supports_range_formatting());
+        assert!(client.supports_pull_diagnostics());
+
         client
             .did_open("file:///workspace/main.rs", "rust", 1, "let hello = 1;\n")
             .unwrap();
 
-        // Diagnostics notification arrives
+        // Diagnostics notification arrives with `relatedInformation`
         let ev = tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
             .await
             .unwrap()
@@ -306,9 +446,114 @@ mod tests {
                 assert_eq!(diagnostics.len(), 1);
                 assert_eq!(diagnostics[0].severity, LspSeverity::Error);
                 assert!(diagnostics[0].message.contains("unresolved"));
+                assert_eq!(diagnostics[0].related.len(), 1);
+                assert_eq!(
+                    diagnostics[0].related[0].location.uri,
+                    "file:///workspace/lib.rs"
+                );
+                assert_eq!(diagnostics[0].related[0].location.range.start.line, 2);
+                assert!(diagnostics[0].related[0].message.contains("similar symbol"));
             }
             other => panic!("expected Diagnostics, got {other:?}"),
         }
+
+        // Incremental didChange delta sync
+        client
+            .did_change_incremental(
+                "file:///workspace/main.rs",
+                2,
+                &[LspContentChange::incremental(
+                    LspRange {
+                        start: LspPosition { line: 0, character: 4 },
+                        end: LspPosition { line: 0, character: 9 },
+                    },
+                    "world",
+                )],
+            )
+            .unwrap();
+        let ev2 = tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev2, LspEvent::Diagnostics { diagnostics, .. } if diagnostics.is_empty()));
+
+        // Watched files notification + $/progress begin -> report -> end
+        client
+            .did_change_watched_files(&[
+                (
+                    "file:///workspace/new_mod.rs".into(),
+                    LspFileChangeType::Created,
+                ),
+                (
+                    "file:///workspace/old_mod.rs".into(),
+                    LspFileChangeType::Deleted,
+                ),
+            ])
+            .unwrap();
+        let mut progress_kinds = Vec::new();
+        for _ in 0..3 {
+            let pev = tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match pev {
+                LspEvent::Progress(p) => {
+                    assert_eq!(p.token, "idx-1");
+                    progress_kinds.push((p.kind, p.percentage));
+                }
+                other => panic!("expected Progress, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            progress_kinds,
+            vec![
+                (LspProgressKind::Begin, Some(0)),
+                (LspProgressKind::Report, Some(60)),
+                (LspProgressKind::End, None),
+            ]
+        );
+
+        // LSP 3.17 Pull Diagnostics (`full` -> `unchanged`)
+        let pull1 = client
+            .document_diagnostic("file:///workspace/main.rs", None)
+            .await
+            .unwrap()
+            .unwrap();
+        match pull1 {
+            LspDocumentDiagnosticReport::Full { result_id, items } => {
+                assert_eq!(result_id.as_deref(), Some("rev-1"));
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].message, "unused variable");
+            }
+            other => panic!("expected Full report, got {other:?}"),
+        }
+        let pull2 = client
+            .document_diagnostic("file:///workspace/main.rs", Some("rev-1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pull2,
+            LspDocumentDiagnosticReport::Unchanged {
+                result_id: Some("rev-1".into())
+            }
+        );
+
+        // Range formatting (`textDocument/rangeFormatting`)
+        let range_edits = client
+            .format_range(
+                "file:///workspace/main.rs",
+                LspRange {
+                    start: LspPosition { line: 0, character: 0 },
+                    end: LspPosition { line: 0, character: 10 },
+                },
+                4,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_edits.len(), 1);
+        assert_eq!(range_edits[0].new_text, "let x = 1;");
 
         // Completion (including snippet placeholder stripping)
         let items = client

@@ -34,12 +34,89 @@ impl LspSeverity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDiagnosticRelated {
+    pub location: LspLocation,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspDiagnostic {
     pub range: LspRange,
     pub severity: LspSeverity,
     pub code: Option<String>,
     pub source: Option<String>,
     pub message: String,
+    pub related: Vec<LspDiagnosticRelated>,
+}
+
+/// Negotiated `TextDocumentSyncKind` from server `initialize` capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspTextDocumentSyncKind {
+    None = 0,
+    Full = 1,
+    Incremental = 2,
+}
+
+/// Single `TextDocumentContentChangeEvent` sent in `textDocument/didChange`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspContentChange {
+    /// `Some(range)` for incremental UTF-16 delta sync; `None` for full-document replacement.
+    pub range: Option<LspRange>,
+    pub text: String,
+}
+
+impl LspContentChange {
+    pub fn incremental(range: LspRange, text: impl Into<String>) -> Self {
+        Self {
+            range: Some(range),
+            text: text.into(),
+        }
+    }
+
+    pub fn full(text: impl Into<String>) -> Self {
+        Self {
+            range: None,
+            text: text.into(),
+        }
+    }
+}
+
+/// File event kind for `workspace/didChangeWatchedFiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspFileChangeType {
+    Created = 1,
+    Changed = 2,
+    Deleted = 3,
+}
+
+/// Stage of an LSP `$/progress` work-done notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspProgressKind {
+    Begin,
+    Report,
+    End,
+}
+
+/// Decoded LSP `$/progress` work-done progress payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspProgress {
+    pub token: String,
+    pub kind: LspProgressKind,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub percentage: Option<u32>,
+}
+
+/// Result of an LSP 3.17 Pull Diagnostics (`textDocument/diagnostic`) request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspDocumentDiagnosticReport {
+    Full {
+        result_id: Option<String>,
+        items: Vec<LspDiagnostic>,
+    },
+    Unchanged {
+        result_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +224,7 @@ pub enum LspEvent {
         uri: String,
         diagnostics: Vec<LspDiagnostic>,
     },
+    Progress(LspProgress),
     LogMessage(String),
     Exited(Option<u32>),
 }
@@ -316,13 +394,94 @@ pub(crate) fn parse_diagnostic(v: &Value) -> Option<LspDiagnostic> {
     });
     let source = v.get("source").and_then(Value::as_str).map(String::from);
     let message = v.get("message")?.as_str()?.to_string();
+    let related = v
+        .get("relatedInformation")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|rel| {
+                    let loc = rel.get("location")?;
+                    let uri = loc.get("uri")?.as_str()?.to_string();
+                    let rel_range = parse_range(loc.get("range")?)?;
+                    let rel_msg = rel.get("message")?.as_str()?.to_string();
+                    Some(LspDiagnosticRelated {
+                        location: LspLocation {
+                            uri,
+                            range: rel_range,
+                        },
+                        message: rel_msg,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Some(LspDiagnostic {
         range,
         severity,
         code,
         source,
         message,
+        related,
     })
+}
+
+pub(crate) fn parse_progress(params: &Value) -> Option<LspProgress> {
+    let token = params.get("token").and_then(|t| {
+        t.as_str()
+            .map(String::from)
+            .or_else(|| t.as_i64().map(|n| n.to_string()))
+    })?;
+    let value = params.get("value")?;
+    let kind = match value.get("kind").and_then(Value::as_str)? {
+        "begin" => LspProgressKind::Begin,
+        "report" => LspProgressKind::Report,
+        "end" => LspProgressKind::End,
+        _ => return None,
+    };
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let percentage = value
+        .get("percentage")
+        .and_then(Value::as_u64)
+        .map(|p| (p.min(100)) as u32);
+    Some(LspProgress {
+        token,
+        kind,
+        title,
+        message,
+        percentage,
+    })
+}
+
+pub(crate) fn parse_document_diagnostic_report(val: &Value) -> Option<LspDocumentDiagnosticReport> {
+    let kind = val.get("kind").and_then(Value::as_str)?;
+    let result_id = val
+        .get("resultId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    match kind {
+        "full" => {
+            let items = val
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(parse_diagnostic).collect())
+                .unwrap_or_default();
+            Some(LspDocumentDiagnosticReport::Full { result_id, items })
+        }
+        "unchanged" => Some(LspDocumentDiagnosticReport::Unchanged { result_id }),
+        _ => None,
+    }
 }
 
 pub(crate) fn extract_markup_text(v: &Value) -> Option<String> {

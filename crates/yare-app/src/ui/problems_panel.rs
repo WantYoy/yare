@@ -100,6 +100,50 @@ pub fn show_problems_panel(ui: &mut egui::Ui, problems: &[ProblemEntry]) -> Opti
                         column: d.range.start.character as usize,
                     });
                 }
+
+                // Render LSP `relatedInformation` as indented clickable jump targets
+                for rel in &d.related {
+                    let rel_path = yare_lsp::uri_to_path(&rel.location.uri, item.is_remote);
+                    let rel_file = rel_path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(&rel_path);
+                    let rel_loc = format!(
+                        "{rel_file} [{}, {}]",
+                        rel.location.range.start.line + 1,
+                        rel.location.range.start.character + 1
+                    );
+                    let rel_first_line = rel.message.lines().next().unwrap_or(&rel.message);
+                    let (rel_rect, rel_resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 20.0), Sense::click());
+                    if rel_resp.hovered() {
+                        ui.painter().rect_filled(rel_rect, 2.0, theme::bg_hover());
+                    }
+                    let rcy = rel_rect.center().y;
+                    let rpainter = ui.painter_at(rel_rect);
+                    rpainter.text(
+                        Pos2::new(rel_rect.min.x + 28.0, rcy),
+                        Align2::LEFT_CENTER,
+                        format!("↳ {rel_first_line}"),
+                        egui::FontId::proportional(11.5),
+                        theme::text_secondary(),
+                    );
+                    rpainter.text(
+                        Pos2::new(rel_rect.max.x - 10.0, rcy),
+                        Align2::RIGHT_CENTER,
+                        &rel_loc,
+                        egui::FontId::monospace(10.5),
+                        theme::text_muted(),
+                    );
+                    if rel_resp.on_hover_text(&rel.message).clicked() {
+                        jump = Some(ProblemJump {
+                            path: rel_path,
+                            is_remote: item.is_remote,
+                            line: rel.location.range.start.line as usize,
+                            column: rel.location.range.start.character as usize,
+                        });
+                    }
+                }
             }
         });
 

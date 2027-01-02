@@ -557,6 +557,30 @@ impl Editor {
         }
     }
 
+    pub fn selection_range(&self) -> Option<TextRange> {
+        let mut sl = 0usize;
+        let mut sc = 0usize;
+        let mut el = 0usize;
+        let mut ec = 0usize;
+        let has = unsafe {
+            sys::editor_get_selection(self.handle, &mut sl, &mut sc, &mut el, &mut ec)
+        };
+        if has != 0 {
+            Some(TextRange {
+                start: TextPosition {
+                    line: sl as i32,
+                    column: sc as i32,
+                },
+                end: TextPosition {
+                    line: el as i32,
+                    column: ec as i32,
+                },
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn cursor_position(&self) -> TextPosition {
         let mut line = 0usize;
         let mut col = 0usize;
