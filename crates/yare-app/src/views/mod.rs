@@ -1,0 +1,13 @@
+pub mod activity_bar;
+pub mod bottom_panel;
+pub mod connect_modal;
+pub mod extension_detail;
+pub mod file_tree;
+pub mod lsp_overlays;
+pub mod modals;
+pub mod plugins_view;
+pub mod status_bar;
+pub mod tab_bar;
+pub mod title_bar;
+pub mod welcome_view;
+pub mod workbench_view;

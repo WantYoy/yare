@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "yare — lightweight remote-first code editor powered by Rust and SweetEditor"
+description = "yare — lightweight remote-first code editor powered by Rust, GPUI, and SweetEditor"
 
 [[bin]]
 name = "yare"
@@ -23,9 +23,18 @@ yare-plugin = { path = "../yare-plugin" }
 yare-remote = { path = "../yare-remote" }
 yare-syntax = { path = "../yare-syntax" }
 yare-workbench = { path = "../yare-workbench" }
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard", "x11", "wayland"] }
-egui = "0.38"
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui-component = "1.2.0"
 vt100 = "0.18"
+
+[target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
+gpui_platform_linux = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform_windows = "=0.3.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_macos = { version = "=0.3.0", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

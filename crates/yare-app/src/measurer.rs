@@ -38,7 +38,7 @@ impl GpuiTextMeasurer {
         }
     }
 
-    fn measure_with_font(&self, text: &str, font: Font, font_size: f32) -> f32 {
+    pub fn measure_with_font(&self, text: &str, font: Font, font_size: f32) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
@@ -54,6 +54,17 @@ impl GpuiTextMeasurer {
             .window_text
             .layout_line(text, px(font_size), &[run], None);
         f32::from(layout.width)
+    }
+
+    pub fn measure_cell_metrics(&self, font_size: f32) -> (f32, f32) {
+        let f = font(self.font_family.clone());
+        let w = self.measure_with_font("M", f.clone(), font_size).max(7.5);
+        let font_id = self.text_system.resolve_font(&f);
+        let size_px = px(font_size);
+        let raw_h = f32::from(self.text_system.ascent(font_id, size_px)).abs()
+            + f32::from(self.text_system.descent(font_id, size_px)).abs();
+        let h = raw_h.max(font_size * 1.25).max(16.0);
+        (w, h)
     }
 }
 

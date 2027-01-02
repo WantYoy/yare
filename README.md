@@ -1,6 +1,6 @@
 # yare
 
-**yare** is a lightweight, remote-first native code editor targeting Windows (and runnable on Linux), built with **Rust**, **egui/eframe (OpenGL/Glow)**, and the **[SweetEditor](https://github.com/FinalScave/SweetEditor)** C++17 editor core.
+**yare** is a lightweight, remote-first native code editor targeting Windows and Linux (with an extensible platform adapter for macOS), built with **Rust**, **GPUI + gpui-component**, and the **[SweetEditor](https://github.com/FinalScave/SweetEditor)** C++17 editor core.
 
 ## Why yare?
 
@@ -23,7 +23,8 @@
 | `crates/yare-agent` | Cross-platform outbound agent (`yare-agent`) for NAT cloud computers (FS + `portable-pty`) |
 | `crates/yare-remote` | Unified `RemoteBackend` trait (`SshBackend` + `RelayBackend`), `~/.ssh/config` importer, `config.toml` |
 | `crates/yare-syntax` | Tree-sitter multi-language highlighter with UTF-8 -> UTF-16 column conversion |
-| `crates/yare-app` | Native desktop client (`yare.exe` / `yare`) with SweetEditor renderer, file tree, tabs, Quick Run & VT100 terminal |
+| `crates/yare-workbench` | GUI-agnostic workbench core (multi-root workspace, SSH/Relay, LSP 3.17, plugin & sandbox orchestration, crash capture) |
+| `crates/yare-app` | GPUI desktop client (`yare.exe` / `yare`) with native `SweetEditor` GPU renderer, file tree, tabs, LSP overlays, Quick Run & VT100 terminal |
 | `packaging/windows` | NSIS installer (`yare.nsi`) and icon assets |
 | `deploy/relay` | `systemd` service unit & Nginx WebSocket proxy snippet |
 | `docs/roadmap.md` | Post-MVP polish & future roadmap backlog |

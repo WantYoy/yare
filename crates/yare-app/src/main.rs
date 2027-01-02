@@ -1,18 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod fonts;
-mod ui;
-
-pub use yare_workbench::{crash, dialogs, local_fs, state};
+mod elements;
+mod inputs;
+mod measurer;
+mod model;
+mod platform;
+mod theme;
+mod views;
 
 use std::path::PathBuf;
 
-use app::YareApp;
+use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui_component::{Root, TitleBar};
+use yare_workbench::crash;
 
-fn main() -> eframe::Result {
+use crate::views::workbench_view::WorkbenchView;
+
+fn main() {
     crash::install_panic_hook();
-
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -22,28 +27,37 @@ fn main() -> eframe::Result {
 
     let startup_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
-    let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Glow,
-        // Strictly disable eframe's local window-state persistence to honor zero-local-cache design.
-        persist_window: false,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("yare — Code Editor")
-            .with_decorations(false)
-            .with_inner_size([1360.0, 840.0])
-            .with_min_inner_size([840.0, 520.0]),
-        ..Default::default()
-    };
-
-    let result = eframe::run_native(
-        "yare",
-        options,
-        Box::new(move |cc| Ok(Box::new(YareApp::new(cc, startup_paths)))),
-    );
-    if let Err(ref err) = result {
-        crash::report_fatal_error(
-            "yare — Startup Failed",
-            &format!("Failed to initialize application window/renderer:\n{err}"),
-        );
-    }
-    result
+    platform::application()
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+            let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
+            let paths = startup_paths.clone();
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(800.0), px(520.0))),
+                    ..TitleBar::window_options()
+                },
+                move |window, cx| {
+                    let workbench = cx.new(|cx| WorkbenchView::new(paths, window, cx));
+                    let model_for_close = workbench.read(cx).model.clone();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        WorkbenchView::shutdown_model(&model_for_close, cx);
+                        true
+                    });
+                    cx.new(|cx| Root::new(workbench, window, cx))
+                },
+            );
+            cx.spawn(async move |cx| {
+                if let Err(err) = opening.await {
+                    crash::report_fatal_error(
+                        "yare — Startup Failed",
+                        &format!("Failed to open GPUI window:\n{err}"),
+                    );
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
 }

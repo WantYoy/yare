@@ -3,7 +3,7 @@ use std::time::Duration;
 use sweeteditor::{FixedMonospaceMeasurer, TextMeasurer};
 
 /// GUI-agnostic wakeup handle allowing background async tasks (SSH/Relay, LSP, plugins)
-/// to notify the active frontend (GPUI, egui, or headless tests) that state changed.
+/// to notify the active frontend (GPUI or headless tests) that state changed.
 pub trait RepaintNotifier: Send + Sync + 'static {
     fn request_repaint(&self);
     fn request_repaint_after(&self, delay: Duration);

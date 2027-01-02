@@ -33,8 +33,12 @@ jobs:
             gcc-aarch64-linux-gnu \
             pkg-config \
             libx11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libwayland-dev \
+            libvulkan-dev \
             libgl1-mesa-dev \
             libegl1-mesa-dev \
             libfontconfig1-dev \

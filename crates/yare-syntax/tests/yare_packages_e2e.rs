@@ -672,7 +672,8 @@ def demo():
     // Stress test against real large Rust source files in this workspace (thousands of lines + CJK/emoji)
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     for rel in [
-        "crates/yare-app/src/app.rs",
+        "crates/yare-workbench/src/workbench.rs",
+        "crates/yare-app/src/elements/sweet_editor.rs",
         "crates/yare-plugin/src/lib.rs",
         "crates/yare-plugin/src/platform.rs",
         "crates/yare-syntax/src/folding.rs",
