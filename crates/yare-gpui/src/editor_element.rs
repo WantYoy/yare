@@ -5,7 +5,8 @@ use std::time::Instant;
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Edges,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
-    GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId, Modifiers, MouseButton,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, KeyDownEvent, LayoutId,
+    Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, fill, font, point, px, quad, relative, size,
@@ -620,6 +621,7 @@ pub struct SweetEditorElement {
 }
 
 pub struct EditorPrepaintState {
+    hitbox: Hitbox,
     model: Option<Arc<EditorRenderModel>>,
     palette: GpuiPalette,
     font_family: SharedString,
@@ -671,6 +673,7 @@ impl Element for SweetEditorElement {
     ) -> Self::PrepaintState {
         let vp_w = f32::from(bounds.size.width).round().max(1.0) as i32;
         let vp_h = f32::from(bounds.size.height).round().max(1.0) as i32;
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         self.host.update(cx, |host, cx| {
             host.last_canvas_bounds = Some(bounds);
@@ -687,6 +690,7 @@ impl Element for SweetEditorElement {
 
             let Some(tab) = host.active_tab_mut() else {
                 return EditorPrepaintState {
+                    hitbox,
                     model: None,
                     palette,
                     font_family,
@@ -744,6 +748,7 @@ impl Element for SweetEditorElement {
                 };
 
             EditorPrepaintState {
+                hitbox,
                 model: model_arc,
                 palette,
                 font_family,
@@ -778,8 +783,7 @@ impl Element for SweetEditorElement {
             cx,
         );
 
-        let hitbox = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
-        window.set_cursor_style(state.cursor_style, &hitbox);
+        window.set_cursor_style(state.cursor_style, &state.hitbox);
 
         // Clip entire editor canvas cleanly inside `bounds`.
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
