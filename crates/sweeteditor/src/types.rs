@@ -812,6 +812,15 @@ impl InlayHint {
             text: text.into(),
         }
     }
+
+    pub fn color(column: u32, argb: i32) -> Self {
+        Self {
+            inlay_type: InlayType::Color,
+            column,
+            int_value: argb,
+            text: String::new(),
+        }
+    }
 }
 
 #[repr(i32)]

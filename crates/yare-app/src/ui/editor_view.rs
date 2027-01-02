@@ -100,6 +100,10 @@ pub struct EditorViewOutput {
     pub request_rename: Option<(usize, usize)>,
     pub request_document_symbols: bool,
     pub request_workspace_symbols: bool,
+    pub request_call_hierarchy: Option<(usize, usize)>,
+    pub expand_selection: bool,
+    pub shrink_selection: bool,
+    pub typed_char: Option<(usize, usize, String)>,
     pub open_link_target: Option<String>,
     pub click_codelens_id: Option<i32>,
     pub request_format: bool,
@@ -142,6 +146,10 @@ pub fn show_editor_view(
         request_rename: None,
         request_document_symbols: false,
         request_workspace_symbols: false,
+        request_call_hierarchy: None,
+        expand_selection: false,
+        shrink_selection: false,
+        typed_char: None,
         open_link_target: None,
         click_codelens_id: None,
         request_format: false,
@@ -399,6 +407,9 @@ pub fn show_editor_view(
                             let pos = tab.editor.cursor_position();
                             let line_u = pos.line.max(0) as usize;
                             let col_u = pos.column.max(0) as usize;
+                            if text.chars().count() == 1 {
+                                output.typed_char = Some((line_u, col_u, text.clone()));
+                            }
                             if text == "(" || text == "," {
                                 output.request_signature_help = Some((
                                     line_u,
@@ -610,6 +621,20 @@ pub fn show_editor_view(
                         output.request_format = true;
                         continue;
                     }
+                    if mods.shift && mods.alt && !ctrl && key == Key::ArrowRight {
+                        output.expand_selection = true;
+                        continue;
+                    }
+                    if mods.shift && mods.alt && !ctrl && key == Key::ArrowLeft {
+                        output.shrink_selection = true;
+                        continue;
+                    }
+                    if mods.shift && mods.alt && !ctrl && key == Key::H {
+                        let pos = tab.editor.cursor_position();
+                        output.request_call_hierarchy =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
 
                     if ctrl && key == Key::S {
                         output.save_requested = true;
@@ -705,6 +730,14 @@ pub fn show_editor_view(
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
                             if res.cursor_changed || !res.text_changes.is_empty() {
                                 keep_cursor_comfortable = true;
+                            }
+                            if se_key == KeyCode::Enter && res.handled {
+                                let pos = tab.editor.cursor_position();
+                                output.typed_char = Some((
+                                    pos.line.max(0) as usize,
+                                    pos.column.max(0) as usize,
+                                    "\n".to_string(),
+                                ));
                             }
                             if se_key == KeyCode::Backspace && completion.open {
                                 let prefix = extract_identifier_prefix(tab);
@@ -1068,6 +1101,25 @@ fn paint_render_model(
             }
 
             if run.run_type == VisualRunType::InlayHint {
+                if run.color_value != 0 {
+                    let swatch_size = (line_height - 5.0).clamp(9.0, 14.0);
+                    let sx = pos.x + ((run.width - swatch_size) * 0.5).max(1.0);
+                    let sy = pos.y + (line_height - swatch_size) * 0.5;
+                    let swatch_rect =
+                        Rect::from_min_size(Pos2::new(sx, sy), Vec2::splat(swatch_size));
+                    text_painter.rect_filled(
+                        swatch_rect,
+                        2.0,
+                        theme::argb_to_color32(run.color_value),
+                    );
+                    text_painter.rect_stroke(
+                        swatch_rect,
+                        2.0,
+                        Stroke::new(1.0, theme::border_strong()),
+                        StrokeKind::Inside,
+                    );
+                    continue;
+                }
                 let margin = run.margin.max(1.5);
                 let pill_w = (run.width - margin * 2.0).max(8.0);
                 let pill_rect = Rect::from_min_size(
@@ -2209,6 +2261,13 @@ mod tests {
             highlight_pending_since: None,
             diagnostics: Vec::new(),
             code_lenses: Vec::new(),
+            lsp_semantic_result_id: None,
+            lsp_semantic_raw_data: Vec::new(),
+            lsp_inlay_hints: Vec::new(),
+            lsp_document_colors: Vec::new(),
+            lsp_viewport_enhancements_range: None,
+            selection_range_chain: Vec::new(),
+            selection_range_idx: 0,
         }
     }
 

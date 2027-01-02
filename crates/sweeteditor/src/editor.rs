@@ -468,6 +468,19 @@ impl Editor {
         unsafe { sys::editor_is_line_visible(self.handle, line) != 0 }
     }
 
+    pub fn visible_line_range(&self) -> Option<(u32, u32)> {
+        let mut start = -1i32;
+        let mut end = -1i32;
+        unsafe {
+            sys::editor_get_visible_line_range(self.handle, &mut start, &mut end);
+        }
+        if start >= 0 && end >= start {
+            Some((start as u32, end as u32))
+        } else {
+            None
+        }
+    }
+
     pub fn set_indent_guides(
         &mut self,
         guides: &[IndentGuide],

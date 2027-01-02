@@ -483,5 +483,25 @@ mod tests {
 
         editor.cancel_linked_editing(&mut measurer).unwrap();
         assert!(!editor.is_in_linked_editing());
+
+        // 4. Color Swatch InlayHint + visible_line_range()
+        let swatch_argb = 0xFFFF5500_u32 as i32;
+        editor
+            .set_batch_line_inlay_hints(&[(0, vec![InlayHint::color(7, swatch_argb)])], &mut measurer)
+            .unwrap();
+        let color_model = editor.build_render_model(&mut measurer).unwrap();
+        assert!(
+            color_model
+                .lines
+                .iter()
+                .flat_map(|l| l.runs.iter())
+                .any(|r| r.run_type == VisualRunType::InlayHint && r.color_value == swatch_argb),
+            "expected color swatch InlayHint with color_value == 0xFFFF5500"
+        );
+        let vis = editor
+            .visible_line_range()
+            .expect("visible_line_range should return Some after build_render_model");
+        assert_eq!(vis.0, 0);
+        assert!(vis.1 >= 1);
     }
 }

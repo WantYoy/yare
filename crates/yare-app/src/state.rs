@@ -6,10 +6,11 @@ use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState, TextChange};
 use yare_lsp::{
-    LspClient, LspCodeAction, LspCodeLens, LspCompletionItem, LspDiagnostic, LspDocumentHighlight,
-    LspDocumentLink, LspDocumentSymbol, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint,
-    LspLocation, LspProgress, LspSemanticToken, LspSeverity, LspSignatureHelp, LspTextEdit,
-    LspWorkspaceEdit, LspWorkspaceSymbol,
+    LspCallHierarchyCall, LspCallHierarchyItem, LspClient, LspCodeAction, LspCodeLens,
+    LspColorInfo, LspCompletionItem, LspDiagnostic, LspDocumentHighlight, LspDocumentLink,
+    LspDocumentSymbol, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint, LspLocation,
+    LspProgress, LspRange, LspRefreshKind, LspSemanticToken, LspSemanticTokensEdit, LspSeverity,
+    LspSignatureHelp, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
 };
 use yare_plugin::{OpenVsxExtension, OpenVsxExtensionDetails};
 use yare_remote::{
@@ -207,6 +208,24 @@ pub struct WorkspaceSymbolState {
     pub request_focus: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallHierarchyDirection {
+    #[default]
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Default)]
+pub struct CallHierarchyState {
+    pub open: bool,
+    pub scope: Option<LspScope>,
+    pub root: Option<LspCallHierarchyItem>,
+    pub direction: CallHierarchyDirection,
+    pub calls: Vec<LspCallHierarchyCall>,
+    pub selected: usize,
+    pub loading: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LspScope {
     Local,
@@ -400,12 +419,6 @@ pub enum AppEvent {
         version: i32,
         ranges: Vec<LspFoldingRange>,
     },
-    LspSemanticTokens {
-        scope: LspScope,
-        uri: String,
-        version: i32,
-        tokens: Vec<LspSemanticToken>,
-    },
     LspInlayHints {
         scope: LspScope,
         uri: String,
@@ -470,6 +483,47 @@ pub enum AppEvent {
         uri: String,
         version: i32,
         lenses: Vec<LspCodeLens>,
+    },
+    LspRefresh {
+        key: LspKey,
+        kind: LspRefreshKind,
+    },
+    LspSemanticTokensPatch {
+        scope: LspScope,
+        uri: String,
+        version: i32,
+        result_id: Option<String>,
+        full_data: Option<Vec<u32>>,
+        edits: Vec<LspSemanticTokensEdit>,
+    },
+    LspSemanticTokensRange {
+        scope: LspScope,
+        uri: String,
+        version: i32,
+        tokens: Vec<LspSemanticToken>,
+    },
+    LspDocumentColors {
+        scope: LspScope,
+        uri: String,
+        version: i32,
+        colors: Vec<LspColorInfo>,
+    },
+    LspSelectionRangesResult {
+        tab_path: String,
+        line: usize,
+        col: usize,
+        ranges: Vec<LspRange>,
+    },
+    LspCallHierarchyReady {
+        scope: LspScope,
+        root: LspCallHierarchyItem,
+        direction: CallHierarchyDirection,
+        calls: Vec<LspCallHierarchyCall>,
+    },
+    LspOnTypeFormatResult {
+        tab_path: String,
+        version: i32,
+        edits: Vec<LspTextEdit>,
     },
     LspAdditionalEdits {
         tab_path: String,
@@ -551,6 +605,17 @@ pub struct EditorTab {
     pub diagnostics: Vec<LspDiagnostic>,
     /// Active resolved CodeLens entries indexed by 1-based `command_id` (`id - 1`).
     pub code_lenses: Vec<LspCodeLens>,
+    /// Cached `resultId` + raw relative u32 stream for LSP `semanticTokens/full/delta`.
+    pub lsp_semantic_result_id: Option<String>,
+    pub lsp_semantic_raw_data: Vec<u32>,
+    /// Cached LSP inlay hints & document colors merged cleanly into SweetEditor's inlay layer.
+    pub lsp_inlay_hints: Vec<LspInlayHint>,
+    pub lsp_document_colors: Vec<LspColorInfo>,
+    /// Last viewport window `[start_line, end_line]` fetched for large-file viewport-scoped enhancements.
+    pub lsp_viewport_enhancements_range: Option<(u32, u32)>,
+    /// Cached nested semantic selection chain (`Alt+Shift+Right` / `Alt+Shift+Left`).
+    pub selection_range_chain: Vec<LspRange>,
+    pub selection_range_idx: usize,
 }
 
 #[derive(Clone)]

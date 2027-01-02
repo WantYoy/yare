@@ -7,14 +7,16 @@ pub use client::LspClient;
 pub use framing::{LspFrameDecoder, encode_lsp_message};
 pub use transport::LspTransport;
 pub use types::{
-    LspCodeAction, LspCodeLens, LspCompletionItem, LspContentChange, LspDiagnostic,
-    LspDiagnosticRelated, LspDocumentDiagnosticReport, LspDocumentHighlight,
-    LspDocumentHighlightKind, LspDocumentLink, LspDocumentSymbol, LspEvent, LspFileChangeType,
-    LspFoldingRange, LspHover, LspInlayHint, LspInlayHintKind, LspLocation, LspParameterInfo,
-    LspParameterLabel, LspPosition, LspPrepareRename, LspProgress, LspProgressKind, LspRange,
-    LspSemanticToken, LspSemanticTokensLegend, LspSeverity, LspSignatureHelp, LspSignatureInfo,
-    LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
-    apply_text_edits_to_string, decode_semantic_tokens, path_to_uri, strip_snippet_placeholders,
+    LspCallHierarchyCall, LspCallHierarchyItem, LspCodeAction, LspCodeLens, LspColor,
+    LspColorInfo, LspCompletionItem, LspContentChange, LspDiagnostic, LspDiagnosticRelated,
+    LspDocumentDiagnosticReport, LspDocumentHighlight, LspDocumentHighlightKind, LspDocumentLink,
+    LspDocumentSymbol, LspEvent, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint,
+    LspInlayHintKind, LspLocation, LspParameterInfo, LspParameterLabel, LspPosition,
+    LspPrepareRename, LspProgress, LspProgressKind, LspRange, LspRefreshKind, LspSemanticToken,
+    LspSemanticTokensDeltaResponse, LspSemanticTokensEdit, LspSemanticTokensLegend, LspSeverity,
+    LspSignatureHelp, LspSignatureInfo, LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit,
+    LspWorkspaceSymbol, apply_semantic_tokens_edits, apply_text_edits_to_string,
+    decode_semantic_tokens, decode_semantic_tokens_u32, path_to_uri, strip_snippet_placeholders,
     uri_to_path,
 };
 
@@ -75,6 +77,38 @@ mod tests {
             apply_text_edits_to_string(src, &edits),
             "let value = 1;\nlet count = value + 2;\n"
         );
+    }
+
+    #[test]
+    fn apply_semantic_tokens_edits_and_color_argb_work() {
+        let mut buf = vec![0, 0, 3, 0, 0, 0, 4, 5, 1, 5, 2, 2, 4, 2, 2];
+        apply_semantic_tokens_edits(
+            &mut buf,
+            &[
+                LspSemanticTokensEdit {
+                    start: 5,
+                    delete_count: 5,
+                    data: vec![0, 4, 7, 3, 0],
+                },
+                LspSemanticTokensEdit {
+                    start: 15,
+                    delete_count: 0,
+                    data: vec![1, 0, 2, 0, 0],
+                },
+            ],
+        );
+        assert_eq!(
+            buf,
+            vec![0, 0, 3, 0, 0, 0, 4, 7, 3, 0, 2, 2, 4, 2, 2, 1, 0, 2, 0, 0]
+        );
+
+        let c = LspColor {
+            red: 1.0,
+            green: 0.5,
+            blue: 0.0,
+            alpha: 1.0,
+        };
+        assert_eq!(c.to_argb(), 0xFFFF8000_u32 as i32);
     }
 
     #[test]
@@ -158,6 +192,13 @@ mod tests {
                                             "renameProvider": { "prepareProvider": true },
                                             "documentFormattingProvider": true,
                                             "documentRangeFormattingProvider": true,
+                                            "documentOnTypeFormattingProvider": {
+                                                "firstTriggerCharacter": "}",
+                                                "moreTriggerCharacter": [";", "\n"]
+                                            },
+                                            "colorProvider": true,
+                                            "selectionRangeProvider": true,
+                                            "callHierarchyProvider": true,
                                             "foldingRangeProvider": true,
                                             "diagnosticProvider": {
                                                 "identifier": "mock-pull",
@@ -169,7 +210,8 @@ mod tests {
                                                     "tokenTypes": ["keyword", "function", "variable", "type"],
                                                     "tokenModifiers": ["declaration", "readonly", "deprecated"]
                                                 },
-                                                "full": true
+                                                "range": true,
+                                                "full": { "delta": true }
                                             }
                                         }
                                     }
@@ -437,12 +479,162 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
+                                        "resultId": "sem-1",
                                         "data": [
                                             0, 0, 3, 0, 0,
                                             0, 4, 5, 1, 5,
                                             2, 2, 4, 2, 2
                                         ]
                                     }
+                                }),
+                            );
+                        }
+                        "textDocument/semanticTokens/full/delta" => {
+                            assert_eq!(msg["params"]["previousResultId"], "sem-1");
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "resultId": "sem-2",
+                                        "edits": [{
+                                            "start": 5,
+                                            "deleteCount": 5,
+                                            "data": [0, 4, 6, 3, 0]
+                                        }]
+                                    }
+                                }),
+                            );
+                        }
+                        "textDocument/semanticTokens/range" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "data": [1, 2, 4, 2, 0]
+                                    }
+                                }),
+                            );
+                        }
+                        "textDocument/documentColor" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "range": {
+                                            "start": { "line": 0, "character": 10 },
+                                            "end": { "line": 0, "character": 17 }
+                                        },
+                                        "color": { "red": 1.0, "green": 0.0, "blue": 0.5, "alpha": 1.0 }
+                                    }]
+                                }),
+                            );
+                        }
+                        "textDocument/selectionRange" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 9 } },
+                                        "parent": {
+                                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 14 } },
+                                            "parent": {
+                                                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 3, "character": 1 } }
+                                            }
+                                        }
+                                    }]
+                                }),
+                            );
+                        }
+                        "textDocument/prepareCallHierarchy" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "name": "greet",
+                                        "kind": 12,
+                                        "detail": "crate::greet",
+                                        "uri": "file:///workspace/main.rs",
+                                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 3, "character": 1 } },
+                                        "selectionRange": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 8 } }
+                                    }]
+                                }),
+                            );
+                        }
+                        "callHierarchy/incomingCalls" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "from": {
+                                            "name": "main",
+                                            "kind": 12,
+                                            "uri": "file:///workspace/main.rs",
+                                            "range": { "start": { "line": 10, "character": 0 }, "end": { "line": 15, "character": 1 } },
+                                            "selectionRange": { "start": { "line": 10, "character": 3 }, "end": { "line": 10, "character": 7 } }
+                                        },
+                                        "fromRanges": [{ "start": { "line": 11, "character": 4 }, "end": { "line": 11, "character": 9 } }]
+                                    }]
+                                }),
+                            );
+                        }
+                        "callHierarchy/outgoingCalls" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "to": {
+                                            "name": "format_name",
+                                            "kind": 12,
+                                            "uri": "file:///workspace/lib.rs",
+                                            "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 4, "character": 1 } },
+                                            "selectionRange": { "start": { "line": 2, "character": 3 }, "end": { "line": 2, "character": 14 } }
+                                        },
+                                        "fromRanges": [{ "start": { "line": 1, "character": 4 }, "end": { "line": 1, "character": 15 } }]
+                                    }]
+                                }),
+                            );
+                        }
+                        "textDocument/onTypeFormatting" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } },
+                                        "newText": "    }"
+                                    }]
+                                }),
+                            );
+                            // Also verify server-initiated workspace/*/refresh handling!
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2001,
+                                    "method": "workspace/semanticTokens/refresh"
+                                }),
+                            );
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2002,
+                                    "method": "workspace/inlayHint/refresh"
                                 }),
                             );
                         }
@@ -1103,12 +1295,16 @@ mod tests {
         assert_eq!(folds[1].end_line, 18);
         assert_eq!(folds[1].collapsed_text, None);
 
-        // Plugin-provided semantic highlighting (`textDocument/semanticTokens/full`)
+        // Plugin-provided semantic highlighting (full + delta + range)
         assert!(client.supports_semantic_tokens());
-        let sem = client
-            .semantic_tokens_full("file:///workspace/main.rs")
+        assert!(client.supports_semantic_tokens_delta());
+        assert!(client.supports_semantic_tokens_range());
+        let (sem_id, mut raw_sem) = client
+            .semantic_tokens_full_raw("file:///workspace/main.rs")
             .await
             .unwrap();
+        assert_eq!(sem_id.as_deref(), Some("sem-1"));
+        let sem = client.decode_semantic_tokens_raw(&raw_sem);
         assert_eq!(sem.len(), 3);
         assert_eq!((sem[0].line, sem[0].start_char, sem[0].length), (0, 0, 3));
         assert_eq!(sem[0].token_type, "keyword");
@@ -1118,6 +1314,94 @@ mod tests {
         assert_eq!((sem[2].line, sem[2].start_char, sem[2].length), (2, 2, 4));
         assert_eq!(sem[2].token_type, "variable");
         assert!(sem[2].modifiers.iter().any(|m| m == "readonly"));
+
+        let delta = client
+            .semantic_tokens_full_delta("file:///workspace/main.rs", "sem-1")
+            .await
+            .unwrap()
+            .unwrap();
+        match delta {
+            LspSemanticTokensDeltaResponse::Delta { result_id, edits } => {
+                assert_eq!(result_id.as_deref(), Some("sem-2"));
+                apply_semantic_tokens_edits(&mut raw_sem, &edits);
+                let patched = client.decode_semantic_tokens_raw(&raw_sem);
+                assert_eq!(patched[1].token_type, "type");
+                assert_eq!(patched[1].length, 6);
+            }
+            other => panic!("expected Delta semantic tokens response, got {other:?}"),
+        }
+
+        let ranged = client
+            .semantic_tokens_range(
+                "file:///workspace/main.rs",
+                LspRange {
+                    start: LspPosition { line: 0, character: 0 },
+                    end: LspPosition { line: 10, character: 0 },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ranged.len(), 1);
+        assert_eq!((ranged[0].line, ranged[0].start_char, ranged[0].length), (1, 2, 4));
+
+        // Document colors (`textDocument/documentColor`)
+        assert!(client.supports_document_color());
+        let colors = client
+            .document_colors("file:///workspace/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(colors.len(), 1);
+        assert_eq!(colors[0].color.to_argb(), 0xFFFF0080_u32 as i32);
+
+        // Selection ranges (`textDocument/selectionRange`)
+        assert!(client.supports_selection_range());
+        let sel_chain = client
+            .selection_ranges("file:///workspace/main.rs", 0, 5)
+            .await
+            .unwrap();
+        assert_eq!(sel_chain.len(), 3);
+        assert_eq!(sel_chain[0].end.character, 9);
+        assert_eq!(sel_chain[2].end.line, 3);
+
+        // Call hierarchy (`prepareCallHierarchy` + `incomingCalls` + `outgoingCalls`)
+        assert!(client.supports_call_hierarchy());
+        let ch_items = client
+            .prepare_call_hierarchy("file:///workspace/main.rs", 0, 4)
+            .await
+            .unwrap();
+        assert_eq!(ch_items.len(), 1);
+        assert_eq!(ch_items[0].name, "greet");
+        let incoming = client.incoming_calls(&ch_items[0]).await.unwrap();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].item.name, "main");
+        let outgoing = client.outgoing_calls(&ch_items[0]).await.unwrap();
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].item.name, "format_name");
+
+        // On-type formatting + server-initiated `workspace/*/refresh`
+        assert_eq!(client.on_type_formatting_triggers(), &["}", ";", "\n"]);
+        let otf = client
+            .format_on_type("file:///workspace/main.rs", 0, 4, "}", 4, true)
+            .await
+            .unwrap();
+        assert_eq!(otf.len(), 1);
+        assert_eq!(otf[0].new_text, "    }");
+
+        let mut refresh_kinds = Vec::new();
+        for _ in 0..2 {
+            let rev = tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match rev {
+                LspEvent::Refresh(k) => refresh_kinds.push(k),
+                other => panic!("expected Refresh event, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            refresh_kinds,
+            vec![LspRefreshKind::SemanticTokens, LspRefreshKind::InlayHints]
+        );
 
         client.shutdown().await;
         let _ = mock_server.await;

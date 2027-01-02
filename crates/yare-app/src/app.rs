@@ -7,17 +7,18 @@ use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, RichText, Stroke,
 use sweeteditor::{
     AutoIndentMode, CodeLensItem, CurrentLineRenderMode, DiagnosticSeverity, DiagnosticSpan,
     Document, DocumentHighlight, DocumentHighlightKind, Editor, EditorOptions, FoldArrowMode,
-    FoldRegion, IndentGuide, InlayHint, LinkSpan, ScrollbarConfig, SpanLayer, StyleSpan,
+    FoldRegion, IndentGuide, InlayHint, InlayType, LinkSpan, ScrollbarConfig, SpanLayer, StyleSpan,
     TextPosition, WrapMode,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use yare_lsp::{
-    LspClient, LspCodeAction, LspCodeLens, LspCompletionItem, LspContentChange, LspDiagnostic,
-    LspDocumentDiagnosticReport, LspDocumentHighlightKind, LspEvent, LspFileChangeType,
-    LspFoldingRange, LspPosition, LspProgressKind, LspRange, LspSeverity,
+    LspCallHierarchyItem, LspClient, LspCodeAction, LspCodeLens, LspCompletionItem,
+    LspContentChange, LspDiagnostic, LspDocumentDiagnosticReport, LspDocumentHighlightKind,
+    LspEvent, LspFileChangeType, LspFoldingRange, LspPosition, LspProgressKind, LspRange,
+    LspRefreshKind, LspSemanticToken, LspSemanticTokensDeltaResponse, LspSeverity,
     LspTextDocumentSyncKind, LspTextEdit, LspTransport, LspWorkspaceEdit,
-    apply_text_edits_to_string, path_to_uri, uri_to_path,
+    apply_semantic_tokens_edits, apply_text_edits_to_string, path_to_uri, uri_to_path,
 };
 use yare_plugin::{
     FoldDisplayRule, GrammarEngine, LoadedSnippet, OpenVsxExtension, PluginRegistry,
@@ -39,13 +40,13 @@ use yare_syntax::{
 use crate::dialogs::{self, DialogOutcome};
 use crate::local_fs;
 use crate::state::{
-    AppEvent, BottomPanelTab, CodeActionPopupState, CompletionPopupState, ConnectModalState,
-    DialogKind, EditorTab, ExplorerMode, ExtensionDetailState, ExtensionDetailTab, FileTreeState,
-    FindBarState, GrammarChoice, HoverPopupState, LspKey, LspProgressEntry, LspScope,
-    LspServerSlot, MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState,
-    QuickRunState, ReferenceEntry, RenameModalState, SidebarView, SignatureHelpPopupState,
-    SymbolOutlineState, TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt,
-    WorkspaceSymbolState,
+    AppEvent, BottomPanelTab, CallHierarchyDirection, CallHierarchyState, CodeActionPopupState,
+    CompletionPopupState, ConnectModalState, DialogKind, EditorTab, ExplorerMode,
+    ExtensionDetailState, ExtensionDetailTab, FileTreeState, FindBarState, GrammarChoice,
+    HoverPopupState, LspKey, LspProgressEntry, LspScope, LspServerSlot, MAX_DIRECT_OPEN_BYTES,
+    PathPromptState, PendingGoto, PluginFormState, QuickRunState, ReferenceEntry, RenameModalState,
+    SidebarView, SignatureHelpPopupState, SymbolOutlineState, TabSource, TerminalTab, ToastMessage,
+    UnsavedClosePrompt, WorkspaceSymbolState,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
@@ -53,8 +54,9 @@ use crate::ui::editor_view::{EguiTextMeasurer, extract_identifier_prefix, show_e
 use crate::ui::extension_detail::{ExtensionDetailAction, show_extension_detail};
 use crate::ui::file_tree::{FileTreeAction, show_file_tree};
 use crate::ui::lsp_popups::{
-    WorkspaceSymbolAction, show_code_action_popup, show_references_panel, show_rename_modal,
-    show_signature_help_popup, show_symbol_outline_modal, show_workspace_symbol_modal,
+    CallHierarchyAction, WorkspaceSymbolAction, show_call_hierarchy_modal, show_code_action_popup,
+    show_references_panel, show_rename_modal, show_signature_help_popup, show_symbol_outline_modal,
+    show_workspace_symbol_modal,
 };
 use crate::ui::plugins_panel::{
     PluginRuntimeStatus, PluginsPanelAction, show_plugins_panel,
@@ -116,6 +118,7 @@ pub struct YareApp {
     rename_modal: RenameModalState,
     symbol_outline: SymbolOutlineState,
     workspace_symbol: WorkspaceSymbolState,
+    call_hierarchy: CallHierarchyState,
     references_title: String,
     references: Vec<ReferenceEntry>,
     last_editor_canvas_rect: Rect,
@@ -214,6 +217,7 @@ impl YareApp {
             rename_modal: RenameModalState::default(),
             symbol_outline: SymbolOutlineState::default(),
             workspace_symbol: WorkspaceSymbolState::default(),
+            call_hierarchy: CallHierarchyState::default(),
             references_title: String::new(),
             references: Vec::new(),
             last_editor_canvas_rect: Rect::NOTHING,
@@ -1017,6 +1021,13 @@ impl YareApp {
             highlight_pending_since: None,
             diagnostics: initial_diags,
             code_lenses: Vec::new(),
+            lsp_semantic_result_id: None,
+            lsp_semantic_raw_data: Vec::new(),
+            lsp_inlay_hints: Vec::new(),
+            lsp_document_colors: Vec::new(),
+            lsp_viewport_enhancements_range: None,
+            selection_range_chain: Vec::new(),
+            selection_range_idx: 0,
         };
         apply_diagnostics_to_tab(&mut tab);
 
@@ -1281,6 +1292,13 @@ impl YareApp {
                             let _ = self.tabs[i].editor.clear_links();
                             let _ = self.tabs[i].editor.clear_codelens(&mut measurer);
                             self.tabs[i].code_lenses.clear();
+                            self.tabs[i].lsp_semantic_result_id = None;
+                            self.tabs[i].lsp_semantic_raw_data.clear();
+                            self.tabs[i].lsp_inlay_hints.clear();
+                            self.tabs[i].lsp_document_colors.clear();
+                            self.tabs[i].lsp_viewport_enhancements_range = None;
+                            self.tabs[i].selection_range_chain.clear();
+                            self.tabs[i].selection_range_idx = 0;
                             self.tabs[i].render_model = None;
                             if self.tabs[i].lsp_folding_active {
                                 self.tabs[i].lsp_folding_active = false;
@@ -1486,7 +1504,50 @@ impl YareApp {
                         }
                     }
                 }
-                AppEvent::LspSemanticTokens {
+                AppEvent::LspSemanticTokensPatch {
+                    scope,
+                    uri,
+                    version,
+                    result_id,
+                    full_data,
+                    edits,
+                } => {
+                    let is_remote = scope == LspScope::Remote;
+                    let path = uri_to_path(&uri, is_remote);
+                    for i in 0..self.tabs.len() {
+                        let matches = {
+                            let tab = &self.tabs[i];
+                            tab.source.is_remote() == is_remote
+                                && tab.lsp_version == version
+                                && (tab.lsp_uri.as_deref() == Some(uri.as_str())
+                                    || paths_equivalent(&tab.path, &path, is_remote))
+                        };
+                        if !matches {
+                            continue;
+                        }
+                        if let Some(data) = &full_data {
+                            self.tabs[i].lsp_semantic_raw_data = data.clone();
+                        } else if !edits.is_empty() {
+                            apply_semantic_tokens_edits(
+                                &mut self.tabs[i].lsp_semantic_raw_data,
+                                &edits,
+                            );
+                        }
+                        self.tabs[i].lsp_semantic_result_id = result_id.clone();
+                        let decoded = self
+                            .ready_lsp_client(&self.tabs[i])
+                            .map(|(_, _, c)| {
+                                c.decode_semantic_tokens_raw(&self.tabs[i].lsp_semantic_raw_data)
+                            })
+                            .unwrap_or_default();
+                        apply_semantic_tokens_to_tab(
+                            &mut self.tabs[i],
+                            &self.token_palette,
+                            &decoded,
+                        );
+                    }
+                }
+                AppEvent::LspSemanticTokensRange {
                     scope,
                     uri,
                     version,
@@ -1494,41 +1555,13 @@ impl YareApp {
                 } => {
                     let is_remote = scope == LspScope::Remote;
                     let path = uri_to_path(&uri, is_remote);
-                    let mut by_line: HashMap<u32, Vec<StyleSpan>> = HashMap::new();
-                    for tok in &tokens {
-                        if let Some(style_id) = self
-                            .token_palette
-                            .style_id_for_lsp_semantic_token(&tok.token_type, &tok.modifiers)
-                        {
-                            by_line.entry(tok.line).or_default().push(StyleSpan {
-                                column: tok.start_char,
-                                length: tok.length,
-                                style_id,
-                            });
-                        }
-                    }
-                    let mut batch: Vec<(u32, Vec<StyleSpan>)> = by_line
-                        .into_iter()
-                        .map(|(line, mut spans)| {
-                            spans.sort_by_key(|s| s.column);
-                            (line, spans)
-                        })
-                        .collect();
-                    batch.sort_by_key(|(line, _)| *line);
-
                     for tab in &mut self.tabs {
                         if tab.source.is_remote() == is_remote
                             && tab.lsp_version == version
                             && (tab.lsp_uri.as_deref() == Some(uri.as_str())
                                 || paths_equivalent(&tab.path, &path, is_remote))
                         {
-                            let _ = tab.editor.clear_highlights_layer(SpanLayer::Semantic);
-                            if !batch.is_empty() {
-                                let _ = tab
-                                    .editor
-                                    .set_batch_line_spans(SpanLayer::Semantic, &batch);
-                            }
-                            tab.render_model = None;
+                            apply_semantic_tokens_to_tab(tab, &self.token_palette, &tokens);
                         }
                     }
                 }
@@ -1540,28 +1573,6 @@ impl YareApp {
                 } => {
                     let is_remote = scope == LspScope::Remote;
                     let path = uri_to_path(&uri, is_remote);
-                    let mut by_line: BTreeMap<u32, Vec<InlayHint>> = BTreeMap::new();
-                    for h in hints {
-                        let mut text = String::new();
-                        if h.padding_left && !h.label.starts_with(' ') {
-                            text.push(' ');
-                        }
-                        text.push_str(&h.label);
-                        if h.padding_right && !h.label.ends_with(' ') {
-                            text.push(' ');
-                        }
-                        by_line
-                            .entry(h.position.line)
-                            .or_default()
-                            .push(InlayHint::text(h.position.character, text));
-                    }
-                    let batch: Vec<(u32, Vec<InlayHint>)> = by_line
-                        .into_iter()
-                        .map(|(line, mut hs)| {
-                            hs.sort_by_key(|x| x.column);
-                            (line, hs)
-                        })
-                        .collect();
                     let mut measurer =
                         EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
                     for tab in &mut self.tabs {
@@ -1570,13 +1581,29 @@ impl YareApp {
                             && (tab.lsp_uri.as_deref() == Some(uri.as_str())
                                 || paths_equivalent(&tab.path, &path, is_remote))
                         {
-                            let _ = tab.editor.clear_inlay_hints(&mut measurer);
-                            if !batch.is_empty() {
-                                let _ = tab
-                                    .editor
-                                    .set_batch_line_inlay_hints(&batch, &mut measurer);
-                            }
-                            tab.render_model = None;
+                            tab.lsp_inlay_hints = hints.clone();
+                            rebuild_tab_inlay_hints(tab, &mut measurer);
+                        }
+                    }
+                }
+                AppEvent::LspDocumentColors {
+                    scope,
+                    uri,
+                    version,
+                    colors,
+                } => {
+                    let is_remote = scope == LspScope::Remote;
+                    let path = uri_to_path(&uri, is_remote);
+                    let mut measurer =
+                        EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+                    for tab in &mut self.tabs {
+                        if tab.source.is_remote() == is_remote
+                            && tab.lsp_version == version
+                            && (tab.lsp_uri.as_deref() == Some(uri.as_str())
+                                || paths_equivalent(&tab.path, &path, is_remote))
+                        {
+                            tab.lsp_document_colors = colors.clone();
+                            rebuild_tab_inlay_hints(tab, &mut measurer);
                         }
                     }
                 }
@@ -1863,6 +1890,91 @@ impl YareApp {
                             }
                             tab.render_model = None;
                         }
+                    }
+                }
+                AppEvent::LspRefresh { key, kind } => {
+                    self.handle_lsp_refresh(&key, kind);
+                }
+                AppEvent::LspSelectionRangesResult {
+                    tab_path,
+                    line,
+                    col,
+                    ranges,
+                } => {
+                    if let Some(idx) = self.tabs.iter().position(|t| t.path == tab_path)
+                        && !ranges.is_empty()
+                    {
+                        let cur_sel = self.tabs[idx].editor.selection_range().map(|r| LspRange {
+                            start: LspPosition {
+                                line: r.start.line.max(0) as u32,
+                                character: r.start.column.max(0) as u32,
+                            },
+                            end: LspPosition {
+                                line: r.end.line.max(0) as u32,
+                                character: r.end.column.max(0) as u32,
+                            },
+                        });
+                        let target_idx = if let Some(sel) = cur_sel {
+                            ranges
+                                .iter()
+                                .position(|r| {
+                                    r.start <= sel.start && r.end >= sel.end && *r != sel
+                                })
+                                .unwrap_or(ranges.len() - 1)
+                        } else {
+                            let pos = LspPosition {
+                                line: line as u32,
+                                character: col as u32,
+                            };
+                            ranges
+                                .iter()
+                                .position(|r| r.start <= pos && pos <= r.end)
+                                .unwrap_or(0)
+                        };
+                        let chosen = ranges[target_idx];
+                        self.tabs[idx].selection_range_chain = ranges;
+                        self.tabs[idx].selection_range_idx = target_idx;
+                        let mut measurer =
+                            EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+                        let _ = self.tabs[idx].editor.set_selection(
+                            chosen.start.line as usize,
+                            chosen.start.character as usize,
+                            chosen.end.line as usize,
+                            chosen.end.character as usize,
+                            &mut measurer,
+                        );
+                        self.tabs[idx].ensure_cursor_comfort = true;
+                        self.tabs[idx].render_model = None;
+                    }
+                }
+                AppEvent::LspCallHierarchyReady {
+                    scope,
+                    root,
+                    direction,
+                    calls,
+                } => {
+                    self.call_hierarchy = CallHierarchyState {
+                        open: true,
+                        scope: Some(scope),
+                        root: Some(root),
+                        direction,
+                        calls,
+                        selected: 0,
+                        loading: false,
+                    };
+                }
+                AppEvent::LspOnTypeFormatResult {
+                    tab_path,
+                    version,
+                    edits,
+                } => {
+                    if !edits.is_empty()
+                        && let Some(idx) = self
+                            .tabs
+                            .iter()
+                            .position(|t| t.path == tab_path && t.lsp_version == version)
+                    {
+                        self.apply_text_edits(idx, &edits);
                     }
                 }
                 AppEvent::LspAdditionalEdits { tab_path, edits } => {
@@ -3040,6 +3152,7 @@ impl YareApp {
             let server_name_log = server_name.clone();
             let exited_key = key.clone();
             let progress_key = key.clone();
+            let refresh_key = key.clone();
             tokio::spawn(async move {
                 while let Some(ev) = lsp_ev_rx.recv().await {
                     match ev {
@@ -3063,6 +3176,13 @@ impl YareApp {
                                 scope,
                                 edit,
                                 toast: format!("{server_name_log} applied workspace edit"),
+                            });
+                            ctx_bridge.request_repaint();
+                        }
+                        LspEvent::Refresh(kind) => {
+                            let _ = tx_bridge.send(AppEvent::LspRefresh {
+                                key: refresh_key.clone(),
+                                kind,
                             });
                             ctx_bridge.request_repaint();
                         }
@@ -3178,10 +3298,14 @@ impl YareApp {
                         .is_ok()
                     {
                         let line_count = doc.line_count() as u32;
+                        let window = compute_lsp_viewport_window(tab, line_count);
                         tab.lsp_opened = true;
                         tab.lsp_dirty_sync = false;
                         tab.pending_lsp_changes.clear();
                         tab.lsp_force_full_sync = false;
+                        tab.lsp_semantic_result_id = None;
+                        tab.lsp_semantic_raw_data.clear();
+                        tab.lsp_viewport_enhancements_range = Some(window);
                         spawn_lsp_document_enhancements(
                             &self.rt,
                             Arc::clone(&client),
@@ -3189,6 +3313,8 @@ impl YareApp {
                             uri.clone(),
                             tab.lsp_version,
                             line_count,
+                            window,
+                            None,
                             tab.lsp_diagnostic_result_id.clone(),
                             self.event_tx.clone(),
                             self.egui_ctx.clone(),
@@ -3206,6 +3332,8 @@ impl YareApp {
                 }
                 if send_tab_lsp_changes(&client, &uri, tab) {
                     let line_count = tab.editor.document().map(|d| d.line_count() as u32).unwrap_or(0);
+                    let window = compute_lsp_viewport_window(tab, line_count);
+                    tab.lsp_viewport_enhancements_range = Some(window);
                     spawn_lsp_document_enhancements(
                         &self.rt,
                         Arc::clone(&client),
@@ -3213,6 +3341,8 @@ impl YareApp {
                         uri.clone(),
                         tab.lsp_version,
                         line_count,
+                        window,
+                        tab.lsp_semantic_result_id.clone(),
                         tab.lsp_diagnostic_result_id.clone(),
                         self.event_tx.clone(),
                         self.egui_ctx.clone(),
@@ -4264,6 +4394,388 @@ impl YareApp {
         } else if !title.is_empty() {
             self.show_toast(format!("CodeLens: {title}"), false);
         }
+    }
+
+    fn handle_lsp_refresh(&mut self, key: &LspKey, kind: LspRefreshKind) {
+        let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.get(key) else {
+            return;
+        };
+        let client = Arc::clone(client);
+        let scope = key.0;
+        for i in 0..self.tabs.len() {
+            let Some((tab_key, uri, _)) = self.tab_lsp_binding(&self.tabs[i]) else {
+                continue;
+            };
+            if tab_key != *key || !self.tabs[i].lsp_opened {
+                continue;
+            }
+            let version = self.tabs[i].lsp_version;
+            let line_count = self.tabs[i]
+                .editor
+                .document()
+                .map(|d| d.line_count() as u32)
+                .unwrap_or(0);
+            let window = compute_lsp_viewport_window(&self.tabs[i], line_count);
+            match kind {
+                LspRefreshKind::SemanticTokens => {
+                    self.tabs[i].lsp_semantic_result_id = None;
+                    spawn_lsp_semantic_tokens(
+                        &self.rt,
+                        Arc::clone(&client),
+                        scope,
+                        uri,
+                        version,
+                        line_count > LARGE_FILE_VIEWPORT_LINES,
+                        window,
+                        None,
+                        self.event_tx.clone(),
+                        self.egui_ctx.clone(),
+                    );
+                }
+                LspRefreshKind::InlayHints => {
+                    if line_count > 0 {
+                        spawn_lsp_inlay_hints(
+                            &self.rt,
+                            Arc::clone(&client),
+                            scope,
+                            uri,
+                            version,
+                            window,
+                            self.event_tx.clone(),
+                            self.egui_ctx.clone(),
+                        );
+                    }
+                }
+                LspRefreshKind::CodeLens => {
+                    spawn_lsp_code_lenses(
+                        &self.rt,
+                        Arc::clone(&client),
+                        scope,
+                        uri,
+                        version,
+                        self.event_tx.clone(),
+                        self.egui_ctx.clone(),
+                    );
+                }
+                LspRefreshKind::Diagnostics => {
+                    if client.supports_pull_diagnostics() {
+                        spawn_lsp_pull_diagnostics(
+                            &self.rt,
+                            Arc::clone(&client),
+                            scope,
+                            uri,
+                            None,
+                            self.event_tx.clone(),
+                            self.egui_ctx.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_viewport_lsp_enhancements(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        if !tab.lsp_opened || tab.lsp_dirty_sync {
+            return;
+        }
+        let line_count = tab
+            .editor
+            .document()
+            .map(|d| d.line_count() as u32)
+            .unwrap_or(0);
+        if line_count <= LARGE_FILE_VIEWPORT_LINES {
+            return;
+        }
+        let Some((vis_start, vis_end)) = tab.editor.visible_line_range() else {
+            return;
+        };
+        let covered = tab
+            .lsp_viewport_enhancements_range
+            .is_some_and(|(s, e)| vis_start >= s && vis_end <= e);
+        if covered {
+            return;
+        }
+        let Some((key, uri, client)) = self.ready_lsp_client(tab) else {
+            return;
+        };
+        let window = compute_lsp_viewport_window(tab, line_count);
+        let version = tab.lsp_version;
+        self.tabs[tab_idx].lsp_viewport_enhancements_range = Some(window);
+
+        if client.supports_inlay_hint() {
+            spawn_lsp_inlay_hints(
+                &self.rt,
+                Arc::clone(&client),
+                key.0,
+                uri.clone(),
+                version,
+                window,
+                self.event_tx.clone(),
+                self.egui_ctx.clone(),
+            );
+        }
+        if client.supports_semantic_tokens_range() {
+            spawn_lsp_semantic_tokens(
+                &self.rt,
+                client,
+                key.0,
+                uri,
+                version,
+                true,
+                window,
+                None,
+                self.event_tx.clone(),
+                self.egui_ctx.clone(),
+            );
+        }
+    }
+
+    fn expand_selection_for_tab(&mut self, tab_idx: usize) {
+        self.flush_tab_lsp_sync(tab_idx);
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let cur_sel = tab.editor.selection_range().map(|r| LspRange {
+            start: LspPosition {
+                line: r.start.line.max(0) as u32,
+                character: r.start.column.max(0) as u32,
+            },
+            end: LspPosition {
+                line: r.end.line.max(0) as u32,
+                character: r.end.column.max(0) as u32,
+            },
+        });
+        if let Some(sel) = cur_sel
+            && tab.selection_range_chain.get(tab.selection_range_idx) == Some(&sel)
+            && tab.selection_range_idx + 1 < tab.selection_range_chain.len()
+        {
+            let next_idx = tab.selection_range_idx + 1;
+            let next_range = tab.selection_range_chain[next_idx];
+            self.tabs[tab_idx].selection_range_idx = next_idx;
+            let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+            let _ = self.tabs[tab_idx].editor.set_selection(
+                next_range.start.line as usize,
+                next_range.start.character as usize,
+                next_range.end.line as usize,
+                next_range.end.character as usize,
+                &mut measurer,
+            );
+            self.tabs[tab_idx].ensure_cursor_comfort = true;
+            self.tabs[tab_idx].render_model = None;
+            return;
+        }
+
+        let tab_path = tab.path.clone();
+        let pos = tab.editor.cursor_position();
+        let line = pos.line.max(0) as usize;
+        let col = pos.column.max(0) as usize;
+        let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
+            return;
+        };
+        if !client.supports_selection_range() {
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            if let Ok(ranges) = client
+                .selection_ranges(&uri, line as u32, col as u32)
+                .await
+                && !ranges.is_empty()
+            {
+                let _ = tx.send(AppEvent::LspSelectionRangesResult {
+                    tab_path,
+                    line,
+                    col,
+                    ranges,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn shrink_selection_for_tab(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+        if tab.selection_range_idx > 0
+            && let Some(prev) = tab.selection_range_chain.get(tab.selection_range_idx - 1).copied()
+        {
+            tab.selection_range_idx -= 1;
+            let _ = tab.editor.set_selection(
+                prev.start.line as usize,
+                prev.start.character as usize,
+                prev.end.line as usize,
+                prev.end.character as usize,
+                &mut measurer,
+            );
+            tab.ensure_cursor_comfort = true;
+            tab.render_model = None;
+        } else if let Some(sel) = tab.editor.selection_range() {
+            tab.selection_range_chain.clear();
+            tab.selection_range_idx = 0;
+            let _ = tab.editor.goto_position(
+                sel.start.line.max(0) as usize,
+                sel.start.column.max(0) as usize,
+                &mut measurer,
+            );
+            tab.render_model = None;
+        }
+    }
+
+    fn request_lsp_call_hierarchy(&mut self, tab_idx: usize, line: usize, col: usize) {
+        self.flush_tab_lsp_sync(tab_idx);
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let Some((key, uri, client)) = self.ready_lsp_client(tab) else {
+            self.show_toast("LSP not ready for Call Hierarchy", false);
+            return;
+        };
+        if !client.supports_call_hierarchy() {
+            self.show_toast(
+                format!("{} does not advertise call hierarchy", client.server_name()),
+                false,
+            );
+            return;
+        }
+        let scope = key.0;
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            match client
+                .prepare_call_hierarchy(&uri, line as u32, col as u32)
+                .await
+            {
+                Ok(items) => {
+                    if let Some(root) = items.into_iter().next() {
+                        let calls = client.incoming_calls(&root).await.unwrap_or_default();
+                        let _ = tx.send(AppEvent::LspCallHierarchyReady {
+                            scope,
+                            root,
+                            direction: CallHierarchyDirection::Incoming,
+                            calls,
+                        });
+                    } else {
+                        let _ = tx.send(AppEvent::RemoteWorkspaceEditDone {
+                            message: "No call hierarchy symbol at cursor".to_string(),
+                        });
+                    }
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    tracing::debug!("LSP prepareCallHierarchy error: {err:#}");
+                }
+            }
+        });
+    }
+
+    fn query_call_hierarchy_calls(
+        &mut self,
+        scope: LspScope,
+        root: LspCallHierarchyItem,
+        direction: CallHierarchyDirection,
+    ) {
+        let is_remote = scope == LspScope::Remote;
+        let target_path = uri_to_path(&root.uri, is_remote);
+        let preferred_plugin = self
+            .plugins
+            .resolve_lsp_for_path(&target_path)
+            .map(|p| p.plugin_id);
+        let client_opt = preferred_plugin
+            .and_then(|pid| self.lsp_servers.get(&(scope, pid)))
+            .and_then(|slot| match slot {
+                LspServerSlot::Ready { client, .. } if client.supports_call_hierarchy() => {
+                    Some(Arc::clone(client))
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.lsp_servers.iter().find_map(|((s, _), slot)| {
+                    if *s == scope
+                        && let LspServerSlot::Ready { client, .. } = slot
+                        && client.supports_call_hierarchy()
+                    {
+                        Some(Arc::clone(client))
+                    } else {
+                        None
+                    }
+                })
+            });
+        let Some(client) = client_opt else {
+            return;
+        };
+        self.call_hierarchy.root = Some(root.clone());
+        self.call_hierarchy.direction = direction;
+        self.call_hierarchy.loading = true;
+        self.call_hierarchy.calls.clear();
+        self.call_hierarchy.selected = 0;
+
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let calls = match direction {
+                CallHierarchyDirection::Incoming => {
+                    client.incoming_calls(&root).await.unwrap_or_default()
+                }
+                CallHierarchyDirection::Outgoing => {
+                    client.outgoing_calls(&root).await.unwrap_or_default()
+                }
+            };
+            let _ = tx.send(AppEvent::LspCallHierarchyReady {
+                scope,
+                root,
+                direction,
+                calls,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn maybe_request_on_type_format(
+        &mut self,
+        tab_idx: usize,
+        line: usize,
+        col: usize,
+        ch: String,
+    ) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let Some((_, uri, client)) = self.ready_lsp_client(tab) else {
+            return;
+        };
+        if !client.on_type_formatting_triggers().iter().any(|t| t == &ch) {
+            return;
+        }
+        self.flush_tab_lsp_sync(tab_idx);
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let tab_path = tab.path.clone();
+        let version = tab.lsp_version;
+        let tab_size = self.config.editor.tab_size;
+        let insert_spaces = self.config.editor.insert_spaces;
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            if let Ok(edits) = client
+                .format_on_type(&uri, line as u32, col as u32, &ch, tab_size, insert_spaces)
+                .await
+                && !edits.is_empty()
+            {
+                let _ = tx.send(AppEvent::LspOnTypeFormatResult {
+                    tab_path,
+                    version,
+                    edits,
+                });
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn poll_document_highlights(&mut self, tab_idx: usize) {
@@ -6075,6 +6587,18 @@ impl eframe::App for YareApp {
                     if ev_out.request_workspace_symbols {
                         self.open_workspace_symbols();
                     }
+                    if let Some((line, col)) = ev_out.request_call_hierarchy {
+                        self.request_lsp_call_hierarchy(active_idx, line, col);
+                    }
+                    if ev_out.expand_selection {
+                        self.expand_selection_for_tab(active_idx);
+                    }
+                    if ev_out.shrink_selection {
+                        self.shrink_selection_for_tab(active_idx);
+                    }
+                    if let Some((line, col, ch)) = ev_out.typed_char {
+                        self.maybe_request_on_type_format(active_idx, line, col, ch);
+                    }
                     if let Some(target) = ev_out.open_link_target {
                         self.open_document_link_target(active_idx, target);
                     }
@@ -6088,6 +6612,7 @@ impl eframe::App for YareApp {
                         self.select_grammar_for_tab(active_idx, choice);
                     }
                     self.poll_document_highlights(active_idx);
+                    self.poll_viewport_lsp_enhancements(active_idx);
                     // Phase 3: Real-time incremental SweetLine highlighting & viewport budget advance
                     self.refresh_sweetline_for_tab(active_idx);
                 } else {
@@ -6252,6 +6777,33 @@ impl eframe::App for YareApp {
                             sym.location.range.start.character as usize,
                         );
                     }
+                }
+            }
+        }
+
+        if self.call_hierarchy.open
+            && let Some(act) = show_call_hierarchy_modal(&ctx, &mut self.call_hierarchy)
+            && let Some(scope) = self.call_hierarchy.scope
+        {
+            match act {
+                CallHierarchyAction::SwitchDirection(dir) => {
+                    if let Some(root) = self.call_hierarchy.root.clone() {
+                        self.query_call_hierarchy_calls(scope, root, dir);
+                    }
+                }
+                CallHierarchyAction::FocusItem(item) => {
+                    let dir = self.call_hierarchy.direction;
+                    self.query_call_hierarchy_calls(scope, item, dir);
+                }
+                CallHierarchyAction::Jump(item, range) => {
+                    let is_remote = scope == LspScope::Remote;
+                    let path = uri_to_path(&item.uri, is_remote);
+                    self.jump_to_location(
+                        path,
+                        is_remote,
+                        range.start.line as usize,
+                        range.start.character as usize,
+                    );
                 }
             }
         }
@@ -6922,6 +7474,255 @@ fn spawn_lsp_pull_diagnostics(
     });
 }
 
+const LARGE_FILE_VIEWPORT_LINES: u32 = 1_500;
+
+fn compute_lsp_viewport_window(tab: &EditorTab, line_count: u32) -> (u32, u32) {
+    if line_count == 0 {
+        return (0, 0);
+    }
+    if line_count <= LARGE_FILE_VIEWPORT_LINES {
+        return (0, line_count);
+    }
+    let (vis_start, vis_end) = tab.editor.visible_line_range().unwrap_or((0, 120));
+    let start = vis_start.saturating_sub(80);
+    let end = vis_end.saturating_add(120).min(line_count);
+    (start, end)
+}
+
+fn apply_semantic_tokens_to_tab(
+    tab: &mut EditorTab,
+    palette: &TokenPalette,
+    tokens: &[LspSemanticToken],
+) {
+    let mut by_line: HashMap<u32, Vec<StyleSpan>> = HashMap::new();
+    for tok in tokens {
+        if let Some(style_id) =
+            palette.style_id_for_lsp_semantic_token(&tok.token_type, &tok.modifiers)
+        {
+            by_line.entry(tok.line).or_default().push(StyleSpan {
+                column: tok.start_char,
+                length: tok.length,
+                style_id,
+            });
+        }
+    }
+    let mut batch: Vec<(u32, Vec<StyleSpan>)> = by_line
+        .into_iter()
+        .map(|(line, mut spans)| {
+            spans.sort_by_key(|s| s.column);
+            (line, spans)
+        })
+        .collect();
+    batch.sort_by_key(|(line, _)| *line);
+    let _ = tab.editor.clear_highlights_layer(SpanLayer::Semantic);
+    if !batch.is_empty() {
+        let _ = tab.editor.set_batch_line_spans(SpanLayer::Semantic, &batch);
+    }
+    tab.render_model = None;
+}
+
+fn rebuild_tab_inlay_hints(tab: &mut EditorTab, measurer: &mut EguiTextMeasurer<'_>) {
+    let mut by_line: BTreeMap<u32, Vec<InlayHint>> = BTreeMap::new();
+    for c in &tab.lsp_document_colors {
+        by_line
+            .entry(c.range.start.line)
+            .or_default()
+            .push(InlayHint::color(c.range.start.character, c.color.to_argb()));
+    }
+    for h in &tab.lsp_inlay_hints {
+        let mut text = String::new();
+        if h.padding_left && !h.label.starts_with(' ') {
+            text.push(' ');
+        }
+        text.push_str(&h.label);
+        if h.padding_right && !h.label.ends_with(' ') {
+            text.push(' ');
+        }
+        by_line
+            .entry(h.position.line)
+            .or_default()
+            .push(InlayHint::text(h.position.character, text));
+    }
+    let batch: Vec<(u32, Vec<InlayHint>)> = by_line
+        .into_iter()
+        .map(|(line, mut hs)| {
+            hs.sort_by_key(|x| {
+                let kind_ord = match x.inlay_type {
+                    InlayType::Color => 0u8,
+                    InlayType::Icon => 1u8,
+                    InlayType::Text => 2u8,
+                };
+                (x.column, kind_ord)
+            });
+            (line, hs)
+        })
+        .collect();
+    let _ = tab.editor.clear_inlay_hints(measurer);
+    if !batch.is_empty() {
+        let _ = tab.editor.set_batch_line_inlay_hints(&batch, measurer);
+    }
+    tab.render_model = None;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lsp_inlay_hints(
+    rt: &Runtime,
+    client: Arc<LspClient>,
+    scope: LspScope,
+    uri: String,
+    version: i32,
+    window: (u32, u32),
+    tx: mpsc::UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    if !client.supports_inlay_hint() || window.1 < window.0 {
+        return;
+    }
+    let range = LspRange {
+        start: LspPosition {
+            line: window.0,
+            character: 0,
+        },
+        end: LspPosition {
+            line: window.1,
+            character: 0,
+        },
+    };
+    rt.spawn(async move {
+        if let Ok(hints) = client.inlay_hints(&uri, range).await {
+            let _ = tx.send(AppEvent::LspInlayHints {
+                scope,
+                uri,
+                version,
+                hints,
+            });
+            ctx.request_repaint();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lsp_code_lenses(
+    rt: &Runtime,
+    client: Arc<LspClient>,
+    scope: LspScope,
+    uri: String,
+    version: i32,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    if !client.supports_code_lens() {
+        return;
+    }
+    rt.spawn(async move {
+        if let Ok(mut lenses) = client.code_lenses(&uri).await {
+            if client.supports_code_lens_resolve() {
+                let mut resolved_count = 0usize;
+                for lens in &mut lenses {
+                    if lens.title.is_none()
+                        && let Some(raw) = lens.raw_lens.as_ref()
+                        && resolved_count < 32
+                    {
+                        resolved_count += 1;
+                        if let Ok(Some(resolved)) = client.resolve_code_lens(raw).await {
+                            *lens = resolved;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(AppEvent::LspCodeLenses {
+                scope,
+                uri,
+                version,
+                lenses,
+            });
+            ctx.request_repaint();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lsp_semantic_tokens(
+    rt: &Runtime,
+    client: Arc<LspClient>,
+    scope: LspScope,
+    uri: String,
+    version: i32,
+    is_large_file: bool,
+    window: (u32, u32),
+    previous_result_id: Option<String>,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    if is_large_file && client.supports_semantic_tokens_range() {
+        let range = LspRange {
+            start: LspPosition {
+                line: window.0,
+                character: 0,
+            },
+            end: LspPosition {
+                line: window.1,
+                character: 0,
+            },
+        };
+        rt.spawn(async move {
+            if let Ok(tokens) = client.semantic_tokens_range(&uri, range).await {
+                let _ = tx.send(AppEvent::LspSemanticTokensRange {
+                    scope,
+                    uri,
+                    version,
+                    tokens,
+                });
+                ctx.request_repaint();
+            }
+        });
+        return;
+    }
+
+    if let Some(prev_id) = previous_result_id
+        && client.supports_semantic_tokens_delta()
+    {
+        rt.spawn(async move {
+            if let Ok(Some(resp)) = client.semantic_tokens_full_delta(&uri, &prev_id).await {
+                let (result_id, full_data, edits) = match resp {
+                    LspSemanticTokensDeltaResponse::Full { result_id, data } => {
+                        (result_id, Some(data), Vec::new())
+                    }
+                    LspSemanticTokensDeltaResponse::Delta { result_id, edits } => {
+                        (result_id, None, edits)
+                    }
+                };
+                let _ = tx.send(AppEvent::LspSemanticTokensPatch {
+                    scope,
+                    uri,
+                    version,
+                    result_id,
+                    full_data,
+                    edits,
+                });
+                ctx.request_repaint();
+            }
+        });
+        return;
+    }
+
+    if client.supports_semantic_tokens() {
+        rt.spawn(async move {
+            if let Ok((result_id, data)) = client.semantic_tokens_full_raw(&uri).await {
+                let _ = tx.send(AppEvent::LspSemanticTokensPatch {
+                    scope,
+                    uri,
+                    version,
+                    result_id,
+                    full_data: Some(data),
+                    edits: Vec::new(),
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_lsp_document_enhancements(
     rt: &Runtime,
@@ -6930,6 +7731,8 @@ fn spawn_lsp_document_enhancements(
     uri: String,
     version: i32,
     line_count: u32,
+    viewport_window: (u32, u32),
+    previous_semantic_result_id: Option<String>,
     previous_diag_result_id: Option<String>,
     tx: mpsc::UnboundedSender<AppEvent>,
     ctx: egui::Context,
@@ -6952,29 +7755,31 @@ fn spawn_lsp_document_enhancements(
         });
     }
     if client.supports_inlay_hint() && line_count > 0 {
-        let client_i = Arc::clone(&client);
-        let uri_i = uri.clone();
-        let tx_i = tx.clone();
-        let ctx_i = ctx.clone();
-        let range = LspRange {
-            start: LspPosition {
-                line: 0,
-                character: 0,
-            },
-            end: LspPosition {
-                line: line_count.min(4_000),
-                character: 0,
-            },
-        };
+        spawn_lsp_inlay_hints(
+            rt,
+            Arc::clone(&client),
+            scope,
+            uri.clone(),
+            version,
+            viewport_window,
+            tx.clone(),
+            ctx.clone(),
+        );
+    }
+    if client.supports_document_color() {
+        let client_col = Arc::clone(&client);
+        let uri_col = uri.clone();
+        let tx_col = tx.clone();
+        let ctx_col = ctx.clone();
         rt.spawn(async move {
-            if let Ok(hints) = client_i.inlay_hints(&uri_i, range).await {
-                let _ = tx_i.send(AppEvent::LspInlayHints {
+            if let Ok(colors) = client_col.document_colors(&uri_col).await {
+                let _ = tx_col.send(AppEvent::LspDocumentColors {
                     scope,
-                    uri: uri_i,
+                    uri: uri_col,
                     version,
-                    hints,
+                    colors,
                 });
-                ctx_i.request_repaint();
+                ctx_col.request_repaint();
             }
         });
     }
@@ -7020,50 +7825,27 @@ fn spawn_lsp_document_enhancements(
             }
         });
     }
-    if client.supports_code_lens() {
-        let client_c = Arc::clone(&client);
-        let uri_c = uri.clone();
-        let tx_c = tx.clone();
-        let ctx_c = ctx.clone();
-        rt.spawn(async move {
-            if let Ok(mut lenses) = client_c.code_lenses(&uri_c).await {
-                if client_c.supports_code_lens_resolve() {
-                    let mut resolved_count = 0usize;
-                    for lens in &mut lenses {
-                        if lens.title.is_none()
-                            && let Some(raw) = lens.raw_lens.as_ref()
-                            && resolved_count < 32
-                        {
-                            resolved_count += 1;
-                            if let Ok(Some(resolved)) = client_c.resolve_code_lens(raw).await {
-                                *lens = resolved;
-                            }
-                        }
-                    }
-                }
-                let _ = tx_c.send(AppEvent::LspCodeLenses {
-                    scope,
-                    uri: uri_c,
-                    version,
-                    lenses,
-                });
-                ctx_c.request_repaint();
-            }
-        });
-    }
-    if client.supports_semantic_tokens() {
-        rt.spawn(async move {
-            if let Ok(tokens) = client.semantic_tokens_full(&uri).await {
-                let _ = tx.send(AppEvent::LspSemanticTokens {
-                    scope,
-                    uri,
-                    version,
-                    tokens,
-                });
-                ctx.request_repaint();
-            }
-        });
-    }
+    spawn_lsp_code_lenses(
+        rt,
+        Arc::clone(&client),
+        scope,
+        uri.clone(),
+        version,
+        tx.clone(),
+        ctx.clone(),
+    );
+    spawn_lsp_semantic_tokens(
+        rt,
+        client,
+        scope,
+        uri,
+        version,
+        line_count > LARGE_FILE_VIEWPORT_LINES,
+        viewport_window,
+        previous_semantic_result_id,
+        tx,
+        ctx,
+    );
 }
 
 /// Converts VS Code snippet choice syntax `${N|first,second|}` into SweetEditor's

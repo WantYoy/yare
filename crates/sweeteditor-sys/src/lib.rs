@@ -435,6 +435,11 @@ unsafe extern "C" {
     pub fn editor_fold_all(editor_handle: isize, out_size: *mut usize) -> *const u8;
     pub fn editor_unfold_all(editor_handle: isize, out_size: *mut usize) -> *const u8;
     pub fn editor_is_line_visible(editor_handle: isize, line: usize) -> c_int;
+    pub fn editor_get_visible_line_range(
+        editor_handle: isize,
+        out_start_line: *mut i32,
+        out_end_line: *mut i32,
+    );
 
     // Memory deallocation
     pub fn free_u16_string(string_ptr: isize);

@@ -211,7 +211,7 @@ pub struct LspSemanticTokensLegend {
     pub token_modifiers: Vec<String>,
 }
 
-/// Decoded semantic highlight token returned by an LSP plugin (`textDocument/semanticTokens/full`).
+/// Decoded semantic highlight token returned by an LSP plugin (`textDocument/semanticTokens/*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspSemanticToken {
     pub line: u32,
@@ -221,6 +221,84 @@ pub struct LspSemanticToken {
     pub length: u32,
     pub token_type: String,
     pub modifiers: Vec<String>,
+}
+
+/// Single splice edit returned by `textDocument/semanticTokens/full/delta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSemanticTokensEdit {
+    pub start: u32,
+    pub delete_count: u32,
+    pub data: Vec<u32>,
+}
+
+/// Response from `textDocument/semanticTokens/full/delta` (server may reply with either delta edits or a full refresh).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspSemanticTokensDeltaResponse {
+    Full {
+        result_id: Option<String>,
+        data: Vec<u32>,
+    },
+    Delta {
+        result_id: Option<String>,
+        edits: Vec<LspSemanticTokensEdit>,
+    },
+}
+
+/// Server-initiated workspace refresh notification kind (`workspace/*/refresh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspRefreshKind {
+    SemanticTokens,
+    InlayHints,
+    CodeLens,
+    Diagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LspColor {
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
+}
+
+impl LspColor {
+    pub fn to_argb(&self) -> i32 {
+        let a = (self.alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let r = (self.red.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let g = (self.green.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let b = (self.blue.clamp(0.0, 1.0) * 255.0).round() as u32;
+        ((a << 24) | (r << 16) | (g << 8) | b) as i32
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspColorInfo {
+    pub range: LspRange,
+    pub color: LspColor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCallHierarchyItem {
+    pub name: String,
+    pub kind: u32,
+    pub detail: Option<String>,
+    pub uri: String,
+    pub range: LspRange,
+    pub selection_range: LspRange,
+    /// Raw LSP JSON object passed back into `callHierarchy/incomingCalls` and `outgoingCalls`.
+    pub raw_item: Value,
+}
+
+impl LspCallHierarchyItem {
+    pub fn kind_badge(&self) -> &'static str {
+        symbol_kind_badge(self.kind)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCallHierarchyCall {
+    pub item: LspCallHierarchyItem,
+    pub from_ranges: Vec<LspRange>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +458,7 @@ pub enum LspEvent {
     },
     Progress(LspProgress),
     ApplyEdit(LspWorkspaceEdit),
+    Refresh(LspRefreshKind),
     LogMessage(String),
     Exited(Option<u32>),
 }
@@ -1220,9 +1299,34 @@ pub(crate) fn parse_folding_range(v: &Value) -> Option<LspFoldingRange> {
     })
 }
 
+/// Applies LSP `SemanticTokensEdit` patches to a cached raw relative token buffer in-place.
+/// Edits are applied from highest `start` offset downward so earlier indices remain valid.
+pub fn apply_semantic_tokens_edits(data: &mut Vec<u32>, edits: &[LspSemanticTokensEdit]) {
+    if edits.is_empty() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..edits.len()).collect();
+    order.sort_by(|&a, &b| edits[b].start.cmp(&edits[a].start));
+    for idx in order {
+        let edit = &edits[idx];
+        let start = (edit.start as usize).min(data.len());
+        let end = start.saturating_add(edit.delete_count as usize).min(data.len());
+        data.splice(start..end, edit.data.iter().copied());
+    }
+}
+
 /// Decodes LSP 3.16+ relative 5-integer semantic tokens payload (`[deltaLine, deltaStart, len, type, mods]`).
 pub fn decode_semantic_tokens(
     data: &[u64],
+    legend: &LspSemanticTokensLegend,
+) -> Vec<LspSemanticToken> {
+    let u32_buf: Vec<u32> = data.iter().map(|&n| n as u32).collect();
+    decode_semantic_tokens_u32(&u32_buf, legend)
+}
+
+/// Decodes LSP 3.16+ relative 5-integer `u32` semantic tokens payload directly without extra allocation.
+pub fn decode_semantic_tokens_u32(
+    data: &[u32],
     legend: &LspSemanticTokensLegend,
 ) -> Vec<LspSemanticToken> {
     let mut out = Vec::with_capacity(data.len() / 5);
@@ -1230,11 +1334,11 @@ pub fn decode_semantic_tokens(
     let mut cur_char: u32 = 0;
 
     for chunk in data.as_chunks::<5>().0 {
-        let delta_line = chunk[0] as u32;
-        let delta_start = chunk[1] as u32;
-        let length = chunk[2] as u32;
+        let delta_line = chunk[0];
+        let delta_start = chunk[1];
+        let length = chunk[2];
         let type_idx = chunk[3] as usize;
-        let mod_bits = chunk[4];
+        let mod_bits = chunk[4] as u64;
 
         if delta_line > 0 {
             cur_line = cur_line.saturating_add(delta_line);
@@ -1266,4 +1370,120 @@ pub fn decode_semantic_tokens(
         });
     }
     out
+}
+
+pub(crate) fn parse_semantic_tokens_delta(v: &Value) -> Option<LspSemanticTokensDeltaResponse> {
+    if v.is_null() {
+        return None;
+    }
+    let result_id = v.get("resultId").and_then(Value::as_str).map(String::from);
+    if let Some(arr) = v.get("edits").and_then(Value::as_array) {
+        let edits = arr
+            .iter()
+            .filter_map(|e| {
+                let start = e.get("start")?.as_u64()? as u32;
+                let delete_count = e.get("deleteCount")?.as_u64()? as u32;
+                let data = e
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .map(|d| d.iter().filter_map(Value::as_u64).map(|n| n as u32).collect())
+                    .unwrap_or_default();
+                Some(LspSemanticTokensEdit {
+                    start,
+                    delete_count,
+                    data,
+                })
+            })
+            .collect();
+        return Some(LspSemanticTokensDeltaResponse::Delta { result_id, edits });
+    }
+    let arr = v.get("data")?.as_array()?;
+    let data = arr
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|n| n as u32)
+        .collect();
+    Some(LspSemanticTokensDeltaResponse::Full { result_id, data })
+}
+
+pub(crate) fn parse_color_info(v: &Value) -> Option<LspColorInfo> {
+    let range = parse_range(v.get("range")?)?;
+    let c = v.get("color")?;
+    let red = c.get("red")?.as_f64()? as f32;
+    let green = c.get("green")?.as_f64()? as f32;
+    let blue = c.get("blue")?.as_f64()? as f32;
+    let alpha = c.get("alpha").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+    Some(LspColorInfo {
+        range,
+        color: LspColor {
+            red,
+            green,
+            blue,
+            alpha,
+        },
+    })
+}
+
+/// Flattens a nested LSP `SelectionRange` (`range -> parent -> parent ...`) from innermost to outermost.
+pub(crate) fn parse_selection_range_chain(v: &Value) -> Vec<LspRange> {
+    let mut out = Vec::new();
+    let mut cur = Some(v);
+    let mut depth = 0usize;
+    while let Some(node) = cur
+        && depth < 64
+    {
+        depth += 1;
+        if let Some(r) = node.get("range").and_then(parse_range)
+            && out.last() != Some(&r)
+        {
+            out.push(r);
+        }
+        cur = node.get("parent").filter(|p| !p.is_null());
+    }
+    out
+}
+
+pub(crate) fn parse_call_hierarchy_item(v: &Value) -> Option<LspCallHierarchyItem> {
+    let name = v.get("name")?.as_str()?.to_string();
+    let kind = v.get("kind").and_then(Value::as_u64).unwrap_or(12) as u32;
+    let detail = v
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let uri = v.get("uri")?.as_str()?.to_string();
+    let range = parse_range(v.get("range")?)?;
+    let selection_range = v
+        .get("selectionRange")
+        .and_then(parse_range)
+        .unwrap_or(range);
+    Some(LspCallHierarchyItem {
+        name,
+        kind,
+        detail,
+        uri,
+        range,
+        selection_range,
+        raw_item: v.clone(),
+    })
+}
+
+pub(crate) fn parse_incoming_call(v: &Value) -> Option<LspCallHierarchyCall> {
+    let item = parse_call_hierarchy_item(v.get("from")?)?;
+    let from_ranges = v
+        .get("fromRanges")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_range).collect())
+        .unwrap_or_default();
+    Some(LspCallHierarchyCall { item, from_ranges })
+}
+
+pub(crate) fn parse_outgoing_call(v: &Value) -> Option<LspCallHierarchyCall> {
+    let item = parse_call_hierarchy_item(v.get("to")?)?;
+    let from_ranges = v
+        .get("fromRanges")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_range).collect())
+        .unwrap_or_default();
+    Some(LspCallHierarchyCall { item, from_ranges })
 }

@@ -11,17 +11,19 @@ use yare_remote::StdioEvent;
 use crate::framing::{LspFrameDecoder, encode_lsp_message};
 use crate::transport::LspTransport;
 use crate::types::{
-    LspCodeAction, LspCodeLens, LspCompletionItem, LspContentChange, LspDiagnostic,
-    LspDocumentDiagnosticReport, LspDocumentHighlight, LspDocumentLink, LspDocumentSymbol,
-    LspEvent, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint, LspLocation,
-    LspPrepareRename, LspRange, LspSemanticToken, LspSemanticTokensLegend, LspSignatureHelp,
-    LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
-    decode_semantic_tokens, extract_markup_text, parse_code_action, parse_code_lens,
-    parse_completion_item, parse_diagnostic, parse_document_diagnostic_report,
-    parse_document_highlight, parse_document_link, parse_document_symbols, parse_folding_range,
-    parse_inlay_hint, parse_locations, parse_prepare_rename, parse_progress, parse_range,
-    parse_signature_help, parse_text_edit, parse_workspace_edit, parse_workspace_symbols,
-    sort_text_edits_descending,
+    LspCallHierarchyCall, LspCallHierarchyItem, LspCodeAction, LspCodeLens, LspColorInfo,
+    LspCompletionItem, LspContentChange, LspDiagnostic, LspDocumentDiagnosticReport,
+    LspDocumentHighlight, LspDocumentLink, LspDocumentSymbol, LspEvent, LspFileChangeType,
+    LspFoldingRange, LspHover, LspInlayHint, LspLocation, LspPrepareRename, LspRange,
+    LspRefreshKind, LspSemanticToken, LspSemanticTokensDeltaResponse, LspSemanticTokensLegend,
+    LspSignatureHelp, LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
+    decode_semantic_tokens_u32, extract_markup_text, parse_call_hierarchy_item, parse_code_action,
+    parse_code_lens, parse_color_info, parse_completion_item, parse_diagnostic,
+    parse_document_diagnostic_report, parse_document_highlight, parse_document_link,
+    parse_document_symbols, parse_folding_range, parse_incoming_call, parse_inlay_hint,
+    parse_locations, parse_outgoing_call, parse_prepare_rename, parse_progress, parse_range,
+    parse_selection_range_chain, parse_semantic_tokens_delta, parse_signature_help,
+    parse_text_edit, parse_workspace_edit, parse_workspace_symbols, sort_text_edits_descending,
 };
 
 type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
@@ -59,8 +61,15 @@ pub struct LspClient {
     supports_code_action_resolve: bool,
     supports_rename: bool,
     supports_prepare_rename: bool,
+    supports_document_color: bool,
+    supports_selection_range: bool,
+    supports_call_hierarchy: bool,
+    on_type_formatting_triggers: Vec<String>,
     diagnostic_identifier: Option<String>,
     semantic_tokens_legend: Option<LspSemanticTokensLegend>,
+    supports_semantic_tokens_full: bool,
+    supports_semantic_tokens_delta: bool,
+    supports_semantic_tokens_range: bool,
     _closer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -181,11 +190,142 @@ impl LspClient {
             supports_code_action_resolve: false,
             supports_rename: false,
             supports_prepare_rename: false,
+            supports_document_color: false,
+            supports_selection_range: false,
+            supports_call_hierarchy: false,
+            on_type_formatting_triggers: Vec::new(),
             diagnostic_identifier: None,
             semantic_tokens_legend: None,
+            supports_semantic_tokens_full: false,
+            supports_semantic_tokens_delta: false,
+            supports_semantic_tokens_range: false,
             _closer: Mutex::new(Some(closer)),
         };
 
+        let code_action_caps = json!({
+            "dynamicRegistration": false,
+            "isPreferredSupport": true,
+            "dataSupport": true,
+            "resolveSupport": {
+                "properties": ["edit"]
+            },
+            "codeActionLiteralSupport": {
+                "codeActionKind": {
+                    "valueSet": [
+                        "",
+                        "quickfix",
+                        "refactor",
+                        "refactor.extract",
+                        "refactor.inline",
+                        "refactor.rewrite",
+                        "source",
+                        "source.organizeImports"
+                    ]
+                }
+            }
+        });
+        let semantic_tokens_caps = json!({
+            "dynamicRegistration": false,
+            "requests": {
+                "range": true,
+                "full": { "delta": true }
+            },
+            "tokenTypes": [
+                "namespace", "type", "class", "enum", "interface", "struct",
+                "typeParameter", "parameter", "variable", "property", "enumMember",
+                "event", "function", "method", "macro", "keyword", "modifier",
+                "comment", "string", "number", "regexp", "operator", "decorator"
+            ],
+            "tokenModifiers": [
+                "declaration", "definition", "readonly", "static", "deprecated",
+                "abstract", "async", "modification", "documentation", "defaultLibrary"
+            ],
+            "formats": ["relative"],
+            "overlappingTokenSupport": false,
+            "multilineTokenSupport": false
+        });
+        let text_document_caps = json!({
+            "synchronization": {
+                "dynamicRegistration": false,
+                "willSave": false,
+                "willSaveWaitUntil": false,
+                "didSave": true
+            },
+            "completion": {
+                "dynamicRegistration": false,
+                "completionItem": {
+                    "snippetSupport": true,
+                    "documentationFormat": ["plaintext", "markdown"],
+                    "insertReplaceSupport": true,
+                    "resolveSupport": {
+                        "properties": ["documentation", "detail", "additionalTextEdits"]
+                    }
+                }
+            },
+            "hover": {
+                "dynamicRegistration": false,
+                "contentFormat": ["plaintext", "markdown"]
+            },
+            "signatureHelp": {
+                "dynamicRegistration": false,
+                "contextSupport": true,
+                "signatureInformation": {
+                    "documentationFormat": ["plaintext", "markdown"],
+                    "parameterInformation": { "labelOffsetSupport": true },
+                    "activeParameterSupport": true
+                }
+            },
+            "definition": { "dynamicRegistration": false, "linkSupport": true },
+            "implementation": { "dynamicRegistration": false, "linkSupport": true },
+            "typeDefinition": { "dynamicRegistration": false, "linkSupport": true },
+            "references": { "dynamicRegistration": false },
+            "documentHighlight": { "dynamicRegistration": false },
+            "documentSymbol": {
+                "dynamicRegistration": false,
+                "hierarchicalDocumentSymbolSupport": true
+            },
+            "inlayHint": { "dynamicRegistration": false },
+            "documentLink": { "dynamicRegistration": false, "tooltipSupport": true },
+            "codeLens": { "dynamicRegistration": false },
+            "codeAction": code_action_caps,
+            "rename": { "dynamicRegistration": false, "prepareSupport": true },
+            "formatting": { "dynamicRegistration": false },
+            "rangeFormatting": { "dynamicRegistration": false },
+            "onTypeFormatting": { "dynamicRegistration": false },
+            "colorProvider": { "dynamicRegistration": false },
+            "selectionRange": { "dynamicRegistration": false },
+            "callHierarchy": { "dynamicRegistration": false },
+            "foldingRange": {
+                "dynamicRegistration": false,
+                "lineFoldingOnly": true,
+                "foldingRangeKind": {
+                    "valueSet": ["comment", "imports", "region"]
+                },
+                "foldingRange": {
+                    "collapsedText": true
+                }
+            },
+            "diagnostic": {
+                "dynamicRegistration": false,
+                "relatedDocumentSupport": false
+            },
+            "semanticTokens": semantic_tokens_caps,
+            "publishDiagnostics": { "relatedInformation": true }
+        });
+        let workspace_caps = json!({
+            "workspaceFolders": true,
+            "configuration": true,
+            "semanticTokens": { "refreshSupport": true },
+            "inlayHint": { "refreshSupport": true },
+            "codeLens": { "refreshSupport": true },
+            "diagnostics": { "refreshSupport": true },
+            "symbol": { "dynamicRegistration": false },
+            "executeCommand": { "dynamicRegistration": false },
+            "didChangeWatchedFiles": {
+                "dynamicRegistration": true,
+                "relativePatternSupport": true
+            }
+        });
         let mut init_params = json!({
             "processId": std::process::id(),
             "clientInfo": {
@@ -201,156 +341,11 @@ impl LspClient {
                 "general": {
                     "positionEncodings": ["utf-16"]
                 },
-                "textDocument": {
-                    "synchronization": {
-                        "dynamicRegistration": false,
-                        "willSave": false,
-                        "willSaveWaitUntil": false,
-                        "didSave": true
-                    },
-                    "completion": {
-                        "dynamicRegistration": false,
-                        "completionItem": {
-                            "snippetSupport": true,
-                            "documentationFormat": ["plaintext", "markdown"],
-                            "insertReplaceSupport": true,
-                            "resolveSupport": {
-                                "properties": ["documentation", "detail", "additionalTextEdits"]
-                            }
-                        }
-                    },
-                    "hover": {
-                        "dynamicRegistration": false,
-                        "contentFormat": ["plaintext", "markdown"]
-                    },
-                    "signatureHelp": {
-                        "dynamicRegistration": false,
-                        "contextSupport": true,
-                        "signatureInformation": {
-                            "documentationFormat": ["plaintext", "markdown"],
-                            "parameterInformation": { "labelOffsetSupport": true },
-                            "activeParameterSupport": true
-                        }
-                    },
-                    "definition": {
-                        "dynamicRegistration": false,
-                        "linkSupport": true
-                    },
-                    "implementation": {
-                        "dynamicRegistration": false,
-                        "linkSupport": true
-                    },
-                    "typeDefinition": {
-                        "dynamicRegistration": false,
-                        "linkSupport": true
-                    },
-                    "references": {
-                        "dynamicRegistration": false
-                    },
-                    "documentHighlight": {
-                        "dynamicRegistration": false
-                    },
-                    "documentSymbol": {
-                        "dynamicRegistration": false,
-                        "hierarchicalDocumentSymbolSupport": true
-                    },
-                    "inlayHint": {
-                        "dynamicRegistration": false
-                    },
-                    "documentLink": {
-                        "dynamicRegistration": false,
-                        "tooltipSupport": true
-                    },
-                    "codeLens": {
-                        "dynamicRegistration": false
-                    },
-                    "codeAction": {
-                        "dynamicRegistration": false,
-                        "isPreferredSupport": true,
-                        "dataSupport": true,
-                        "resolveSupport": {
-                            "properties": ["edit"]
-                        },
-                        "codeActionLiteralSupport": {
-                            "codeActionKind": {
-                                "valueSet": [
-                                    "",
-                                    "quickfix",
-                                    "refactor",
-                                    "refactor.extract",
-                                    "refactor.inline",
-                                    "refactor.rewrite",
-                                    "source",
-                                    "source.organizeImports"
-                                ]
-                            }
-                        }
-                    },
-                    "rename": {
-                        "dynamicRegistration": false,
-                        "prepareSupport": true
-                    },
-                    "formatting": {
-                        "dynamicRegistration": false
-                    },
-                    "rangeFormatting": {
-                        "dynamicRegistration": false
-                    },
-                    "foldingRange": {
-                        "dynamicRegistration": false,
-                        "lineFoldingOnly": true,
-                        "foldingRangeKind": {
-                            "valueSet": ["comment", "imports", "region"]
-                        },
-                        "foldingRange": {
-                            "collapsedText": true
-                        }
-                    },
-                    "diagnostic": {
-                        "dynamicRegistration": false,
-                        "relatedDocumentSupport": false
-                    },
-                    "semanticTokens": {
-                        "dynamicRegistration": false,
-                        "requests": {
-                            "range": false,
-                            "full": { "delta": false }
-                        },
-                        "tokenTypes": [
-                            "namespace", "type", "class", "enum", "interface", "struct",
-                            "typeParameter", "parameter", "variable", "property", "enumMember",
-                            "event", "function", "method", "macro", "keyword", "modifier",
-                            "comment", "string", "number", "regexp", "operator", "decorator"
-                        ],
-                        "tokenModifiers": [
-                            "declaration", "definition", "readonly", "static", "deprecated",
-                            "abstract", "async", "modification", "documentation", "defaultLibrary"
-                        ],
-                        "formats": ["relative"],
-                        "overlappingTokenSupport": false,
-                        "multilineTokenSupport": false
-                    },
-                    "publishDiagnostics": {
-                        "relatedInformation": true
-                    }
-                },
+                "textDocument": text_document_caps,
                 "window": {
                     "workDoneProgress": true
                 },
-                "workspace": {
-                    "workspaceFolders": true,
-                    "configuration": true,
-                    "symbol": {
-                        "dynamicRegistration": false
-                    },
-                    "executeCommand": {
-                        "dynamicRegistration": false
-                    },
-                    "didChangeWatchedFiles": {
-                        "dynamicRegistration": true,
-                        "relativePatternSupport": true
-                    }
-                }
+                "workspace": workspace_caps
             }
         });
         if let Some(opts) = initialization_options
@@ -504,13 +499,41 @@ impl LspClient {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
             }
+            client.supports_document_color = cap_enabled("colorProvider");
+            client.supports_selection_range = cap_enabled("selectionRangeProvider");
+            client.supports_call_hierarchy = cap_enabled("callHierarchyProvider");
+            if let Some(otf) = caps.get("documentOnTypeFormattingProvider")
+                && !otf.is_null()
+            {
+                let mut triggers = Vec::new();
+                if let Some(first) = otf.get("firstTriggerCharacter").and_then(Value::as_str)
+                    && !first.is_empty()
+                {
+                    triggers.push(first.to_string());
+                }
+                if let Some(more) = otf.get("moreTriggerCharacter").and_then(Value::as_array) {
+                    for ch in more.iter().filter_map(Value::as_str) {
+                        if !ch.is_empty() && !triggers.iter().any(|t| t == ch) {
+                            triggers.push(ch.to_string());
+                        }
+                    }
+                }
+                client.on_type_formatting_triggers = triggers;
+            }
             if let Some(sem_cap) = caps.get("semanticTokensProvider")
                 && !sem_cap.is_null()
             {
-                let full_enabled = sem_cap
-                    .get("full")
-                    .is_none_or(|f| !f.is_null() && f.as_bool() != Some(false));
-                if full_enabled
+                let full_cap = sem_cap.get("full");
+                let full_enabled =
+                    full_cap.is_none_or(|f| !f.is_null() && f.as_bool() != Some(false));
+                let delta_enabled = full_cap
+                    .and_then(|f| f.get("delta"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let range_enabled = sem_cap
+                    .get("range")
+                    .is_some_and(|r| !r.is_null() && r.as_bool() != Some(false));
+                if (full_enabled || range_enabled)
                     && let Some(legend) = sem_cap.get("legend")
                 {
                     let token_types = legend
@@ -538,6 +561,9 @@ impl LspClient {
                             token_types,
                             token_modifiers,
                         });
+                        client.supports_semantic_tokens_full = full_enabled;
+                        client.supports_semantic_tokens_delta = full_enabled && delta_enabled;
+                        client.supports_semantic_tokens_range = range_enabled;
                     }
                 }
             }
@@ -669,7 +695,38 @@ impl LspClient {
     }
 
     pub fn supports_semantic_tokens(&self) -> bool {
-        self.semantic_tokens_legend.is_some()
+        self.semantic_tokens_legend.is_some() && self.supports_semantic_tokens_full
+    }
+
+    pub fn supports_semantic_tokens_delta(&self) -> bool {
+        self.semantic_tokens_legend.is_some() && self.supports_semantic_tokens_delta
+    }
+
+    pub fn supports_semantic_tokens_range(&self) -> bool {
+        self.semantic_tokens_legend.is_some() && self.supports_semantic_tokens_range
+    }
+
+    pub fn supports_document_color(&self) -> bool {
+        self.supports_document_color
+    }
+
+    pub fn supports_selection_range(&self) -> bool {
+        self.supports_selection_range
+    }
+
+    pub fn supports_call_hierarchy(&self) -> bool {
+        self.supports_call_hierarchy
+    }
+
+    pub fn on_type_formatting_triggers(&self) -> &[String] {
+        &self.on_type_formatting_triggers
+    }
+
+    pub fn decode_semantic_tokens_raw(&self, data: &[u32]) -> Vec<LspSemanticToken> {
+        let Some(legend) = &self.semantic_tokens_legend else {
+            return Vec::new();
+        };
+        decode_semantic_tokens_u32(data, legend)
     }
 
     pub fn did_open(&self, uri: &str, language_id: &str, version: i32, text: &str) -> Result<()> {
@@ -966,9 +1023,16 @@ impl LspClient {
 
     /// Requests full semantic highlight tokens from the language plugin (`textDocument/semanticTokens/full`).
     pub async fn semantic_tokens_full(&self, uri: &str) -> Result<Vec<LspSemanticToken>> {
-        let Some(legend) = &self.semantic_tokens_legend else {
-            return Ok(Vec::new());
-        };
+        let (_, data) = self.semantic_tokens_full_raw(uri).await?;
+        Ok(self.decode_semantic_tokens_raw(&data))
+    }
+
+    /// Requests full semantic tokens returning `(result_id, raw_relative_u32_data)` so subsequent edits
+    /// can issue lightweight `textDocument/semanticTokens/full/delta` patches.
+    pub async fn semantic_tokens_full_raw(&self, uri: &str) -> Result<(Option<String>, Vec<u32>)> {
+        if !self.supports_semantic_tokens() {
+            return Ok((None, Vec::new()));
+        }
         let params = json!({
             "textDocument": { "uri": uri },
         });
@@ -979,11 +1043,214 @@ impl LspClient {
                 Duration::from_secs(6),
             )
             .await?;
+        let result_id = val.get("resultId").and_then(Value::as_str).map(String::from);
+        let Some(raw) = val.get("data").and_then(Value::as_array) else {
+            return Ok((result_id, Vec::new()));
+        };
+        let nums: Vec<u32> = raw
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|n| n as u32)
+            .collect();
+        Ok((result_id, nums))
+    }
+
+    /// Requests incremental semantic token edits relative to `previous_result_id`
+    /// (`textDocument/semanticTokens/full/delta`), minimizing payload over SSH/Relay on edits.
+    pub async fn semantic_tokens_full_delta(
+        &self,
+        uri: &str,
+        previous_result_id: &str,
+    ) -> Result<Option<LspSemanticTokensDeltaResponse>> {
+        if !self.supports_semantic_tokens_delta() {
+            return Ok(None);
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "previousResultId": previous_result_id,
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/semanticTokens/full/delta",
+                params,
+                Duration::from_secs(6),
+            )
+            .await?;
+        Ok(parse_semantic_tokens_delta(&val))
+    }
+
+    /// Requests semantic tokens only for a viewport range (`textDocument/semanticTokens/range`)
+    /// so very large files highlight visible lines immediately without scanning the whole document.
+    pub async fn semantic_tokens_range(
+        &self,
+        uri: &str,
+        range: LspRange,
+    ) -> Result<Vec<LspSemanticToken>> {
+        let Some(legend) = &self.semantic_tokens_legend else {
+            return Ok(Vec::new());
+        };
+        if !self.supports_semantic_tokens_range {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": range.start.line, "character": range.start.character },
+                "end": { "line": range.end.line, "character": range.end.character },
+            }
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/semanticTokens/range",
+                params,
+                Duration::from_secs(5),
+            )
+            .await?;
         let Some(raw) = val.get("data").and_then(Value::as_array) else {
             return Ok(Vec::new());
         };
-        let nums: Vec<u64> = raw.iter().filter_map(Value::as_u64).collect();
-        Ok(decode_semantic_tokens(&nums, legend))
+        let nums: Vec<u32> = raw
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|n| n as u32)
+            .collect();
+        Ok(decode_semantic_tokens_u32(&nums, legend))
+    }
+
+    /// Requests inline color literal locations (`textDocument/documentColor`).
+    pub async fn document_colors(&self, uri: &str) -> Result<Vec<LspColorInfo>> {
+        if !self.supports_document_color {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+        });
+        let val = self
+            .request_with_timeout("textDocument/documentColor", params, Duration::from_secs(5))
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr.iter().filter_map(parse_color_info).collect())
+    }
+
+    /// Requests nested semantic selection ranges at `(line, character)` (`textDocument/selectionRange`),
+    /// returned from innermost to outermost.
+    pub async fn selection_ranges(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<LspRange>> {
+        if !self.supports_selection_range {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "positions": [{ "line": line, "character": character }],
+        });
+        let val = self
+            .request_with_timeout("textDocument/selectionRange", params, Duration::from_secs(4))
+            .await?;
+        let Some(first) = val.as_array().and_then(|a| a.first()) else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_selection_range_chain(first))
+    }
+
+    /// Prepares call hierarchy items at `(line, character)` (`textDocument/prepareCallHierarchy`).
+    pub async fn prepare_call_hierarchy(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<LspCallHierarchyItem>> {
+        if !self.supports_call_hierarchy {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/prepareCallHierarchy",
+                params,
+                Duration::from_secs(6),
+            )
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr.iter().filter_map(parse_call_hierarchy_item).collect())
+    }
+
+    /// Queries incoming callers for a call hierarchy item (`callHierarchy/incomingCalls`).
+    pub async fn incoming_calls(
+        &self,
+        item: &LspCallHierarchyItem,
+    ) -> Result<Vec<LspCallHierarchyCall>> {
+        if !self.supports_call_hierarchy {
+            return Ok(Vec::new());
+        }
+        let params = json!({ "item": item.raw_item });
+        let val = self
+            .request_with_timeout("callHierarchy/incomingCalls", params, Duration::from_secs(6))
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr.iter().filter_map(parse_incoming_call).collect())
+    }
+
+    /// Queries outgoing callees for a call hierarchy item (`callHierarchy/outgoingCalls`).
+    pub async fn outgoing_calls(
+        &self,
+        item: &LspCallHierarchyItem,
+    ) -> Result<Vec<LspCallHierarchyCall>> {
+        if !self.supports_call_hierarchy {
+            return Ok(Vec::new());
+        }
+        let params = json!({ "item": item.raw_item });
+        let val = self
+            .request_with_timeout("callHierarchy/outgoingCalls", params, Duration::from_secs(6))
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr.iter().filter_map(parse_outgoing_call).collect())
+    }
+
+    /// Requests on-type formatting edits after typing `ch` (`textDocument/onTypeFormatting`).
+    pub async fn format_on_type(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        ch: &str,
+        tab_size: u8,
+        insert_spaces: bool,
+    ) -> Result<Vec<LspTextEdit>> {
+        if self.on_type_formatting_triggers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+            "ch": ch,
+            "options": {
+                "tabSize": tab_size,
+                "insertSpaces": insert_spaces,
+            }
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/onTypeFormatting",
+                params,
+                Duration::from_secs(3),
+            )
+            .await?;
+        Ok(parse_sorted_text_edits(&val))
     }
 
     /// Requests inline type/parameter hints (`textDocument/inlayHint`) for `range`.
@@ -1412,6 +1679,7 @@ impl LspClient {
             Ok(Err(_)) => Err(anyhow!("LSP channel dropped awaiting `{method}`")),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
                 Err(anyhow!("LSP request `{method}` timed out"))
             }
         }
@@ -1478,6 +1746,22 @@ async fn handle_incoming_message(
                     } else {
                         json!({ "applied": false })
                     }
+                }
+                "workspace/semanticTokens/refresh" => {
+                    let _ = event_tx.send(LspEvent::Refresh(LspRefreshKind::SemanticTokens));
+                    Value::Null
+                }
+                "workspace/inlayHint/refresh" => {
+                    let _ = event_tx.send(LspEvent::Refresh(LspRefreshKind::InlayHints));
+                    Value::Null
+                }
+                "workspace/codeLens/refresh" => {
+                    let _ = event_tx.send(LspEvent::Refresh(LspRefreshKind::CodeLens));
+                    Value::Null
+                }
+                "workspace/diagnostic/refresh" => {
+                    let _ = event_tx.send(LspEvent::Refresh(LspRefreshKind::Diagnostics));
+                    Value::Null
                 }
                 _ => Value::Null,
             };

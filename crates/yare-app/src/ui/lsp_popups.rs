@@ -2,11 +2,13 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, RichText, Sense, Stroke, Vec2,
     text::LayoutJob,
 };
-use yare_lsp::{LspCodeAction, LspParameterLabel, LspWorkspaceSymbol};
+use yare_lsp::{
+    LspCallHierarchyItem, LspCodeAction, LspParameterLabel, LspRange, LspWorkspaceSymbol,
+};
 
 use crate::state::{
-    CodeActionPopupState, LspScope, ReferenceEntry, RenameModalState, SignatureHelpPopupState,
-    SymbolOutlineState, WorkspaceSymbolState,
+    CallHierarchyDirection, CallHierarchyState, CodeActionPopupState, LspScope, ReferenceEntry,
+    RenameModalState, SignatureHelpPopupState, SymbolOutlineState, WorkspaceSymbolState,
 };
 use crate::ui::problems_panel::ProblemJump;
 use crate::ui::theme;
@@ -690,6 +692,229 @@ pub fn show_workspace_symbol_modal(
                             action = Some(WorkspaceSymbolAction::Jump(sym.clone()));
                             state.open = false;
                         }
+                    }
+                });
+        });
+
+    if !keep_open {
+        state.open = false;
+    }
+    action
+}
+
+pub enum CallHierarchyAction {
+    SwitchDirection(CallHierarchyDirection),
+    FocusItem(LspCallHierarchyItem),
+    Jump(LspCallHierarchyItem, LspRange),
+}
+
+/// Renders the `Alt+Shift+H` Call Hierarchy modal (Incoming Callers / Outgoing Callees).
+pub fn show_call_hierarchy_modal(
+    ctx: &egui::Context,
+    state: &mut CallHierarchyState,
+) -> Option<CallHierarchyAction> {
+    if !state.open {
+        return None;
+    }
+    let Some(root) = state.root.clone() else {
+        state.open = false;
+        return None;
+    };
+
+    if !state.calls.is_empty() {
+        state.selected = state.selected.min(state.calls.len() - 1);
+    } else {
+        state.selected = 0;
+    }
+
+    let is_remote = state.scope == Some(LspScope::Remote);
+    let mut action: Option<CallHierarchyAction> = None;
+    let mut keep_open = state.open;
+
+    egui::Window::new("Call Hierarchy (Alt+Shift+H)")
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(true)
+        .anchor(Align2::CENTER_TOP, [0.0, 56.0])
+        .default_width(580.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(root.kind_badge())
+                        .monospace()
+                        .size(11.0)
+                        .color(symbol_kind_color(root.kind)),
+                );
+                ui.label(
+                    RichText::new(&root.name)
+                        .monospace()
+                        .strong()
+                        .size(13.0)
+                        .color(theme::text_bright()),
+                );
+                if let Some(detail) = &root.detail {
+                    ui.label(
+                        RichText::new(detail)
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::text_muted()),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let inc_active = state.direction == CallHierarchyDirection::Incoming;
+                let out_active = state.direction == CallHierarchyDirection::Outgoing;
+                if ui
+                    .selectable_label(inc_active, "Incoming Calls (Callers)")
+                    .clicked()
+                    && !inc_active
+                {
+                    action = Some(CallHierarchyAction::SwitchDirection(
+                        CallHierarchyDirection::Incoming,
+                    ));
+                }
+                if ui
+                    .selectable_label(out_active, "Outgoing Calls (Callees)")
+                    .clicked()
+                    && !out_active
+                {
+                    action = Some(CallHierarchyAction::SwitchDirection(
+                        CallHierarchyDirection::Outgoing,
+                    ));
+                }
+                if ui
+                    .small_button("Go to Root")
+                    .on_hover_text("Jump to the focused symbol definition")
+                    .clicked()
+                {
+                    let sel = root.selection_range;
+                    action = Some(CallHierarchyAction::Jump(root.clone(), sel));
+                    state.open = false;
+                }
+            });
+            ui.separator();
+
+            ui.input(|i| {
+                if i.key_pressed(Key::Escape) {
+                    state.open = false;
+                } else if !state.calls.is_empty() && i.key_pressed(Key::ArrowDown) {
+                    state.selected = (state.selected + 1) % state.calls.len();
+                } else if !state.calls.is_empty() && i.key_pressed(Key::ArrowUp) {
+                    state.selected = if state.selected == 0 {
+                        state.calls.len() - 1
+                    } else {
+                        state.selected - 1
+                    };
+                } else if !state.calls.is_empty() && i.key_pressed(Key::Enter) {
+                    let c = &state.calls[state.selected];
+                    let target_range = c
+                        .from_ranges
+                        .first()
+                        .copied()
+                        .unwrap_or(c.item.selection_range);
+                    action = Some(CallHierarchyAction::Jump(c.item.clone(), target_range));
+                    state.open = false;
+                }
+            });
+
+            if state.loading {
+                ui.label(
+                    RichText::new("Loading call hierarchy from LSP...")
+                        .size(12.0)
+                        .color(theme::text_muted()),
+                );
+                return;
+            }
+            if state.calls.is_empty() {
+                let empty_msg = match state.direction {
+                    CallHierarchyDirection::Incoming => "No incoming callers found.",
+                    CallHierarchyDirection::Outgoing => "No outgoing callees found.",
+                };
+                ui.label(
+                    RichText::new(empty_msg)
+                        .size(12.0)
+                        .color(theme::text_muted()),
+                );
+                return;
+            }
+
+            egui::ScrollArea::vertical()
+                .id_salt("yare_call_hierarchy_scroll")
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (idx, call) in state.calls.iter().enumerate() {
+                        let is_sel = idx == state.selected;
+                        let target_range = call
+                            .from_ranges
+                            .first()
+                            .copied()
+                            .unwrap_or(call.item.selection_range);
+                        let path = yare_lsp::uri_to_path(&call.item.uri, is_remote);
+                        let file = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+
+                        ui.horizontal(|ui| {
+                            let row_w = (ui.available_width() - 56.0).max(240.0);
+                            let (rect, row_resp) =
+                                ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
+                            if is_sel {
+                                ui.painter().rect_filled(rect, 3.0, theme::bg_list_active());
+                            } else if row_resp.hovered() {
+                                ui.painter().rect_filled(rect, 3.0, theme::bg_hover());
+                            }
+                            let p = ui.painter_at(rect);
+                            let cy = rect.center().y;
+                            p.text(
+                                Pos2::new(rect.min.x + 8.0, cy),
+                                Align2::LEFT_CENTER,
+                                call.item.kind_badge(),
+                                FontId::monospace(10.5),
+                                symbol_kind_color(call.item.kind),
+                            );
+                            let label = if let Some(d) = &call.item.detail {
+                                format!("{}  ·  {d}", call.item.name)
+                            } else {
+                                call.item.name.clone()
+                            };
+                            p.text(
+                                Pos2::new(rect.min.x + 42.0, cy),
+                                Align2::LEFT_CENTER,
+                                &label,
+                                FontId::monospace(12.0),
+                                if is_sel {
+                                    theme::text_bright()
+                                } else {
+                                    theme::text_primary()
+                                },
+                            );
+                            let calls_suffix = if call.from_ranges.len() > 1 {
+                                format!(" ({}x)", call.from_ranges.len())
+                            } else {
+                                String::new()
+                            };
+                            p.text(
+                                Pos2::new(rect.max.x - 8.0, cy),
+                                Align2::RIGHT_CENTER,
+                                format!("{file}:{}{calls_suffix}", target_range.start.line + 1),
+                                FontId::monospace(10.5),
+                                theme::text_muted(),
+                            );
+                            if row_resp.clicked() {
+                                action = Some(CallHierarchyAction::Jump(
+                                    call.item.clone(),
+                                    target_range,
+                                ));
+                                state.open = false;
+                            }
+                            if ui
+                                .small_button("Drill")
+                                .on_hover_text("Focus Call Hierarchy on this symbol")
+                                .clicked()
+                            {
+                                action = Some(CallHierarchyAction::FocusItem(call.item.clone()));
+                            }
+                        });
                     }
                 });
         });
