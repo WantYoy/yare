@@ -65,10 +65,18 @@ description = "Type-check TypeScript workspace without emitting files"
 [lsp]
 command = "typescript-language-server"
 args = ["--stdio"]
+version_args = ["--version"]
 languages = ["typescript", "typescriptreact", "javascript", "javascriptreact"]
 trigger_characters = ["."]
 root_markers = ["tsconfig.json", "jsconfig.json", "package.json", ".git"]
-install_hint = "Installs via `npm`, `pnpm`, or Homebrew depending on the target host."
+install_hint = "Reuses system typescript-language-server if already installed; or installs into an isolated per-plugin local npm sandbox (never runs npm install -g)."
+
+[[lsp.install]]
+kind = "npm_local"
+packages = ["typescript", "typescript-language-server"]
+binary = "typescript-language-server"
+version_package = "typescript-language-server"
+label = "Install typescript-language-server into isolated npm sandbox (no -g)"
 
 [[lsp.install]]
 kind = "package"

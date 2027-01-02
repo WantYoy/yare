@@ -108,16 +108,20 @@ name = "Hello Echo File"
 command = "echo \"Running {file} in {root}\""
 description = "演示插件贡献 Quick Run 任务（支持 {file}/{dir}/{root} 占位符）"
 
-# --- 8. LSP 语言服务器（可选；演示跨平台环境感知安装 [[lsp.install]] 与动态配置 [lsp.settings]） ---
+# --- 8. LSP 语言服务器（可选；演示零污染沙盒安装 [[lsp.install]]、版本检查与动态配置 [lsp.settings]） ---
 # [lsp]
 # command = "hello-lsp"
 # args = ["--stdio"]
+# version_args = ["--version"]                  # 用于双源探测 System / Sandbox 版本号（gopls 可填 ["version"]）
 # languages = ["hello"]
 # fallback_commands = ["hello-lsp-fallback --stdio"]
 # trigger_characters = [".", ":"]
 # root_markers = ["hello.toml", ".git"]         # 用于单文件打开时自动探测本地/远端项目根
 # extra_paths = ["$HOME/.hello/bin"]            # 可选：额外注入 LSP 启动 PATH
-# install_hint = "yare 会根据远端/本地探测到的 OS、架构与工具链自动挑选最优安装方案。"
+# binary_source = "auto"                        # "auto"（沙盒优先，无沙盒自动复用系统）| "system" | "sandbox"
+# auto_check_updates = true                     # 启动时是否自动检查上游新版本（受全局设置总开关约束）
+# # target_version = "v1.2.3"                   # 可选：用户锁定特定版本（默认省略即追踪上游 latest）
+# install_hint = "优先复用系统已安装版本；通过 yare 安装时落入独立沙盒目录，不污染 ~/.local/bin 等用户空间。"
 #
 # [lsp.env]                                     # 可选：LSP 进程环境变量
 # HELLO_LOG = "info"
@@ -125,13 +129,8 @@ description = "演示插件贡献 Quick Run 任务（支持 {file}/{dir}/{root} 
 # [lsp.platform.windows]                        # 可选：按平台覆盖启动命令/参数/环境变量
 # command = "hello-lsp.exe"
 #
-# # 方案 1：优先通过工具链 / 包管理器安装（自动适配工具存在性与 sudo）
-# [[lsp.install]]
-# kind = "package"
-# manager = "cargo"                             # rustup|cargo|go|npm|pnpm|yarn|uv|pipx|pip|apt|dnf|pacman|apk|zypper|brew|winget|scoop|choco
-# package = "hello-lsp"
-#
-# # 方案 2：无工具链 / 无 root 时直接下载 GitHub Release 预编译二进制至 yare 托管 bin 目录
+# # 方案 1（推荐 · 零污染沙盒）：直接下载 GitHub Release 预编译包至 `<data>/yare/lsp/<plugin-id>/`
+# # 不写死 tag 时自动追踪 GitHub Releases 最新版本，并支持客户端启动自动检测更新
 # [[lsp.install]]
 # kind = "github_release"
 # repo = "example/hello-lsp"
@@ -140,12 +139,25 @@ description = "演示插件贡献 Quick Run 任务（支持 {file}/{dir}/{root} 
 # "linux-x86_64" = { file = "hello-lsp-linux-x86_64.tar.gz", archive = "tar_gz", bin_path = "hello-lsp" }
 # "windows-x86_64" = { file = "hello-lsp-windows-x86_64.zip", archive = "zip", bin_path = "hello-lsp.exe" }
 #
-# # 方案 3：自定义脚本兜底（显式限制 OS / 架构 / 所需命令）
+# # 其他零污染沙盒安装器（按语言生态任选）：
+# # kind = "go_sandbox",     module = "golang.org/x/tools/gopls", binary = "gopls"             # GOBIN=<sandbox>/bin，不污染 ~/go/bin
+# # kind = "python_venv",    package = "basedpyright", binary = "basedpyright-langserver"      # 独立 venv，不污染 ~/.local/bin
+# # kind = "npm_local",      packages = ["typescript", "typescript-language-server"], binary = "typescript-language-server" # --prefix，不跑 npm -g
+# # kind = "cargo_sandbox",  package = "hello-lsp", binary = "hello-lsp"                       # cargo install --root <sandbox>，不污染 ~/.cargo/bin
+#
+# # 方案 2（可选 · 系统级兜底）：在 UI 中折叠归类为 System-wide，不默认污染用户环境
+# [[lsp.install]]
+# kind = "package"
+# manager = "brew"                              # rustup|cargo|go|npm|pnpm|yarn|uv|pipx|pip|apt|dnf|pacman|apk|zypper|brew|winget|scoop|choco
+# package = "hello-lsp"
+#
+# # 方案 3：自定义脚本兜底（显式限制 OS / 架构 / 所需命令 / scope）
 # [[lsp.install]]
 # kind = "command"
 # label = "Custom curl installer"
 # os = ["linux"]
 # requires = ["curl"]
+# scope = "system"                              # "sandbox" | "system"
 # command = "curl -fsSL https://example.com/install.sh | sh"
 #
 # [lsp.initialization_options]                  # initialize.initializationOptions

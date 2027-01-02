@@ -21,9 +21,10 @@ use yare_lsp::{
     apply_semantic_tokens_edits, apply_text_edits_to_string, path_to_uri, uri_to_path,
 };
 use yare_plugin::{
-    FoldRule, GrammarEngine, LanguageConfiguration, LoadedSnippet, LspInstallMethod,
-    OpenVsxExtension, PluginRegistry, ResolvedLspPlugin, TargetEnvironment, download_vsix,
-    fetch_openvsx_details, find_local_workspace_root, install_extension_file, install_vsix_bytes,
+    FoldRule, GrammarEngine, LanguageConfiguration, LoadedSnippet, LspBinarySource,
+    LspInstallMethod, OpenVsxExtension, PluginRegistry, ResolvedLspPlugin, TargetEnvironment,
+    download_vsix, fetch_latest_lsp_version, fetch_openvsx_details, find_local_workspace_root,
+    install_extension_file, install_vsix_bytes, is_newer_version, parse_dual_binary_probe_output,
     parse_remote_probe_output, remote_probe_command, remove_plugin_at, save_extension_lsp_config,
     save_plugin_manifest, search_openvsx,
 };
@@ -46,7 +47,8 @@ use crate::state::{
     CompletionPopupState, ConnectModalState, DialogKind, EditorTab, ExplorerMode,
     ExtensionDetailState, ExtensionDetailTab, FileTreeState, FindBarState, GrammarChoice,
     HoverPopupState, LspBinaryStatus, LspKey, LspProgressEntry, LspScope, LspServerSlot,
-    MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState, QuickRunState,
+    LspUpstreamStatus, MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState,
+    QuickRunState,
     ReferenceEntry, RenameModalState, SidebarView, SignatureHelpPopupState, SymbolOutlineState,
     TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt, WorkspaceState,
     WorkspaceSymbolState, path_is_within_root,
@@ -120,6 +122,7 @@ pub struct YareApp {
     local_env: TargetEnvironment,
     remote_env: Option<TargetEnvironment>,
     lsp_binary_status: HashMap<LspKey, LspBinaryStatus>,
+    lsp_upstream_status: HashMap<String, LspUpstreamStatus>,
     installing_lsp_plugins: HashSet<String>,
     pending_remote_root_probes: HashSet<(String, String)>,
     workspace_diagnostics: HashMap<(LspScope, String), Vec<LspDiagnostic>>,
@@ -228,6 +231,7 @@ impl YareApp {
             local_env: TargetEnvironment::local_current(),
             remote_env: None,
             lsp_binary_status: HashMap::new(),
+            lsp_upstream_status: HashMap::new(),
             installing_lsp_plugins: HashSet::new(),
             pending_remote_root_probes: HashSet::new(),
             workspace_diagnostics: HashMap::new(),
@@ -251,6 +255,8 @@ impl YareApp {
         };
 
         app.sync_syntax_and_theme();
+        app.spawn_all_lsp_binary_checks(LspScope::Local);
+        app.spawn_startup_lsp_update_checks();
 
         for path in startup_paths {
             app.open_local_path_auto(&path);
@@ -1477,13 +1483,21 @@ impl YareApp {
                 AppEvent::RemoteEnvProbed(env) => {
                     tracing::info!("Remote environment probed: {}", env.summary_label());
                     self.remote_env = Some(env);
+                    self.spawn_all_lsp_binary_checks(LspScope::Remote);
+                    if self.config.auto_check_lsp_updates {
+                        self.spawn_missing_lsp_update_checks();
+                    }
                 }
-                AppEvent::LspBinaryChecked { key, found_path } => {
-                    let status = match found_path {
-                        Some(path) => LspBinaryStatus::Found(path),
-                        None => LspBinaryStatus::Missing,
+                AppEvent::LspBinaryChecked { key, probe } => {
+                    self.lsp_binary_status
+                        .insert(key, LspBinaryStatus::Probed(probe));
+                }
+                AppEvent::LspUpstreamChecked { plugin_id, latest } => {
+                    let status = match latest {
+                        Some(info) => LspUpstreamStatus::Latest(info),
+                        None => LspUpstreamStatus::Unavailable,
                     };
-                    self.lsp_binary_status.insert(key, status);
+                    self.lsp_upstream_status.insert(plugin_id, status);
                 }
                 AppEvent::LspInstallFinished {
                     plugin_id,
@@ -1503,11 +1517,35 @@ impl YareApp {
                         } else {
                             self.local_env = TargetEnvironment::local_current();
                         }
-                        self.spawn_lsp_binary_check(&plugin_id);
+                        self.spawn_lsp_binary_check_for_scope(&plugin_id, scope);
                         self.restart_plugin_lsp(&plugin_id);
                     } else {
                         self.show_toast(
                             format!("Failed to install `{plugin_name}` LSP: {detail}"),
+                            true,
+                        );
+                    }
+                }
+                AppEvent::LspSandboxUninstalled {
+                    plugin_id,
+                    plugin_name,
+                    scope,
+                    ok,
+                    detail,
+                } => {
+                    self.installing_lsp_plugins.remove(&plugin_id);
+                    if ok {
+                        self.show_toast(
+                            format!(
+                                "Removed `{plugin_name}` sandbox — restarting LSP..."
+                            ),
+                            false,
+                        );
+                        self.spawn_lsp_binary_check_for_scope(&plugin_id, scope);
+                        self.restart_plugin_lsp(&plugin_id);
+                    } else {
+                        self.show_toast(
+                            format!("Failed to remove `{plugin_name}` sandbox: {detail}"),
                             true,
                         );
                     }
@@ -3167,9 +3205,20 @@ impl YareApp {
                 lsp,
             } => match save_extension_lsp_config(&ext_root, lsp.as_deref()) {
                 Ok(_) => {
+                    let auto_check_on = lsp.as_ref().is_some_and(|l| l.auto_check_updates);
+                    let has_lsp = lsp.is_some();
                     self.reload_plugins();
                     self.restart_plugin_lsp(&plugin_id);
-                    let msg = if lsp.is_some() {
+                    if has_lsp {
+                        self.spawn_lsp_binary_check(&plugin_id);
+                        if self.config.auto_check_lsp_updates
+                            && auto_check_on
+                            && !self.lsp_upstream_status.contains_key(&plugin_id)
+                        {
+                            self.spawn_lsp_upstream_check(&plugin_id);
+                        }
+                    }
+                    let msg = if has_lsp {
                         format!("Saved external LSP config for `{plugin_id}`")
                     } else {
                         format!("Cleared LSP config for `{plugin_id}`")
@@ -3203,9 +3252,29 @@ impl YareApp {
             lsp_languages: String::new(),
             lsp_triggers: ".".to_string(),
             lsp_install_cmd: String::new(),
+            lsp_binary_source: LspBinarySource::Auto,
+            lsp_target_version: String::new(),
+            lsp_auto_check_updates: true,
         };
+        let has_lsp = self
+            .plugins
+            .get_plugin(plugin_id)
+            .is_some_and(|p| p.manifest.lsp.is_some());
         populate_detail_from_installed(&mut st, self.plugins.get_plugin(plugin_id));
         self.extension_detail = Some(st);
+        if has_lsp {
+            let scope = if self.backend.is_some() {
+                LspScope::Remote
+            } else {
+                LspScope::Local
+            };
+            if !self
+                .lsp_binary_status
+                .contains_key(&(scope, plugin_id.to_string()))
+            {
+                self.spawn_lsp_binary_check_for_scope(plugin_id, scope);
+            }
+        }
     }
 
     fn open_openvsx_extension_detail(&mut self, ext: OpenVsxExtension) {
@@ -3225,6 +3294,9 @@ impl YareApp {
             lsp_languages: String::new(),
             lsp_triggers: ".".to_string(),
             lsp_install_cmd: String::new(),
+            lsp_binary_source: LspBinarySource::Auto,
+            lsp_target_version: String::new(),
+            lsp_auto_check_updates: true,
         };
         let installed = self
             .plugins
@@ -3333,6 +3405,9 @@ impl YareApp {
             ExtensionDetailAction::CheckLspBinary(plugin_id) => {
                 self.spawn_lsp_binary_check(&plugin_id);
             }
+            ExtensionDetailAction::CheckUpstreamUpdate(plugin_id) => {
+                self.spawn_lsp_upstream_check(&plugin_id);
+            }
             ExtensionDetailAction::InstallLspServer {
                 plugin_id,
                 plugin_name,
@@ -3340,6 +3415,12 @@ impl YareApp {
                 interactive,
             } => {
                 self.install_lsp_server(plugin_id, plugin_name, command, interactive);
+            }
+            ExtensionDetailAction::UninstallLspSandbox {
+                plugin_id,
+                plugin_name,
+            } => {
+                self.uninstall_lsp_sandbox(plugin_id, plugin_name);
             }
         }
     }
@@ -3396,7 +3477,89 @@ impl YareApp {
         });
     }
 
-    fn spawn_lsp_binary_check(&mut self, plugin_id: &str) {
+    fn count_available_lsp_updates(&self) -> usize {
+        let scope = if self.connection_info.is_some() {
+            LspScope::Remote
+        } else {
+            LspScope::Local
+        };
+        let mut count = 0usize;
+        for plugin in self.plugins.plugins() {
+            if !plugin.enabled {
+                continue;
+            }
+            let Some(lsp) = &plugin.manifest.lsp else {
+                continue;
+            };
+            let Some(LspUpstreamStatus::Latest(info)) =
+                self.lsp_upstream_status.get(&plugin.manifest.id)
+            else {
+                continue;
+            };
+            let Some(LspBinaryStatus::Probed(probe)) =
+                self.lsp_binary_status.get(&(scope, plugin.manifest.id.clone()))
+            else {
+                continue;
+            };
+            if probe
+                .active_version(lsp.binary_source)
+                .is_some_and(|v| is_newer_version(v, &info.version))
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Runs automatic upstream version checks on client startup for all enabled plugins that
+    /// opted into startup update checks (gated by the global master switch).
+    fn spawn_startup_lsp_update_checks(&mut self) {
+        if !self.config.auto_check_lsp_updates {
+            return;
+        }
+        let targets: Vec<String> = self
+            .plugins
+            .plugins()
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && p.manifest
+                        .lsp
+                        .as_ref()
+                        .is_some_and(|l| l.auto_check_updates && !l.install.is_empty())
+            })
+            .map(|p| p.manifest.id.clone())
+            .collect();
+        for plugin_id in targets {
+            self.spawn_lsp_upstream_check(&plugin_id);
+        }
+    }
+
+    /// Checks upstream versions only for enabled plugins that have not been queried yet.
+    fn spawn_missing_lsp_update_checks(&mut self) {
+        if !self.config.auto_check_lsp_updates {
+            return;
+        }
+        let targets: Vec<String> = self
+            .plugins
+            .plugins()
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && !self.lsp_upstream_status.contains_key(&p.manifest.id)
+                    && p.manifest
+                        .lsp
+                        .as_ref()
+                        .is_some_and(|l| l.auto_check_updates && !l.install.is_empty())
+            })
+            .map(|p| p.manifest.id.clone())
+            .collect();
+        for plugin_id in targets {
+            self.spawn_lsp_upstream_check(&plugin_id);
+        }
+    }
+
+    fn spawn_lsp_upstream_check(&mut self, plugin_id: &str) {
         let Some(lsp_cfg) = self
             .plugins
             .get_plugin(plugin_id)
@@ -3404,13 +3567,60 @@ impl YareApp {
         else {
             return;
         };
+        let pid = plugin_id.to_string();
+        self.lsp_upstream_status
+            .insert(pid.clone(), LspUpstreamStatus::Checking);
+
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let latest = match fetch_latest_lsp_version(&lsp_cfg).await {
+                Ok(info) => info,
+                Err(err) => {
+                    tracing::debug!("Upstream LSP version check failed for {pid}: {err:#}");
+                    None
+                }
+            };
+            let _ = tx.send(AppEvent::LspUpstreamChecked {
+                plugin_id: pid,
+                latest,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_all_lsp_binary_checks(&mut self, scope: LspScope) {
+        let targets: Vec<String> = self
+            .plugins
+            .plugins()
+            .iter()
+            .filter(|p| p.enabled && p.manifest.lsp.is_some())
+            .map(|p| p.manifest.id.clone())
+            .collect();
+        for plugin_id in targets {
+            self.spawn_lsp_binary_check_for_scope(&plugin_id, scope);
+        }
+    }
+
+    fn spawn_lsp_binary_check(&mut self, plugin_id: &str) {
         let scope = if self.backend.is_some() {
             LspScope::Remote
         } else {
             LspScope::Local
         };
+        self.spawn_lsp_binary_check_for_scope(plugin_id, scope);
+    }
+
+    fn spawn_lsp_binary_check_for_scope(&mut self, plugin_id: &str, scope: LspScope) {
+        let Some(lsp_cfg) = self
+            .plugins
+            .get_plugin(plugin_id)
+            .and_then(|p| p.manifest.lsp.clone())
+        else {
+            return;
+        };
         let env = self.target_env_for_scope(scope);
-        let check_cmd = lsp_cfg.binary_check_command_for(&env);
+        let probe_cmd = lsp_cfg.dual_probe_command_for(plugin_id, &env);
         let key = (scope, plugin_id.to_string());
         self.lsp_binary_status
             .insert(key.clone(), LspBinaryStatus::Checking);
@@ -3423,32 +3633,91 @@ impl YareApp {
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            let found_path = match backend_opt {
+            let stdout = match backend_opt {
                 Some(backend) => backend
-                    .exec_command(&check_cmd, None)
+                    .exec_command(&probe_cmd, None)
                     .await
                     .ok()
-                    .filter(|o| o.exit_status == Some(0))
-                    .and_then(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .map(str::trim)
-                            .find(|l| !l.is_empty())
-                            .map(String::from)
-                    }),
-                None => run_local_shell_command(&check_cmd)
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default(),
+                None => run_local_shell_command(&probe_cmd)
                     .await
                     .ok()
-                    .filter(|(ok, _, _)| *ok)
-                    .and_then(|(_, stdout, _)| {
-                        stdout
-                            .lines()
-                            .map(str::trim)
-                            .find(|l| !l.is_empty())
-                            .map(String::from)
-                    }),
+                    .map(|(_, stdout, _)| stdout)
+                    .unwrap_or_default(),
             };
-            let _ = tx.send(AppEvent::LspBinaryChecked { key, found_path });
+            let probe = parse_dual_binary_probe_output(&stdout);
+            let _ = tx.send(AppEvent::LspBinaryChecked { key, probe });
+            ctx.request_repaint();
+        });
+    }
+
+    fn uninstall_lsp_sandbox(&mut self, plugin_id: String, plugin_name: String) {
+        let Some(lsp_cfg) = self
+            .plugins
+            .get_plugin(&plugin_id)
+            .and_then(|p| p.manifest.lsp.clone())
+        else {
+            return;
+        };
+        let is_remote = self.backend.is_some();
+        let scope = if is_remote {
+            LspScope::Remote
+        } else {
+            LspScope::Local
+        };
+        let env = self.target_env_for_scope(scope);
+        let Some(cmd) = lsp_cfg.sandbox_uninstall_command_for(&plugin_id, &env) else {
+            self.show_toast(
+                format!("Unable to resolve sandbox directory for `{plugin_name}`"),
+                true,
+            );
+            return;
+        };
+        if !self.installing_lsp_plugins.insert(plugin_id.clone()) {
+            return;
+        }
+        let scope_label = if is_remote { "remote host" } else { "local machine" };
+        self.show_toast(
+            format!("Removing `{plugin_name}` sandbox on {scope_label}..."),
+            false,
+        );
+
+        let backend_opt = if is_remote {
+            self.backend.clone()
+        } else {
+            None
+        };
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let (ok, detail) = match backend_opt {
+                Some(backend) => match backend.exec_command(&cmd, None).await {
+                    Ok(out) => {
+                        let success = out.exit_status == Some(0);
+                        let msg = if success {
+                            "ok".to_string()
+                        } else {
+                            String::from_utf8_lossy(&out.stderr).trim().to_string()
+                        };
+                        (success, msg)
+                    }
+                    Err(err) => (false, format!("{err:#}")),
+                },
+                None => match run_local_shell_command(&cmd).await {
+                    Ok((success, _, stderr)) => {
+                        (success, if success { "ok".to_string() } else { stderr })
+                    }
+                    Err(err) => (false, format!("{err:#}")),
+                },
+            };
+            let _ = tx.send(AppEvent::LspSandboxUninstalled {
+                plugin_id,
+                plugin_name,
+                scope,
+                ok,
+                detail,
+            });
             ctx.request_repaint();
         });
     }
@@ -6278,6 +6547,7 @@ impl YareApp {
         let active_theme_id = self.resolved_active_theme_id();
         let mut theme_changed_to: Option<Option<String>> = None;
         let mut save_registry_url = false;
+        let mut auto_check_toggled_to: Option<bool> = None;
 
         Window::new("Editor Settings")
             .anchor(Align2::LEFT_BOTTOM, egui::vec2(56.0, -34.0))
@@ -6381,6 +6651,20 @@ impl YareApp {
                             self.apply_indent_settings();
                         }
                         ui.end_row();
+
+                        ui.label("LSP Updates:");
+                        let mut auto_check = self.config.auto_check_lsp_updates;
+                        if ui
+                            .checkbox(&mut auto_check, "Check for LSP updates on startup")
+                            .on_hover_text(
+                                "Master switch: automatically query upstream registries for newer LSP server versions when yare launches (can also be toggled per plugin in LSP & Remote).",
+                            )
+                            .changed()
+                        {
+                            self.config.auto_check_lsp_updates = auto_check;
+                            auto_check_toggled_to = Some(auto_check);
+                        }
+                        ui.end_row();
                     });
             });
         self.settings_open = open;
@@ -6395,6 +6679,12 @@ impl YareApp {
                 self.config.openvsx_url = yare_plugin::DEFAULT_OPENVSX_URL.to_string();
             }
             let _ = save_config(&self.config);
+        }
+        if let Some(enabled) = auto_check_toggled_to {
+            let _ = save_config(&self.config);
+            if enabled {
+                self.spawn_startup_lsp_update_checks();
+            }
         }
     }
 
@@ -7037,6 +7327,7 @@ impl YareApp {
                     .stroke(Stroke::new(1.0, theme::border_subtle())),
             )
             .show(ui, |ui| {
+                let lsp_update_count = self.count_available_lsp_updates();
                 if let Some(act) = show_activity_bar(
                     ui,
                     self.sidebar_visible,
@@ -7046,6 +7337,7 @@ impl YareApp {
                     self.connect_modal.connecting,
                     self.terminal_visible,
                     self.settings_open,
+                    lsp_update_count,
                 ) {
                     match act {
                         ActivityBarAction::ToggleExplorer => {
@@ -7143,12 +7435,25 @@ impl YareApp {
                     SidebarView::Plugins => {
                         let runtime_status = self.collect_plugin_runtime_status();
                         let remote_connected = self.connection_info.is_some();
+                        let active_scope = if remote_connected {
+                            LspScope::Remote
+                        } else {
+                            LspScope::Local
+                        };
+                        let binary_status: HashMap<String, LspBinaryStatus> = self
+                            .lsp_binary_status
+                            .iter()
+                            .filter(|((scope, _), _)| *scope == active_scope)
+                            .map(|((_, id), st)| (id.clone(), st.clone()))
+                            .collect();
                         let active_theme_id = self.resolved_active_theme_id();
                         let target_env = self.active_target_env().clone();
                         if let Some(act) = show_plugins_panel(
                             ui,
                             &self.plugins,
                             &runtime_status,
+                            &binary_status,
+                            &self.lsp_upstream_status,
                             active_theme_id.as_deref(),
                             self.plugins_dir.as_deref(),
                             remote_connected,
@@ -7357,6 +7662,8 @@ impl YareApp {
                             self.lsp_binary_status
                                 .get(&(active_scope, p.manifest.id.clone()))
                         });
+                        let upstream_status = installed
+                            .and_then(|p| self.lsp_upstream_status.get(&p.manifest.id));
                         let act = show_extension_detail(
                             ui,
                             &mut st,
@@ -7366,6 +7673,8 @@ impl YareApp {
                             remote_label.as_deref(),
                             &target_env,
                             binary_status,
+                            upstream_status,
+                            self.config.auto_check_lsp_updates,
                             is_installing,
                             is_installing_lsp,
                         );
@@ -8193,6 +8502,9 @@ fn populate_detail_from_installed(
         };
         st.lsp_languages = langs.join(", ");
         st.lsp_triggers = lsp.trigger_characters.join(" ");
+        st.lsp_binary_source = lsp.binary_source;
+        st.lsp_target_version = lsp.target_version.clone().unwrap_or_default();
+        st.lsp_auto_check_updates = lsp.auto_check_updates;
         st.lsp_install_cmd = lsp
             .install
             .iter()
@@ -8221,6 +8533,9 @@ fn populate_detail_from_installed(
         st.lsp_languages = default_langs.join(", ");
         st.lsp_triggers = ".".to_string();
         st.lsp_install_cmd.clear();
+        st.lsp_binary_source = LspBinarySource::Auto;
+        st.lsp_target_version.clear();
+        st.lsp_auto_check_updates = true;
     }
 }
 

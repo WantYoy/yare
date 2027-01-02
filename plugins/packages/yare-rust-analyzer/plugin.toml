@@ -75,28 +75,29 @@ description = "Run Clippy lints strictly"
 [lsp]
 command = "rust-analyzer"
 args = []
+version_args = ["--version"]
 languages = ["rust"]
 fallback_commands = ["rustup run stable rust-analyzer"]
 trigger_characters = [".", ":"]
 root_markers = ["Cargo.lock", "Cargo.toml", ".git"]
-install_hint = "Automatically adapts to rustup, prebuilt GitHub Release binaries (no rustup/root needed), Homebrew, or Pacman."
-
-[[lsp.install]]
-kind = "package"
-manager = "rustup"
-package = "rust-analyzer"
+install_hint = "Reuses system rust-analyzer if already installed; or installs into yare's isolated per-plugin sandbox via GitHub Release (zero pollution)."
 
 [[lsp.install]]
 kind = "github_release"
 repo = "rust-lang/rust-analyzer"
 binary = "rust-analyzer"
-label = "Download prebuilt rust-analyzer binary (GitHub Release)"
+label = "Install prebuilt rust-analyzer into yare sandbox (GitHub Release)"
 
 [lsp.install.assets]
 "linux-x86_64" = { file = "rust-analyzer-x86_64-unknown-linux-gnu.gz", archive = "gz" }
 "linux-aarch64" = { file = "rust-analyzer-aarch64-unknown-linux-gnu.gz", archive = "gz" }
 "windows-x86_64" = { file = "rust-analyzer-x86_64-pc-windows-msvc.zip", archive = "zip", bin_path = "rust-analyzer.exe" }
 "macos-aarch64" = { file = "rust-analyzer-aarch64-apple-darwin.gz", archive = "gz" }
+
+[[lsp.install]]
+kind = "package"
+manager = "rustup"
+package = "rust-analyzer"
 
 [[lsp.install]]
 kind = "package"

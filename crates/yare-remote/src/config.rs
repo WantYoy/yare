@@ -143,6 +143,9 @@ pub struct YareConfig {
     /// Recently opened local workspace folders (paths only, max 8; never caches source files).
     #[serde(default)]
     pub recent_workspaces: Vec<String>,
+    /// Global master switch: automatically check upstream LSP server updates on client startup.
+    #[serde(default = "default_true")]
+    pub auto_check_lsp_updates: bool,
 }
 
 impl YareConfig {
@@ -171,6 +174,7 @@ impl Default for YareConfig {
             openvsx_url: default_openvsx_url(),
             preferred_grammars: HashMap::new(),
             recent_workspaces: Vec::new(),
+            auto_check_lsp_updates: true,
         }
     }
 }

@@ -53,30 +53,29 @@ description = "Run pytest test suite"
 [lsp]
 command = "basedpyright-langserver"
 args = ["--stdio"]
+version_args = ["--version"]
 languages = ["python"]
 fallback_commands = ["pyright-langserver --stdio", "pylsp"]
 trigger_characters = ["."]
 root_markers = ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt", ".git"]
-install_hint = "Automatically selects `uv`, `pipx`, `pip`, or `npm` depending on the target host."
+install_hint = "Reuses system basedpyright if already installed; or installs into an isolated per-plugin Python venv or local npm sandbox (zero ~/.local/bin pollution)."
 
 [[lsp.install]]
-kind = "package"
-manager = "uv"
+kind = "python_venv"
 package = "basedpyright"
+binary = "basedpyright-langserver"
+label = "Install basedpyright into isolated Python venv sandbox"
+
+[[lsp.install]]
+kind = "npm_local"
+packages = ["basedpyright"]
+binary = "basedpyright-langserver"
+version_package = "basedpyright"
+label = "Install basedpyright into isolated npm sandbox (no -g)"
 
 [[lsp.install]]
 kind = "package"
 manager = "pipx"
-package = "basedpyright"
-
-[[lsp.install]]
-kind = "package"
-manager = "pip"
-package = "basedpyright"
-
-[[lsp.install]]
-kind = "package"
-manager = "npm"
 package = "basedpyright"
 
 [lsp.settings.basedpyright.analysis]

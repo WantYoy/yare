@@ -35,16 +35,17 @@ section = '^\s*(#{1,6})(?:\s+|$)'
 [lsp]
 command = "marksman"
 args = ["server"]
+version_args = ["--version"]
 languages = ["markdown"]
 trigger_characters = ["[", "#", "/"]
 root_markers = [".marksman.toml", ".git"]
-install_hint = "Downloads official prebuilt Marksman binaries directly into yare's managed bin directory, or installs via Homebrew / winget."
+install_hint = "Reuses system marksman if already installed; or downloads the official prebuilt Marksman binary into yare's isolated per-plugin sandbox (zero pollution)."
 
 [[lsp.install]]
 kind = "github_release"
 repo = "artempyanykh/marksman"
 binary = "marksman"
-label = "Download official Marksman binary (GitHub Release)"
+label = "Install official Marksman binary into yare sandbox (GitHub Release)"
 
 [lsp.install.assets]
 "linux-x86_64" = { file = "marksman-linux-x64", archive = "raw" }

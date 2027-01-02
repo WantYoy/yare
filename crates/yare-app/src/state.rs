@@ -12,7 +12,10 @@ use yare_lsp::{
     LspProgress, LspRange, LspRefreshKind, LspSemanticToken, LspSemanticTokensEdit, LspSeverity,
     LspSignatureHelp, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
 };
-use yare_plugin::{OpenVsxExtension, OpenVsxExtensionDetails, TargetEnvironment};
+use yare_plugin::{
+    DualBinaryProbeResult, LspBinarySource, OpenVsxExtension, OpenVsxExtensionDetails,
+    TargetEnvironment, UpstreamVersionInfo,
+};
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
 };
@@ -109,6 +112,9 @@ pub struct ExtensionDetailState {
     pub lsp_languages: String,
     pub lsp_triggers: String,
     pub lsp_install_cmd: String,
+    pub lsp_binary_source: LspBinarySource,
+    pub lsp_target_version: String,
+    pub lsp_auto_check_updates: bool,
 }
 
 #[derive(Default)]
@@ -398,8 +404,14 @@ pub struct PathPromptState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LspBinaryStatus {
     Checking,
-    Found(String),
-    Missing,
+    Probed(DualBinaryProbeResult),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspUpstreamStatus {
+    Checking,
+    Latest(UpstreamVersionInfo),
+    Unavailable,
 }
 
 pub enum AppEvent {
@@ -477,9 +489,20 @@ pub enum AppEvent {
     RemoteEnvProbed(TargetEnvironment),
     LspBinaryChecked {
         key: LspKey,
-        found_path: Option<String>,
+        probe: DualBinaryProbeResult,
+    },
+    LspUpstreamChecked {
+        plugin_id: String,
+        latest: Option<UpstreamVersionInfo>,
     },
     LspInstallFinished {
+        plugin_id: String,
+        plugin_name: String,
+        scope: LspScope,
+        ok: bool,
+        detail: String,
+    },
+    LspSandboxUninstalled {
         plugin_id: String,
         plugin_name: String,
         scope: LspScope,

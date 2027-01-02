@@ -1,6 +1,7 @@
 pub mod jsonc;
 pub mod openvsx;
 pub mod platform;
+pub mod version_check;
 pub mod vsix;
 pub mod yare_pkg;
 
@@ -17,9 +18,14 @@ pub use openvsx::{
     download_vsix, fetch_openvsx_details, search_openvsx,
 };
 pub use platform::{
-    ArchiveFormat, HostArch, HostOs, LspInstallMethod, PackageManager, PlatformLspOverride,
-    ReleaseAsset, ResolvedInstallPlan, TargetEnvironment, build_binary_check_command,
-    build_launch_command, parse_remote_probe_output, remote_probe_command, resolve_install_plans,
+    ArchiveFormat, DualBinaryProbeResult, HostArch, HostOs, InstallScope, LspBinarySource,
+    LspInstallMethod, PackageManager, PlatformLspOverride, ReleaseAsset, ResolvedBinarySource,
+    ResolvedInstallPlan, TargetEnvironment, build_dual_binary_probe_command, build_launch_command,
+    build_sandbox_uninstall_command, parse_dual_binary_probe_output, parse_remote_probe_output,
+    remote_probe_command, resolve_install_plans,
+};
+pub use version_check::{
+    UpstreamVersionInfo, compact_version_display, fetch_latest_lsp_version, is_newer_version,
 };
 pub use vsix::{
     LoadedSnippet, LoadedVscodeTheme, VscodeTokenColor, install_vsix_bytes, install_vsix_file,
@@ -426,13 +432,20 @@ impl PluginLanguage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginLspConfig {
     /// Executable or command string used to start the language server over stdio.
     pub command: String,
     /// Optional arguments appended to `command`.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Optional arguments used to query the installed binary's version (defaults to `["--version"]`).
+    #[serde(default)]
+    pub version_args: Vec<String>,
     /// Optional explicit language IDs (e.g. `["rust"]`) when binding LSP to a language defined by
     /// another plugin or a VS Code `.vsix` without `contributes.languages`.
     #[serde(default)]
@@ -459,17 +472,49 @@ pub struct PluginLspConfig {
     #[serde(default)]
     pub trigger_characters: Vec<String>,
     /// Optional priority-ordered workspace root marker filenames/directories declared by this
-    /// plugin (e.g. `["Cargo.lock", "Cargo.toml", ".git"]`). Used when opening standalone files
-    /// outside an explicitly opened workspace folder.
+    /// plugin (e.g. `["Cargo.lock", "Cargo.toml", ".git"]`).
     #[serde(default)]
     pub root_markers: Vec<String>,
-    /// Priority-ordered, environment-aware installation strategies (`[[lsp.install]]`).
-    /// Evaluated dynamically against the probed `TargetEnvironment` (remote or local).
+    /// Preferred binary source (`auto` = sandbox if installed else system; `system`; `sandbox`).
+    #[serde(default)]
+    pub binary_source: LspBinarySource,
+    /// Optional user-pinned target version for sandbox installation/upgrades (`None` = `latest`).
+    #[serde(default)]
+    pub target_version: Option<String>,
+    /// Per-plugin switch: check upstream LSP updates on startup (effective only when global
+    /// `YareConfig::auto_check_lsp_updates` is also enabled).
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Priority-ordered, sandbox-first installation strategies (`[[lsp.install]]`).
     #[serde(default)]
     pub install: Vec<LspInstallMethod>,
     /// Optional human-readable installation note shown in the Extensions panel.
     #[serde(default)]
     pub install_hint: Option<String>,
+}
+
+impl Default for PluginLspConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            version_args: Vec::new(),
+            languages: Vec::new(),
+            fallback_commands: Vec::new(),
+            env: BTreeMap::new(),
+            extra_paths: Vec::new(),
+            platform: BTreeMap::new(),
+            initialization_options: None,
+            settings: None,
+            trigger_characters: Vec::new(),
+            root_markers: Vec::new(),
+            binary_source: LspBinarySource::Auto,
+            target_version: None,
+            auto_check_updates: true,
+            install: Vec::new(),
+            install_hint: None,
+        }
+    }
 }
 
 impl PluginLspConfig {
@@ -478,18 +523,31 @@ impl PluginLspConfig {
     }
 
     /// Generates a platform-adapted command line to launch the LSP server over stdio on `env`.
-    pub fn launch_command_for(&self, env: &TargetEnvironment) -> String {
-        platform::build_launch_command(self, env)
+    pub fn launch_command_for(&self, plugin_id: &str, env: &TargetEnvironment) -> String {
+        platform::build_launch_command(plugin_id, self, env)
     }
 
-    /// Generates a platform-adapted command checking whether the LSP binary exists on `env`.
-    pub fn binary_check_command_for(&self, env: &TargetEnvironment) -> String {
-        platform::build_binary_check_command(self, env)
+    /// Generates a platform-adapted command probing BOTH system `PATH` and yare's per-plugin sandbox.
+    pub fn dual_probe_command_for(&self, plugin_id: &str, env: &TargetEnvironment) -> String {
+        platform::build_dual_binary_probe_command(plugin_id, self, env)
+    }
+
+    /// Generates a platform-adapted command removing ONLY yare's isolated sandbox for `plugin_id`.
+    pub fn sandbox_uninstall_command_for(
+        &self,
+        plugin_id: &str,
+        env: &TargetEnvironment,
+    ) -> Option<String> {
+        platform::build_sandbox_uninstall_command(plugin_id, env)
     }
 
     /// Evaluates all declared `[[lsp.install]]` methods against `env`.
-    pub fn resolve_install_plans(&self, env: &TargetEnvironment) -> Vec<ResolvedInstallPlan> {
-        platform::resolve_install_plans(self, env)
+    pub fn resolve_install_plans(
+        &self,
+        plugin_id: &str,
+        env: &TargetEnvironment,
+    ) -> Vec<ResolvedInstallPlan> {
+        platform::resolve_install_plans(plugin_id, self, env)
     }
 
     pub fn initialization_options_json(&self) -> Option<Value> {
@@ -580,15 +638,20 @@ pub struct ResolvedLspPlugin {
 
 impl ResolvedLspPlugin {
     pub fn launch_command_for(&self, env: &TargetEnvironment) -> String {
-        self.config.launch_command_for(env)
+        self.config.launch_command_for(&self.plugin_id, env)
     }
 
-    pub fn binary_check_command_for(&self, env: &TargetEnvironment) -> String {
-        self.config.binary_check_command_for(env)
+    pub fn dual_probe_command_for(&self, env: &TargetEnvironment) -> String {
+        self.config.dual_probe_command_for(&self.plugin_id, env)
+    }
+
+    pub fn sandbox_uninstall_command_for(&self, env: &TargetEnvironment) -> Option<String> {
+        self.config
+            .sandbox_uninstall_command_for(&self.plugin_id, env)
     }
 
     pub fn resolve_install_plans(&self, env: &TargetEnvironment) -> Vec<ResolvedInstallPlan> {
-        self.config.resolve_install_plans(env)
+        self.config.resolve_install_plans(&self.plugin_id, env)
     }
 }
 
@@ -1766,9 +1829,9 @@ YARE_OS=Linux
 YARE_ARCH=x86_64
 YARE_UID=1000
 YARE_HOME=/home/dev
-YARE_MANAGED_BIN=/home/dev/.local/share/yare/bin
+YARE_LSP_ROOT=/home/dev/.local/share/yare/lsp
 YARE_DISTRO=ubuntu
-YARE_TOOLS= curl gzip tar apt-get sudo
+YARE_TOOLS= curl gzip tar apt-get sudo go uv npm
 ";
         let linux_env = parse_remote_probe_output(linux_probe);
         assert_eq!(linux_env.os, HostOs::Linux);
@@ -1777,8 +1840,8 @@ YARE_TOOLS= curl gzip tar apt-get sudo
         assert!(!linux_env.is_root);
         assert!(linux_env.has_sudo);
         assert_eq!(
-            linux_env.managed_bin_dir.as_deref(),
-            Some("/home/dev/.local/share/yare/bin")
+            linux_env.sandbox_dir_for("yare.rust-analyzer").as_deref(),
+            Some("/home/dev/.local/share/yare/lsp/yare.rust-analyzer")
         );
 
         let mut assets = BTreeMap::new();
@@ -1851,43 +1914,109 @@ YARE_TOOLS= curl gzip tar apt-get sudo
             ..Default::default()
         };
 
-        // On Ubuntu without `rustup`: rustup is unavailable, GitHub Release becomes recommended
-        // (non-interactive, installs to `/home/dev/.local/share/yare/bin`), apt is available (sudo/interactive), winget is Windows-only!
-        let linux_plans = lsp.resolve_install_plans(&linux_env);
+        // Sandbox GitHub Release is ALWAYS recommended over System apt, installs to per-plugin sandbox (never ~/.local/bin!)
+        let linux_plans = lsp.resolve_install_plans("yare.rust-analyzer", &linux_env);
         assert_eq!(linux_plans.len(), 4);
         assert!(!linux_plans[0].available); // rustup missing
-        assert!(linux_plans[1].available && linux_plans[1].recommended && !linux_plans[1].interactive);
-        assert!(linux_plans[1].command.contains("/home/dev/.local/share/yare/bin"));
-        assert!(linux_plans[1].command.contains("gzip -dc"));
-        assert!(linux_plans[2].available && linux_plans[2].interactive); // sudo apt-get
-        assert!(linux_plans[2].command.contains("sudo apt-get"));
-        assert!(!linux_plans[3].available); // winget not on Linux
+        assert!(
+            linux_plans[1].available
+                && linux_plans[1].recommended
+                && linux_plans[1].scope == InstallScope::Sandbox
+                && !linux_plans[1].interactive
+        );
+        assert!(linux_plans[1].command.contains("/home/dev/.local/share/yare/lsp/yare.rust-analyzer"));
+        assert!(!linux_plans[1].command.contains(".local/bin"));
+        assert!(linux_plans[2].available && linux_plans[2].scope == InstallScope::System && linux_plans[2].interactive);
+        assert!(!linux_plans[3].available);
 
-        let linux_launch = lsp.launch_command_for(&linux_env);
-        assert!(linux_launch.contains("/home/dev/.local/share/yare/bin"));
+        // Auto mode prepends per-plugin sandbox bin BEFORE system PATH
+        let linux_launch = lsp.launch_command_for("yare.rust-analyzer", &linux_env);
+        assert!(linux_launch.contains("/home/dev/.local/share/yare/lsp/yare.rust-analyzer/bin"));
         assert!(linux_launch.contains("export RA_LOG='error'"));
-        assert!(linux_launch.contains("exec rust-analyzer"));
 
-        // 2. Same plugin config on Windows x86_64 with winget -> zero plugin edits needed!
+        // System-only mode omits sandbox bin entirely; Sandbox-only mode restricts to sandbox bin
+        let mut sys_only = lsp.clone();
+        sys_only.binary_source = LspBinarySource::System;
+        assert!(!sys_only.launch_command_for("yare.rust-analyzer", &linux_env).contains("/yare/lsp/"));
+        let mut sbx_only = lsp.clone();
+        sbx_only.binary_source = LspBinarySource::Sandbox;
+        assert!(sbx_only.launch_command_for("yare.rust-analyzer", &linux_env).contains("LSP not installed in yare sandbox"));
+
+        // Dual binary probe output parsing + source resolution
+        let dual = parse_dual_binary_probe_output(
+            "YARE_SYS_PATH=/usr/bin/clangd\nYARE_SYS_VER=Ubuntu clangd version 14.0.0\nYARE_SBX_PATH=/home/dev/.local/share/yare/lsp/yare.clangd/bin/clangd\nYARE_SBX_VER=clangd version 19.1.2\n",
+        );
+        assert_eq!(dual.active_source(LspBinarySource::Auto), Some(ResolvedBinarySource::Sandbox));
+        assert_eq!(dual.active_source(LspBinarySource::System), Some(ResolvedBinarySource::System));
+        assert_eq!(dual.active_version(LspBinarySource::Auto), Some("clangd version 19.1.2"));
+
+        // Isolated Go / Python / npm sandboxes never pollute global user directories
+        let go_lsp = PluginLspConfig {
+            command: "gopls".into(),
+            target_version: Some("v0.16.2".into()),
+            install: vec![LspInstallMethod::GoSandbox {
+                module: "golang.org/x/tools/gopls".into(),
+                binary: "gopls".into(),
+                label: None,
+            }],
+            ..Default::default()
+        };
+        let go_plans = go_lsp.resolve_install_plans("yare.gopls", &linux_env);
+        assert!(go_plans[0].available && go_plans[0].recommended && go_plans[0].scope == InstallScope::Sandbox);
+        assert!(go_plans[0].command.contains("GOBIN="));
+        assert!(go_plans[0].command.contains("golang.org/x/tools/gopls@v0.16.2"));
+
+        let py_lsp = PluginLspConfig {
+            command: "basedpyright-langserver".into(),
+            install: vec![LspInstallMethod::PythonVenv {
+                package: Some("basedpyright".into()),
+                packages: Vec::new(),
+                binary: "basedpyright-langserver".into(),
+                label: None,
+            }],
+            ..Default::default()
+        };
+        let py_plans = py_lsp.resolve_install_plans("yare.basedpyright", &linux_env);
+        assert!(py_plans[0].available && py_plans[0].recommended);
+        assert!(py_plans[0].command.contains("uv venv"));
+        assert!(py_plans[0].command.contains("/yare/lsp/yare.basedpyright"));
+        assert!(!py_plans[0].command.contains("uv tool install"));
+        assert!(!py_plans[0].command.contains("--user"));
+
+        let npm_lsp = PluginLspConfig {
+            command: "typescript-language-server".into(),
+            install: vec![LspInstallMethod::NpmLocal {
+                packages: vec!["typescript".into(), "typescript-language-server".into()],
+                binary: "typescript-language-server".into(),
+                version_package: None,
+                label: None,
+            }],
+            ..Default::default()
+        };
+        let npm_plans = npm_lsp.resolve_install_plans("yare.typescript", &linux_env);
+        assert!(npm_plans[0].available && npm_plans[0].recommended);
+        assert!(npm_plans[0].command.contains("--prefix"));
+        assert!(!npm_plans[0].command.contains(" -g "));
+
+        // 2. Same plugin config on Windows x86_64 -> zero plugin edits needed!
         let win_probe = "\
 YARE_OS=windows
 YARE_ARCH=AMD64
 YARE_HOME=C:\\Users\\dev
-YARE_MANAGED_BIN=C:\\Users\\dev\\AppData\\Local\\yare\\bin
+YARE_LSP_ROOT=C:\\Users\\dev\\AppData\\Local\\yare\\lsp
 YARE_TOOLS=winget
 ";
         let win_env = parse_remote_probe_output(win_probe);
         assert_eq!(win_env.os, HostOs::Windows);
         assert_eq!(win_env.arch, HostArch::X86_64);
-        let win_plans = lsp.resolve_install_plans(&win_env);
-        assert!(!win_plans[0].available); // rustup missing
-        assert!(win_plans[1].available && win_plans[1].recommended); // GitHub Release windows-x86_64 zip!
+        let win_plans = lsp.resolve_install_plans("yare.rust-analyzer", &win_env);
+        assert!(win_plans[1].available && win_plans[1].recommended && win_plans[1].scope == InstallScope::Sandbox);
         assert!(win_plans[1].command.contains("Expand-Archive"));
-        assert!(!win_plans[2].available); // apt not on Windows
-        assert!(win_plans[3].available && win_plans[3].command.contains("winget install"));
+        assert!(win_plans[1].command.contains("AppData\\Local\\yare\\lsp\\yare.rust-analyzer"));
+        assert!(win_plans[3].available && win_plans[3].scope == InstallScope::System);
 
-        let win_launch = lsp.launch_command_for(&win_env);
-        assert!(win_launch.contains("C:\\Users\\dev\\AppData\\Local\\yare\\bin"));
+        let win_launch = lsp.launch_command_for("yare.rust-analyzer", &win_env);
+        assert!(win_launch.contains("C:\\Users\\dev\\AppData\\Local\\yare\\lsp\\yare.rust-analyzer\\bin"));
         assert!(win_launch.contains("rust-analyzer.exe"));
         assert!(win_launch.contains("set \"RA_LOG=error\""));
     }

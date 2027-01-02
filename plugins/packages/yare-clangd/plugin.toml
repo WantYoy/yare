@@ -62,16 +62,17 @@ description = "Run CMake tests"
 [lsp]
 command = "clangd"
 args = ["--background-index", "--clang-tidy"]
+version_args = ["--version"]
 languages = ["c", "cpp"]
 trigger_characters = [".", ">", ":"]
 root_markers = ["compile_commands.json", "CMakeLists.txt", ".clangd", "Makefile", ".git"]
-install_hint = "Supports prebuilt GitHub Release binaries (no root needed), apt/dnf/pacman/apk on Linux, Homebrew, and winget/scoop on Windows."
+install_hint = "Reuses system clangd if already installed; or installs the full official clangd bundle (preserving builtin headers) into yare's isolated per-plugin sandbox."
 
 [[lsp.install]]
 kind = "github_release"
 repo = "clangd/clangd"
 binary = "clangd"
-label = "Download prebuilt clangd binary (GitHub Release)"
+label = "Install prebuilt clangd bundle into yare sandbox (GitHub Release)"
 
 [lsp.install.assets]
 "linux-x86_64" = { asset_pattern = "clangd-linux-[0-9.]+\\.zip", archive = "zip", bin_path = "bin/clangd" }

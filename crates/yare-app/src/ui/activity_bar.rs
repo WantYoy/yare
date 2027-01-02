@@ -23,6 +23,7 @@ pub fn show_activity_bar(
     remote_connecting: bool,
     terminal_visible: bool,
     settings_open: bool,
+    lsp_update_count: usize,
 ) -> Option<ActivityBarAction> {
     let mut action = None;
 
@@ -50,11 +51,23 @@ pub fn show_activity_bar(
             action = Some(ActivityBarAction::OpenSearch);
         }
 
+        let ext_tooltip = if lsp_update_count > 0 {
+            format!(
+                "Extensions & LSP Plugins (Ctrl+Shift+X) — {lsp_update_count} LSP update(s) available"
+            )
+        } else {
+            "Extensions & LSP Plugins (Ctrl+Shift+X)".to_string()
+        };
+        let ext_badge = if lsp_update_count > 0 {
+            Some(theme::accent_amber())
+        } else {
+            None
+        };
         if activity_icon_button(
             ui,
             sidebar_visible && sidebar_view == SidebarView::Plugins,
-            "Extensions & LSP Plugins (Ctrl+Shift+X)",
-            None,
+            &ext_tooltip,
+            ext_badge,
             draw_extensions_icon,
         ) {
             action = Some(ActivityBarAction::TogglePlugins);

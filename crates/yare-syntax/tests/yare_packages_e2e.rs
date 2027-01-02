@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use yare_plugin::{
-    FoldRule, GrammarEngine, HostOs, LanguageConfiguration, PluginRegistry, PluginSource,
-    install_extension_file, parse_remote_probe_output,
+    FoldRule, GrammarEngine, HostOs, InstallScope, LanguageConfiguration, PluginRegistry,
+    PluginSource, install_extension_file, parse_remote_probe_output,
 };
 use yare_syntax::{
     ExternalGrammarSpec, FoldingRuleSpec, GrammarBackend, LanguageFoldingContext, SyntaxEngine,
@@ -472,11 +472,17 @@ fn yare_rust_analyzer_package_pairs_cleanly_with_sweetline_rust() {
     let linux_launch = lsp.launch_command_for(&linux_env);
     assert!(linux_launch.contains("rust-analyzer"));
     assert!(linux_launch.contains("rustup run stable rust-analyzer"));
-    assert!(linux_launch.contains("/home/dev/.local/share/yare/bin"));
+    assert!(linux_launch.contains("/home/dev/.local/share/yare/lsp/yare.rust-analyzer/bin"));
 
     let plans = lsp.resolve_install_plans(&linux_env);
-    assert!(plans.iter().any(|p| p.recommended && p.badge == "rustup" && p.command.contains("rustup component add 'rust-analyzer'")));
-    assert!(plans.iter().any(|p| p.available && p.badge == "GitHub Release" && !p.interactive));
+    assert!(plans.iter().any(|p| p.recommended
+        && p.scope == InstallScope::Sandbox
+        && p.badge == "Sandbox · GitHub"
+        && p.command.contains("/home/dev/.local/share/yare/lsp/yare.rust-analyzer")));
+    assert!(plans.iter().any(|p| p.available
+        && p.scope == InstallScope::System
+        && p.badge == "rustup"
+        && p.command.contains("rustup component add 'rust-analyzer'")));
 
     let init = lsp
         .initialization_options
@@ -527,43 +533,82 @@ fn all_six_official_lsp_yare_packages_resolve_cross_platform_installers_and_task
     assert_eq!(reg.plugins().len(), 6);
 
     let linux_env = parse_remote_probe_output(
-        "YARE_OS=Linux\nYARE_ARCH=x86_64\nYARE_UID=1000\nYARE_HOME=/home/dev\nYARE_DISTRO=ubuntu\nYARE_TOOLS=rustup go uv npm curl gzip unzip tar apt-get sudo\n",
+        "YARE_OS=Linux\nYARE_ARCH=x86_64\nYARE_UID=1000\nYARE_HOME=/home/dev\nYARE_DISTRO=ubuntu\nYARE_TOOLS=rustup go uv python3 npm curl gzip unzip tar apt-get sudo\n",
     );
     let win_env = parse_remote_probe_output(
-        "YARE_OS=windows\nYARE_ARCH=AMD64\nYARE_HOME=C:\\Users\\dev\nYARE_MANAGED_BIN=C:\\Users\\dev\\AppData\\Local\\yare\\bin\nYARE_TOOLS=rustup go uv npm winget scoop\n",
+        "YARE_OS=windows\nYARE_ARCH=AMD64\nYARE_HOME=C:\\Users\\dev\nYARE_LSP_ROOT=C:\\Users\\dev\\AppData\\Local\\yare\\lsp\nYARE_TOOLS=rustup go uv python npm winget scoop\n",
     );
 
     let cases = [
-        ("src/main.rs", "yare.rust-analyzer", "rustup", "rustup"),
-        ("src/main.cpp", "yare.clangd", "GitHub Release", "GitHub Release"),
-        ("cmd/app/main.go", "yare.gopls", "go", "go"),
-        ("app.py", "yare.basedpyright", "uv", "uv"),
-        ("docs/README.md", "yare.marksman", "GitHub Release", "GitHub Release"),
-        ("src/index.ts", "yare.typescript", "npm", "npm"),
+        ("src/main.rs", "yare.rust-analyzer", "Sandbox · GitHub", "Sandbox · GitHub", "--version"),
+        ("src/main.cpp", "yare.clangd", "Sandbox · GitHub", "Sandbox · GitHub", "--version"),
+        ("cmd/app/main.go", "yare.gopls", "Sandbox · go", "Sandbox · go", "version"),
+        ("app.py", "yare.basedpyright", "Sandbox · uv venv", "Sandbox · uv venv", "--version"),
+        ("docs/README.md", "yare.marksman", "Sandbox · GitHub", "Sandbox · GitHub", "--version"),
+        ("src/index.ts", "yare.typescript", "Sandbox · npm", "Sandbox · npm", "--version"),
     ];
 
-    for (file, expected_id, expected_linux_badge, expected_win_badge) in cases {
+    for (file, expected_id, expected_linux_badge, expected_win_badge, expected_ver_arg) in cases {
         let lsp = reg
             .resolve_lsp_for_path(file)
             .unwrap_or_else(|| panic!("expected LSP for {file}"));
         assert_eq!(lsp.plugin_id, expected_id);
         assert!(!lsp.root_markers.is_empty(), "{expected_id} missing root_markers");
+        assert!(lsp.config.auto_check_updates, "{expected_id} should enable auto_check_updates by default");
+        assert_eq!(
+            lsp.config.version_args.first().map(String::as_str),
+            Some(expected_ver_arg),
+            "{expected_id} version_args mismatch"
+        );
 
         let linux_plans = lsp.resolve_install_plans(&linux_env);
         let linux_rec = linux_plans
             .iter()
             .find(|p| p.recommended)
             .unwrap_or_else(|| panic!("{expected_id} has no recommended Linux plan: {linux_plans:?}"));
+        assert_eq!(linux_rec.scope, InstallScope::Sandbox, "{expected_id} must recommend Sandbox on Linux");
         assert_eq!(linux_rec.badge, expected_linux_badge, "{expected_id} linux plan");
-        assert!(!linux_rec.command.is_empty());
+        assert!(
+            linux_rec.command.contains(&format!("/yare/lsp/{expected_id}")),
+            "{expected_id} linux sandbox command must target per-plugin sandbox: {}",
+            linux_rec.command
+        );
+        assert!(
+            !linux_rec.command.contains("npm install -g")
+                && !linux_rec.command.contains("uv tool install")
+                && !linux_rec.command.contains("--user"),
+            "{expected_id} linux sandbox command must not pollute user global dirs: {}",
+            linux_rec.command
+        );
 
         let win_plans = lsp.resolve_install_plans(&win_env);
         let win_rec = win_plans
             .iter()
             .find(|p| p.recommended)
             .unwrap_or_else(|| panic!("{expected_id} has no recommended Windows plan: {win_plans:?}"));
+        assert_eq!(win_rec.scope, InstallScope::Sandbox, "{expected_id} must recommend Sandbox on Windows");
         assert_eq!(win_rec.badge, expected_win_badge, "{expected_id} windows plan");
-        assert!(!win_rec.command.is_empty());
+        assert!(
+            win_rec.command.contains(&format!("\\yare\\lsp\\{expected_id}")),
+            "{expected_id} windows sandbox command must target per-plugin sandbox: {}",
+            win_rec.command
+        );
+        assert!(
+            !win_rec.command.contains("npm install -g")
+                && !win_rec.command.contains("uv tool install")
+                && !win_rec.command.contains("--user"),
+            "{expected_id} windows sandbox command must not pollute user global dirs: {}",
+            win_rec.command
+        );
+
+        // Dual probe & clean sandbox uninstall commands must resolve on both platforms
+        let linux_probe = lsp.dual_probe_command_for(&linux_env);
+        assert!(linux_probe.contains("YARE_SYS_PATH="));
+        assert!(linux_probe.contains("YARE_SBX_PATH="));
+        let linux_rm = lsp.sandbox_uninstall_command_for(&linux_env).unwrap();
+        assert!(linux_rm.contains(&format!("/yare/lsp/{expected_id}")));
+        let win_rm = lsp.sandbox_uninstall_command_for(&win_env).unwrap();
+        assert!(win_rm.contains(&format!("\\yare\\lsp\\{expected_id}")));
     }
 
     // Verify OS-filtered tasks for Python (`python3` on Linux vs `python` on Windows)

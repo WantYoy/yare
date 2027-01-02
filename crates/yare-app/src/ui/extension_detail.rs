@@ -2,11 +2,14 @@ use std::path::PathBuf;
 
 use egui::{CornerRadius, Pos2, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2};
 use yare_plugin::{
-    GrammarEngine, InstalledPlugin, LspInstallMethod, OpenVsxExtension, PluginFormat,
-    PluginLspConfig, PluginSource, TargetEnvironment,
+    GrammarEngine, InstallScope, InstalledPlugin, LspBinarySource, LspInstallMethod,
+    OpenVsxExtension, PluginFormat, PluginLspConfig, PluginSource, ResolvedBinarySource,
+    ResolvedInstallPlan, TargetEnvironment, compact_version_display, is_newer_version,
 };
 
-use crate::state::{ExtensionDetailState, ExtensionDetailTab, LspBinaryStatus};
+use crate::state::{
+    ExtensionDetailState, ExtensionDetailTab, LspBinaryStatus, LspUpstreamStatus,
+};
 use crate::ui::plugins_panel::PluginRuntimeStatus;
 use crate::ui::theme;
 
@@ -32,11 +35,16 @@ pub enum ExtensionDetailAction {
     RestartLsp(String),
     ProbeEnvironment,
     CheckLspBinary(String),
+    CheckUpstreamUpdate(String),
     InstallLspServer {
         plugin_id: String,
         plugin_name: String,
         command: String,
         interactive: bool,
+    },
+    UninstallLspSandbox {
+        plugin_id: String,
+        plugin_name: String,
     },
 }
 
@@ -50,6 +58,8 @@ pub fn show_extension_detail(
     remote_label: Option<&str>,
     target_env: &TargetEnvironment,
     binary_status: Option<&LspBinaryStatus>,
+    upstream_status: Option<&LspUpstreamStatus>,
+    global_auto_check: bool,
     is_installing: bool,
     is_installing_lsp: bool,
 ) -> Option<ExtensionDetailAction> {
@@ -443,16 +453,90 @@ pub fn show_extension_detail(
                                         }
                                         if is_installing_lsp {
                                             ui.label(
-                                                RichText::new("Installing LSP...")
+                                                RichText::new("Installing / Updating LSP...")
                                                     .size(11.5)
                                                     .color(t.accent_amber),
                                             );
                                         } else {
-                                            let plans = lsp.resolve_install_plans(target_env);
-                                            if let Some(plan) =
-                                                plans.iter().find(|p| p.recommended || p.available)
+                                            let plans = lsp.resolve_install_plans(
+                                                &plugin.manifest.id,
+                                                target_env,
+                                            );
+                                            let sandbox_plan = plans.iter().find(|p| {
+                                                p.scope == InstallScope::Sandbox
+                                                    && (p.recommended || p.available)
+                                            });
+                                            let best_plan = sandbox_plan.or_else(|| {
+                                                plans
+                                                    .iter()
+                                                    .find(|p| p.recommended || p.available)
+                                            });
+                                            let probe = match binary_status {
+                                                Some(LspBinaryStatus::Probed(p)) => Some(p),
+                                                _ => None,
+                                            };
+                                            let active_ver = probe
+                                                .and_then(|p| p.active_version(lsp.binary_source));
+                                            let update_ver = match (active_ver, upstream_status) {
+                                                (
+                                                    Some(inst),
+                                                    Some(LspUpstreamStatus::Latest(info)),
+                                                ) if is_newer_version(inst, &info.version) => {
+                                                    Some(info.version.as_str())
+                                                }
+                                                _ => None,
+                                            };
+
+                                            if let Some(new_ver) = update_ver
+                                                && let Some(plan) = sandbox_plan.or(best_plan)
                                             {
-                                                let btn_lbl = if remote_label.is_some() {
+                                                let btn_lbl = format!(
+                                                    "⬆ Update Sandbox ({})",
+                                                    compact_version_display(new_ver)
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(btn_lbl)
+                                                                .size(11.5)
+                                                                .color(t.text_on_accent),
+                                                        )
+                                                        .fill(t.accent_blue),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{}\n\nCommand:\n{}",
+                                                        plan.label, plan.command
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    action = Some(
+                                                        ExtensionDetailAction::InstallLspServer {
+                                                            plugin_id: plugin.manifest.id.clone(),
+                                                            plugin_name: plugin
+                                                                .manifest
+                                                                .name
+                                                                .clone(),
+                                                            command: plan.command.clone(),
+                                                            interactive: plan.interactive,
+                                                        },
+                                                    );
+                                                }
+                                            } else if let Some(plan) = best_plan {
+                                                let btn_lbl = if plan.scope == InstallScope::Sandbox
+                                                {
+                                                    if probe.is_some_and(|p| {
+                                                        p.sandbox_path.is_some()
+                                                    }) {
+                                                        format!("Reinstall Sandbox ({})", plan.badge)
+                                                    } else if remote_label.is_some() {
+                                                        format!(
+                                                            "Install Remote Sandbox ({})",
+                                                            plan.badge
+                                                        )
+                                                    } else {
+                                                        format!("Install Sandbox ({})", plan.badge)
+                                                    }
+                                                } else if remote_label.is_some() {
                                                     format!("Install on Remote ({})", plan.badge)
                                                 } else {
                                                     format!("Install Locally ({})", plan.badge)
@@ -578,6 +662,8 @@ pub fn show_extension_detail(
                                             remote_label,
                                             target_env,
                                             binary_status,
+                                            upstream_status,
+                                            global_auto_check,
                                             is_installing_lsp,
                                             &mut action,
                                         );
@@ -940,12 +1026,14 @@ fn show_lsp_remote_tab(
     remote_label: Option<&str>,
     target_env: &TargetEnvironment,
     binary_status: Option<&LspBinaryStatus>,
+    upstream_status: Option<&LspUpstreamStatus>,
+    global_auto_check: bool,
     is_installing_lsp: bool,
     action: &mut Option<ExtensionDetailAction>,
 ) {
     let t = theme::current();
 
-    // Clear architecture explanation + probed target environment summary
+    // 1. Target Execution Environment & Zero-Pollution Architecture Overview
     egui::Frame::new()
         .fill(t.bg_elevated)
         .stroke(Stroke::new(1.0, t.border_strong))
@@ -953,7 +1041,7 @@ fn show_lsp_remote_tab(
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("Target Execution Environment & Remote-First LSP")
+                RichText::new("Target Execution Environment & Zero-Pollution LSP Sandbox")
                     .size(13.0)
                     .strong()
                     .color(t.text_bright),
@@ -961,9 +1049,9 @@ fn show_lsp_remote_tab(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "• Extension packages (.yare / .vsix) stay on your client for themes, syntax highlighting, folding, and snippets.\n\
-                     • When connected remotely, yare probes the remote OS/arch/toolchains and installs/runs the LSP directly on the remote host (zero local disk cache).\n\
-                     • Prebuilt binaries downloaded by yare are placed in the target host's managed bin directory and automatically added to LSP PATH.",
+                    "• Existing system LSPs (apt / rustup / go / brew) are detected and reused automatically.\n\
+                     • Installing or updating through yare places binaries inside an isolated per-plugin sandbox (<data>/yare/lsp/<plugin-id>/) — never polluting ~/.local/bin, ~/go/bin, ~/.cargo/bin, or global package directories.\n\
+                     • Uninstall the sandbox at any time to cleanly fall back to your system binary.",
                 )
                 .size(12.0)
                 .color(t.text_secondary),
@@ -989,183 +1077,507 @@ fn show_lsp_remote_tab(
                 }
                 if let Some(plugin) = installed
                     && plugin.manifest.lsp.is_some()
-                    && ui.small_button("Check Binary").clicked()
                 {
-                    *action = Some(ExtensionDetailAction::CheckLspBinary(
-                        plugin.manifest.id.clone(),
-                    ));
+                    if ui.small_button("Check Binaries").clicked() {
+                        *action = Some(ExtensionDetailAction::CheckLspBinary(
+                            plugin.manifest.id.clone(),
+                        ));
+                    }
+                    if ui.small_button("Check Updates").clicked() {
+                        *action = Some(ExtensionDetailAction::CheckUpstreamUpdate(
+                            plugin.manifest.id.clone(),
+                        ));
+                    }
                 }
             });
-            if let Some(bin_st) = binary_status {
-                ui.add_space(4.0);
-                let (msg, color) = match bin_st {
-                    LspBinaryStatus::Checking => {
-                        ("Binary check: probing target PATH...".to_string(), t.accent_amber)
-                    }
-                    LspBinaryStatus::Found(path) => {
-                        (format!("Binary check: ✓ Found `{path}`"), t.accent_green)
-                    }
-                    LspBinaryStatus::Missing => (
-                        "Binary check: ✕ Not found on target host — use an install method below."
-                            .to_string(),
-                        t.accent_red,
-                    ),
-                };
-                ui.label(RichText::new(msg).monospace().size(11.5).color(color));
+            if let Some(plugin) = installed
+                && let Some(sandbox_dir) = target_env.sandbox_dir_for(&plugin.manifest.id)
+            {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(format!("Sandbox path: {sandbox_dir}"))
+                        .monospace()
+                        .size(10.5)
+                        .color(t.text_muted),
+                );
             }
         });
 
-    ui.add_space(14.0);
+    ui.add_space(12.0);
 
     let Some(plugin) = installed else {
         ui.label(
-            RichText::new("Install this extension first to bind a language server (`yare-lsp.toml`).")
-                .size(12.5)
-                .color(t.text_secondary),
+            RichText::new(
+                "Install this extension first to bind a language server (`yare-lsp.toml`).",
+            )
+            .size(12.5)
+            .color(t.text_secondary),
         );
         return;
     };
 
-    // Environment-aware multi-strategy installer section
-    if let Some(lsp) = &plugin.manifest.lsp
-        && !lsp.install.is_empty()
-    {
-        section_heading(ui, &format!("Install Language Server ({})", lsp.install.len()));
-        if let Some(hint) = lsp.install_hint.as_deref().filter(|s| !s.trim().is_empty()) {
-            ui.label(RichText::new(hint).size(11.5).color(t.text_secondary));
-            ui.add_space(4.0);
-        }
-        let plans = lsp.resolve_install_plans(target_env);
-        for plan in plans {
-            egui::Frame::new()
-                .fill(if plan.recommended {
-                    t.bg_elevated
-                } else {
-                    t.bg_chrome
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if plan.recommended {
-                        t.accent_blue
-                    } else {
-                        t.border_subtle
-                    },
-                ))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        pill_badge(
-                            ui,
-                            &plan.badge,
-                            if plan.available {
-                                t.accent_cyan
-                            } else {
-                                t.text_muted
-                            },
-                            t.bg_editor,
-                        );
-                        if plan.recommended {
-                            pill_badge(ui, "Recommended", t.accent_green, t.bg_editor);
-                        }
-                        if plan.interactive {
-                            pill_badge(ui, "Interactive", t.accent_amber, t.bg_editor);
-                        }
-                        ui.label(
-                            RichText::new(&plan.label)
-                                .size(12.0)
-                                .strong()
-                                .color(if plan.available {
-                                    t.text_primary
-                                } else {
-                                    t.text_muted
-                                }),
-                        );
-                    });
+    // Build effective LSP preview config so typing a target version pin immediately updates preview commands
+    let effective_lsp = plugin.manifest.lsp.as_ref().map(|lsp| {
+        let mut cloned = lsp.clone();
+        let pin = state.lsp_target_version.trim();
+        cloned.target_version = if pin.is_empty() {
+            None
+        } else {
+            Some(pin.to_string())
+        };
+        cloned
+    });
 
-                    if let Some(reason) = &plan.reason {
+    // 2. Dual-Source Comparison, Upstream Version & Startup Check Card
+    if let Some(lsp) = &plugin.manifest.lsp {
+        let plans = effective_lsp
+            .as_ref()
+            .unwrap_or(lsp)
+            .resolve_install_plans(&plugin.manifest.id, target_env);
+        let best_sandbox_plan = plans
+            .iter()
+            .find(|p| p.scope == InstallScope::Sandbox && (p.recommended || p.available));
+
+        egui::Frame::new()
+            .fill(t.bg_chrome)
+            .stroke(Stroke::new(1.0, t.border_strong))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Binary Sources & Auto-Update")
+                            .size(13.0)
+                            .strong()
+                            .color(t.text_bright),
+                    );
+                    if let Some(LspBinaryStatus::Probed(probe)) = binary_status {
+                        match probe.active_source(lsp.binary_source) {
+                            Some(ResolvedBinarySource::Sandbox) => {
+                                pill_badge(ui, "Active: Sandbox", t.accent_green, t.bg_elevated);
+                            }
+                            Some(ResolvedBinarySource::System) => {
+                                pill_badge(ui, "Active: System", t.accent_cyan, t.bg_elevated);
+                            }
+                            None => {
+                                pill_badge(ui, "Not Installed", t.accent_red, t.bg_elevated);
+                            }
+                        }
+                    } else if matches!(binary_status, Some(LspBinaryStatus::Checking)) {
+                        pill_badge(ui, "Probing...", t.accent_amber, t.bg_elevated);
+                    }
+                });
+                ui.add_space(6.0);
+
+                egui::Grid::new(("yare_lsp_dual_source_grid", &plugin.manifest.id))
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        // Row 1: System PATH binary
                         ui.label(
-                            RichText::new(format!("Unavailable: {reason}"))
-                                .size(11.0)
-                                .color(t.text_muted),
-                        );
-                    } else {
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(&plan.command)
-                                .monospace()
-                                .size(10.5)
+                            RichText::new("System PATH:")
+                                .size(12.0)
                                 .color(t.text_secondary),
                         );
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if is_installing_lsp {
+                        match binary_status {
+                            Some(LspBinaryStatus::Checking) => {
                                 ui.label(
-                                    RichText::new("Installing...")
+                                    RichText::new("Probing target PATH...")
                                         .size(11.5)
                                         .color(t.accent_amber),
                                 );
-                            } else {
-                                let primary_lbl = if plan.interactive {
-                                    "Run in Terminal"
-                                } else if remote_label.is_some() {
-                                    "Install on Remote"
+                            }
+                            Some(LspBinaryStatus::Probed(probe)) => {
+                                if let Some(path) = &probe.system_path {
+                                    let ver_suffix = probe
+                                        .system_version
+                                        .as_deref()
+                                        .map(compact_version_display)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|v| format!("  ({v})"))
+                                        .unwrap_or_default();
+                                    ui.label(
+                                        RichText::new(format!("✓ {path}{ver_suffix}"))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(t.accent_cyan),
+                                    );
                                 } else {
-                                    "Install Locally"
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(primary_lbl).size(11.5).color(
-                                                if plan.recommended {
-                                                    t.text_on_accent
-                                                } else {
-                                                    t.text_primary
-                                                },
-                                            ),
-                                        )
-                                        .fill(if plan.recommended {
-                                            t.accent_blue
-                                        } else {
-                                            t.bg_elevated
-                                        }),
-                                    )
-                                    .clicked()
-                                {
-                                    *action = Some(ExtensionDetailAction::InstallLspServer {
-                                        plugin_id: plugin.manifest.id.clone(),
-                                        plugin_name: plugin.manifest.name.clone(),
-                                        command: plan.command.clone(),
-                                        interactive: plan.interactive,
-                                    });
-                                }
-                                if !plan.interactive
-                                    && remote_label.is_some()
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Run in Terminal")
-                                                    .size(11.0)
-                                                    .color(t.text_secondary),
-                                            )
-                                            .fill(t.bg_elevated),
-                                        )
-                                        .clicked()
-                                {
-                                    *action = Some(ExtensionDetailAction::InstallLspServer {
-                                        plugin_id: plugin.manifest.id.clone(),
-                                        plugin_name: plugin.manifest.name.clone(),
-                                        command: plan.command.clone(),
-                                        interactive: true,
-                                    });
+                                    ui.label(
+                                        RichText::new("Not found in system PATH")
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
                                 }
                             }
+                            None => {
+                                ui.label(
+                                    RichText::new("Not checked yet — click `Check Binaries`")
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                );
+                            }
+                        }
+                        ui.end_row();
+
+                        // Row 2: yare Sandbox binary + clean uninstall action
+                        ui.label(
+                            RichText::new("yare Sandbox:")
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
+                        match binary_status {
+                            Some(LspBinaryStatus::Checking) => {
+                                ui.label(
+                                    RichText::new("Probing sandbox...")
+                                        .size(11.5)
+                                        .color(t.accent_amber),
+                                );
+                            }
+                            Some(LspBinaryStatus::Probed(probe)) => {
+                                if let Some(path) = &probe.sandbox_path {
+                                    let ver_suffix = probe
+                                        .sandbox_version
+                                        .as_deref()
+                                        .map(compact_version_display)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|v| format!("  ({v})"))
+                                        .unwrap_or_default();
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("✓ {path}{ver_suffix}"))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(t.accent_green),
+                                        );
+                                        if !is_installing_lsp
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Uninstall Sandbox")
+                                                            .size(11.0)
+                                                            .color(t.accent_red),
+                                                    )
+                                                    .fill(t.bg_elevated)
+                                                    .stroke(Stroke::new(1.0, t.border_strong)),
+                                                )
+                                                .on_hover_text(
+                                                    "Remove only yare's isolated sandbox directory (never touches system binaries)",
+                                                )
+                                                .clicked()
+                                        {
+                                            *action = Some(
+                                                ExtensionDetailAction::UninstallLspSandbox {
+                                                    plugin_id: plugin.manifest.id.clone(),
+                                                    plugin_name: plugin.manifest.name.clone(),
+                                                },
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new("Not installed (zero pollution)")
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
+                                }
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("Not checked yet")
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                );
+                            }
+                        }
+                        ui.end_row();
+
+                        // Row 3: Upstream Latest Version + One-Click Upgrade
+                        ui.label(
+                            RichText::new("Upstream Latest:")
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
+                        match upstream_status {
+                            Some(LspUpstreamStatus::Checking) => {
+                                ui.label(
+                                    RichText::new("Checking upstream registry...")
+                                        .size(11.5)
+                                        .color(t.accent_amber),
+                                );
+                            }
+                            Some(LspUpstreamStatus::Latest(info)) => {
+                                let active_ver = match binary_status {
+                                    Some(LspBinaryStatus::Probed(p)) => {
+                                        p.active_version(lsp.binary_source)
+                                    }
+                                    _ => None,
+                                };
+                                let has_update = active_ver
+                                    .is_some_and(|v| is_newer_version(v, &info.version));
+                                ui.horizontal_wrapped(|ui| {
+                                    if has_update {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "⬆ {} available (via {})",
+                                                compact_version_display(&info.version),
+                                                info.source
+                                            ))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(t.accent_amber),
+                                        );
+                                        if !is_installing_lsp
+                                            && let Some(plan) = best_sandbox_plan
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(format!(
+                                                            "⬆ Update Sandbox ({})",
+                                                            plan.badge
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(t.text_on_accent),
+                                                    )
+                                                    .fill(t.accent_blue),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Atomically install latest {} into yare sandbox without touching system files.\n\n{}",
+                                                    info.version, plan.command
+                                                ))
+                                                .clicked()
+                                        {
+                                            *action = Some(
+                                                ExtensionDetailAction::InstallLspServer {
+                                                    plugin_id: plugin.manifest.id.clone(),
+                                                    plugin_name: plugin.manifest.name.clone(),
+                                                    command: plan.command.clone(),
+                                                    interactive: plan.interactive,
+                                                },
+                                            );
+                                        }
+                                    } else if active_ver.is_some() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "✓ Up to date ({} via {})",
+                                                compact_version_display(&info.version),
+                                                info.source
+                                            ))
+                                            .size(11.5)
+                                            .color(t.accent_green),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} (via {})",
+                                                compact_version_display(&info.version),
+                                                info.source
+                                            ))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(t.accent_cyan),
+                                        );
+                                    }
+                                });
+                            }
+                            Some(LspUpstreamStatus::Unavailable) => {
+                                ui.label(
+                                    RichText::new(
+                                        "Unavailable (no upstream registry or offline)",
+                                    )
+                                    .size(11.5)
+                                    .color(t.text_muted),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("Not checked yet — click `Check Updates`")
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                );
+                            }
+                        }
+                        ui.end_row();
+
+                        // Row 4: Binary Source Preference (instant-apply)
+                        ui.label(
+                            RichText::new("Binary Source:")
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
+                        let prev_source = state.lsp_binary_source;
+                        egui::ComboBox::from_id_salt(("yare_lsp_source_combo", &plugin.manifest.id))
+                            .width(230.0)
+                            .selected_text(state.lsp_binary_source.label())
+                            .show_ui(ui, |ui| {
+                                for candidate in [
+                                    LspBinarySource::Auto,
+                                    LspBinarySource::System,
+                                    LspBinarySource::Sandbox,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut state.lsp_binary_source,
+                                        candidate,
+                                        candidate.label(),
+                                    );
+                                }
+                            });
+                        if state.lsp_binary_source != prev_source {
+                            let mut updated = lsp.clone();
+                            updated.binary_source = state.lsp_binary_source;
+                            *action = Some(ExtensionDetailAction::SaveLspConfig {
+                                ext_root: plugin.root_dir.clone(),
+                                plugin_id: plugin.manifest.id.clone(),
+                                lsp: Some(Box::new(updated)),
+                            });
+                        }
+                        ui.end_row();
+
+                        // Row 5: Per-plugin Startup Auto-Check Toggle (instant-apply)
+                        ui.label(
+                            RichText::new("Startup Update Check:")
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
+                        ui.vertical(|ui| {
+                            let prev_auto = state.lsp_auto_check_updates;
+                            ui.checkbox(
+                                &mut state.lsp_auto_check_updates,
+                                "Check for LSP updates when yare starts",
+                            );
+                            if state.lsp_auto_check_updates != prev_auto {
+                                let mut updated = lsp.clone();
+                                updated.auto_check_updates = state.lsp_auto_check_updates;
+                                *action = Some(ExtensionDetailAction::SaveLspConfig {
+                                    ext_root: plugin.root_dir.clone(),
+                                    plugin_id: plugin.manifest.id.clone(),
+                                    lsp: Some(Box::new(updated)),
+                                });
+                            }
+                            if !global_auto_check {
+                                ui.label(
+                                    RichText::new(
+                                        "Note: Global startup update checks are currently disabled in Editor Settings.",
+                                    )
+                                    .size(10.5)
+                                    .color(t.accent_amber),
+                                );
+                            }
                         });
+                        ui.end_row();
+
+                        // Row 6: Optional Version Pin (e.g. for older remote toolchains)
+                        ui.label(
+                            RichText::new("Version Pin (optional):")
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
+                        ui.horizontal(|ui| {
+                            let pin_edit = ui.add(
+                                egui::TextEdit::singleline(&mut state.lsp_target_version)
+                                    .desired_width(190.0)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text("latest (or e.g. v0.16.2)"),
+                            );
+                            let saved_pin = lsp.target_version.as_deref().unwrap_or("");
+                            let cur_pin = state.lsp_target_version.trim();
+                            if (pin_edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                || (cur_pin != saved_pin && ui.small_button("Save Pin").clicked())
+                            {
+                                let mut updated = lsp.clone();
+                                updated.target_version = if cur_pin.is_empty() {
+                                    None
+                                } else {
+                                    Some(cur_pin.to_string())
+                                };
+                                *action = Some(ExtensionDetailAction::SaveLspConfig {
+                                    ext_root: plugin.root_dir.clone(),
+                                    plugin_id: plugin.manifest.id.clone(),
+                                    lsp: Some(Box::new(updated)),
+                                });
+                            }
+                        });
+                        ui.end_row();
+                    });
+            });
+
+        ui.add_space(14.0);
+
+        // 3. Environment-Aware Multi-Strategy Installer (Sandbox First, System Collapsed)
+        if !lsp.install.is_empty() {
+            let sandbox_plans: Vec<&ResolvedInstallPlan> = plans
+                .iter()
+                .filter(|p| p.scope == InstallScope::Sandbox)
+                .collect();
+            let system_plans: Vec<&ResolvedInstallPlan> = plans
+                .iter()
+                .filter(|p| p.scope == InstallScope::System)
+                .collect();
+
+            if let Some(hint) = lsp.install_hint.as_deref().filter(|s| !s.trim().is_empty()) {
+                ui.label(RichText::new(hint).size(11.5).color(t.text_secondary));
+                ui.add_space(6.0);
+            }
+
+            if !sandbox_plans.is_empty() {
+                section_heading(
+                    ui,
+                    &format!(
+                        "Isolated Sandbox Installers ({}) — Zero Pollution",
+                        sandbox_plans.len()
+                    ),
+                );
+                for plan in &sandbox_plans {
+                    render_install_plan_card(
+                        ui,
+                        plugin,
+                        plan,
+                        remote_label.is_some(),
+                        is_installing_lsp,
+                        action,
+                    );
+                    ui.add_space(5.0);
+                }
+                ui.add_space(8.0);
+            }
+
+            if !system_plans.is_empty() {
+                let any_sandbox_available = sandbox_plans.iter().any(|p| p.available);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "System / Global Package Managers ({}) — Modifies System",
+                        system_plans.len()
+                    ))
+                    .size(12.5)
+                    .color(t.text_secondary),
+                )
+                .id_salt(("yare_sys_installers", &plugin.manifest.id))
+                .default_open(!any_sandbox_available)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "⚠ These commands install into your system or user-global PATH rather than yare's isolated sandbox.",
+                        )
+                        .size(11.0)
+                        .color(t.accent_amber),
+                    );
+                    ui.add_space(4.0);
+                    for plan in &system_plans {
+                        render_install_plan_card(
+                            ui,
+                            plugin,
+                            plan,
+                            remote_label.is_some(),
+                            is_installing_lsp,
+                            action,
+                        );
+                        ui.add_space(5.0);
                     }
                 });
-            ui.add_space(5.0);
+                ui.add_space(10.0);
+            }
         }
-        ui.add_space(10.0);
     }
 
     section_heading(ui, "Language Server Binding (saved to yare-lsp.toml)");
@@ -1276,12 +1688,24 @@ fn show_lsp_remote_tab(
                             arch: Vec::new(),
                             requires: Vec::new(),
                             interactive: false,
+                            scope: InstallScope::System,
                         },
                     );
                 }
+                let target_version = {
+                    let pin = state.lsp_target_version.trim();
+                    if pin.is_empty() {
+                        None
+                    } else {
+                        Some(pin.to_string())
+                    }
+                };
                 Some(PluginLspConfig {
                     command: cmd,
                     args,
+                    version_args: existing
+                        .map(|l| l.version_args.clone())
+                        .unwrap_or_default(),
                     languages,
                     fallback_commands: existing
                         .map(|l| l.fallback_commands.clone())
@@ -1293,6 +1717,9 @@ fn show_lsp_remote_tab(
                     settings: existing.and_then(|l| l.settings.clone()),
                     trigger_characters: triggers,
                     root_markers: existing.map(|l| l.root_markers.clone()).unwrap_or_default(),
+                    binary_source: state.lsp_binary_source,
+                    target_version,
+                    auto_check_updates: state.lsp_auto_check_updates,
                     install,
                     install_hint: existing.and_then(|l| l.install_hint.clone()),
                 })
@@ -1351,6 +1778,154 @@ fn show_lsp_remote_tab(
                 .color(t.text_secondary),
         );
     }
+}
+
+fn render_install_plan_card(
+    ui: &mut egui::Ui,
+    plugin: &InstalledPlugin,
+    plan: &ResolvedInstallPlan,
+    is_remote: bool,
+    is_installing_lsp: bool,
+    action: &mut Option<ExtensionDetailAction>,
+) {
+    let t = theme::current();
+    egui::Frame::new()
+        .fill(if plan.recommended {
+            t.bg_elevated
+        } else {
+            t.bg_chrome
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if plan.recommended {
+                t.accent_blue
+            } else {
+                t.border_subtle
+            },
+        ))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                pill_badge(
+                    ui,
+                    &plan.badge,
+                    if plan.available {
+                        if plan.scope == InstallScope::Sandbox {
+                            t.accent_green
+                        } else {
+                            t.accent_cyan
+                        }
+                    } else {
+                        t.text_muted
+                    },
+                    t.bg_editor,
+                );
+                if plan.scope == InstallScope::System {
+                    pill_badge(ui, "System-wide", t.accent_amber, t.bg_editor);
+                }
+                if plan.recommended {
+                    pill_badge(ui, "Recommended", t.accent_green, t.bg_editor);
+                }
+                if plan.interactive {
+                    pill_badge(ui, "Interactive", t.accent_amber, t.bg_editor);
+                }
+                ui.label(
+                    RichText::new(&plan.label)
+                        .size(12.0)
+                        .strong()
+                        .color(if plan.available {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        }),
+                );
+            });
+
+            if let Some(reason) = &plan.reason {
+                ui.label(
+                    RichText::new(format!("Unavailable: {reason}"))
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+            } else {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(&plan.command)
+                        .monospace()
+                        .size(10.5)
+                        .color(t.text_secondary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if is_installing_lsp {
+                        ui.label(
+                            RichText::new("Installing...")
+                                .size(11.5)
+                                .color(t.accent_amber),
+                        );
+                    } else {
+                        let primary_lbl = if plan.interactive {
+                            "Run in Terminal"
+                        } else if plan.scope == InstallScope::Sandbox {
+                            if is_remote {
+                                "Install in Remote Sandbox"
+                            } else {
+                                "Install in Sandbox"
+                            }
+                        } else if is_remote {
+                            "Install on Remote (System)"
+                        } else {
+                            "Install Locally (System)"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(primary_lbl).size(11.5).color(
+                                    if plan.recommended {
+                                        t.text_on_accent
+                                    } else {
+                                        t.text_primary
+                                    },
+                                ))
+                                .fill(if plan.recommended {
+                                    t.accent_blue
+                                } else {
+                                    t.bg_elevated
+                                }),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(ExtensionDetailAction::InstallLspServer {
+                                plugin_id: plugin.manifest.id.clone(),
+                                plugin_name: plugin.manifest.name.clone(),
+                                command: plan.command.clone(),
+                                interactive: plan.interactive,
+                            });
+                        }
+                        if !plan.interactive
+                            && is_remote
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Run in Terminal")
+                                            .size(11.0)
+                                            .color(t.text_secondary),
+                                    )
+                                    .fill(t.bg_elevated),
+                                )
+                                .clicked()
+                        {
+                            *action = Some(ExtensionDetailAction::InstallLspServer {
+                                plugin_id: plugin.manifest.id.clone(),
+                                plugin_name: plugin.manifest.name.clone(),
+                                command: plan.command.clone(),
+                                interactive: true,
+                            });
+                        }
+                    }
+                });
+            }
+        });
 }
 
 fn show_metadata_sidebar(

@@ -54,15 +54,17 @@ description = "Build all packages in the Go module"
 [lsp]
 command = "gopls"
 args = []
+version_args = ["version"]
 languages = ["go"]
 trigger_characters = ["."]
 root_markers = ["go.work", "go.mod", ".git"]
-install_hint = "Installs via `go install` (cross-platform), Homebrew, or Pacman."
+install_hint = "Reuses system gopls if already installed; or installs latest (or pinned) gopls into yare's isolated per-plugin sandbox via GOBIN without polluting ~/go/bin."
 
 [[lsp.install]]
-kind = "package"
-manager = "go"
-package = "golang.org/x/tools/gopls@latest"
+kind = "go_sandbox"
+module = "golang.org/x/tools/gopls"
+binary = "gopls"
+label = "Install latest gopls into yare sandbox (zero ~/go/bin pollution)"
 
 [[lsp.install]]
 kind = "package"

@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 
 use egui::{CornerRadius, Pos2, RichText, ScrollArea, Stroke, Vec2};
 use yare_plugin::{
-    GrammarEngine, OpenVsxExtension, PluginFormat, PluginLanguage, PluginLspConfig, PluginManifest,
-    PluginRegistry, PluginSource, TargetEnvironment,
+    GrammarEngine, InstallScope, OpenVsxExtension, PluginFormat, PluginLanguage, PluginLspConfig,
+    PluginManifest, PluginRegistry, PluginSource, ResolvedBinarySource, TargetEnvironment,
+    is_newer_version,
 };
 
-use crate::state::{PluginFormState, PluginsPanelTab};
+use crate::state::{LspBinaryStatus, LspUpstreamStatus, PluginFormState, PluginsPanelTab};
 use crate::ui::theme;
 
 #[derive(Debug, Clone)]
@@ -69,6 +70,8 @@ pub fn show_plugins_panel(
     ui: &mut egui::Ui,
     registry: &PluginRegistry,
     runtime_status: &HashMap<String, PluginRuntimeStatus>,
+    binary_status: &HashMap<String, LspBinaryStatus>,
+    upstream_status: &HashMap<String, LspUpstreamStatus>,
     active_theme_id: Option<&str>,
     plugins_dir: Option<&Path>,
     remote_connected: bool,
@@ -244,6 +247,8 @@ pub fn show_plugins_panel(
                 ui,
                 registry,
                 runtime_status,
+                binary_status,
+                upstream_status,
                 active_theme_id,
                 remote_connected,
                 target_env,
@@ -265,6 +270,8 @@ fn show_installed_tab(
     ui: &mut egui::Ui,
     registry: &PluginRegistry,
     runtime_status: &HashMap<String, PluginRuntimeStatus>,
+    binary_status: &HashMap<String, LspBinaryStatus>,
+    upstream_status: &HashMap<String, LspUpstreamStatus>,
     active_theme_id: Option<&str>,
     remote_connected: bool,
     target_env: &TargetEnvironment,
@@ -422,6 +429,8 @@ fn show_installed_tab(
                         ui,
                         plugin,
                         runtime_status.get(&plugin.manifest.id),
+                        binary_status.get(&plugin.manifest.id),
+                        upstream_status.get(&plugin.manifest.id),
                         active_theme_id,
                         remote_connected,
                         target_env,
@@ -851,6 +860,8 @@ fn show_installed_plugin_card(
     ui: &mut egui::Ui,
     plugin: &yare_plugin::InstalledPlugin,
     status: Option<&PluginRuntimeStatus>,
+    binary_status: Option<&LspBinaryStatus>,
+    upstream_status: Option<&LspUpstreamStatus>,
     active_theme_id: Option<&str>,
     remote_connected: bool,
     target_env: &TargetEnvironment,
@@ -1245,6 +1256,30 @@ fn show_installed_plugin_card(
                 if let Some(lsp) = &plugin.manifest.lsp
                     && !lsp.install.is_empty()
                 {
+                    let active_probe = match binary_status {
+                        Some(LspBinaryStatus::Probed(p)) => Some(p),
+                        _ => None,
+                    };
+                    let active_src = active_probe.and_then(|p| p.active_source(lsp.binary_source));
+                    let active_ver = active_probe.and_then(|p| p.active_version(lsp.binary_source));
+                    let update_ver = match (active_ver, upstream_status) {
+                        (Some(inst), Some(LspUpstreamStatus::Latest(up)))
+                            if is_newer_version(inst, &up.version) =>
+                        {
+                            Some(up.version.as_str())
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(src) = active_src {
+                        let color = if src == ResolvedBinarySource::Sandbox {
+                            t.accent_green
+                        } else {
+                            t.text_muted
+                        };
+                        ui.label(RichText::new(src.label()).size(9.5).color(color));
+                    }
+
                     if is_installing_lsp {
                         ui.label(
                             RichText::new("Installing...")
@@ -1252,16 +1287,25 @@ fn show_installed_plugin_card(
                                 .color(t.accent_amber),
                         );
                     } else {
-                        let plans = lsp.resolve_install_plans(target_env);
+                        let plans = lsp.resolve_install_plans(&plugin.manifest.id, target_env);
                         if let Some(plan) = plans.iter().find(|p| p.recommended || p.available) {
                             let scope_prefix = if remote_connected { "Remote: " } else { "" };
-                            let btn_label = format!("Install ({})", plan.badge);
-                            let fill = if is_failed {
+                            let btn_label = if let Some(new_v) = update_ver {
+                                format!("⬆ Update ({new_v})")
+                            } else if active_src.is_some() && plan.scope == InstallScope::Sandbox {
+                                "Sandbox Latest".to_string()
+                            } else {
+                                format!("Install ({})", plan.badge)
+                            };
+                            let highlight = is_failed || update_ver.is_some();
+                            let fill = if update_ver.is_some() {
+                                t.accent_green
+                            } else if is_failed {
                                 t.accent_blue
                             } else {
                                 t.bg_chrome
                             };
-                            let txt_color = if is_failed {
+                            let txt_color = if highlight {
                                 t.text_on_accent
                             } else {
                                 t.accent_cyan
@@ -1343,6 +1387,9 @@ fn show_installed_plugin_card(
                                     .split_whitespace()
                                     .map(String::from)
                                     .collect(),
+                                version_args: existing
+                                    .map(|l| l.version_args.clone())
+                                    .unwrap_or_default(),
                                 languages: existing
                                     .map(|l| l.languages.clone())
                                     .filter(|l| !l.is_empty())
@@ -1366,6 +1413,13 @@ fn show_installed_plugin_card(
                                 root_markers: existing
                                     .map(|l| l.root_markers.clone())
                                     .unwrap_or_default(),
+                                binary_source: existing
+                                    .map(|l| l.binary_source)
+                                    .unwrap_or_default(),
+                                target_version: existing.and_then(|l| l.target_version.clone()),
+                                auto_check_updates: existing
+                                    .map(|l| l.auto_check_updates)
+                                    .unwrap_or(true),
                                 install: existing.map(|l| l.install.clone()).unwrap_or_default(),
                                 install_hint: existing.and_then(|l| l.install_hint.clone()),
                             })
@@ -1482,6 +1536,8 @@ mod tests {
 
         let target_env = TargetEnvironment::local_current();
         let installing_lsp = HashSet::new();
+        let binary_status = HashMap::new();
+        let upstream_status = HashMap::new();
         let mut last_w = 0.0f32;
         for i in 0..15 {
             let mut out = ctx.run_ui(
@@ -1501,6 +1557,8 @@ mod tests {
                                 ui,
                                 &registry,
                                 &status,
+                                &binary_status,
+                                &upstream_status,
                                 None,
                                 Some(Path::new("/home/dev/.config/yare/plugins")),
                                 true,
