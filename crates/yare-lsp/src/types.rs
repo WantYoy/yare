@@ -89,6 +89,28 @@ pub enum LspFileChangeType {
     Deleted = 3,
 }
 
+/// LSP `WorkspaceFolder` entry passed in `initialize.workspaceFolders` and
+/// `workspace/didChangeWorkspaceFolders`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LspWorkspaceFolder {
+    pub uri: String,
+    pub name: String,
+}
+
+impl LspWorkspaceFolder {
+    pub fn from_path(path: &str, is_remote: bool) -> Self {
+        let uri = path_to_uri(path, is_remote);
+        let name = path
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_string();
+        Self { uri, name }
+    }
+}
+
 /// Stage of an LSP `$/progress` work-done notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LspProgressKind {

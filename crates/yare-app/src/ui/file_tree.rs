@@ -10,6 +10,9 @@ use crate::ui::theme;
 pub enum FileTreeAction {
     SwitchMode(ExplorerMode),
     OpenLocalFolderDialog,
+    AddWorkspaceFolderDialog,
+    SelectWorkspaceFolder(String),
+    RemoveWorkspaceFolder(String),
     OpenLocalFileDialog,
     NewUntitledFile,
     OpenConnectModal,
@@ -32,6 +35,7 @@ pub fn show_file_tree(
     remote_connected: bool,
     remote_label: Option<&str>,
     has_local_root: bool,
+    workspace_folders: &[String],
 ) -> Option<FileTreeAction> {
     let mut action = None;
 
@@ -61,7 +65,13 @@ pub fn show_file_tree(
                 }
             }
             if mode == ExplorerMode::Local
-                && small_icon_btn(ui, "Folder", "Open Local Folder (Ctrl+Shift+O)")
+                && has_workspace
+                && small_icon_btn(ui, "+W", "Add Folder to Workspace")
+            {
+                action = Some(FileTreeAction::AddWorkspaceFolderDialog);
+            }
+            if mode == ExplorerMode::Local
+                && small_icon_btn(ui, "Folder", "Open Folder as Workspace (Ctrl+Shift+O)")
             {
                 action = Some(FileTreeAction::OpenLocalFolderDialog);
             }
@@ -265,6 +275,62 @@ pub fn show_file_tree(
     );
 
     let path_row_w = ui.available_width().max(60.0);
+    if workspace_folders.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+            for folder in workspace_folders {
+                let is_active = folder == &state.root_dir;
+                let name = Path::new(folder)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(folder.as_str());
+                let chip_bg = if is_active {
+                    theme::bg_list_active()
+                } else {
+                    theme::bg_elevated()
+                };
+                egui::Frame::new()
+                    .fill(chip_bg)
+                    .stroke(Stroke::new(1.0, theme::border_subtle()))
+                    .corner_radius(3.0)
+                    .inner_margin(egui::Margin::symmetric(5, 1))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(name).size(10.5).color(if is_active {
+                                        theme::text_bright()
+                                    } else {
+                                        theme::text_secondary()
+                                    }),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(folder)
+                            .clicked()
+                            && !is_active
+                        {
+                            action = Some(FileTreeAction::SelectWorkspaceFolder(folder.clone()));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×").size(10.0).color(theme::text_muted()),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(format!("Remove `{name}` from workspace"))
+                            .clicked()
+                        {
+                            action = Some(FileTreeAction::RemoveWorkspaceFolder(folder.clone()));
+                        }
+                    });
+            }
+        });
+        ui.add_space(3.0);
+    }
     ui.allocate_ui_with_layout(
         Vec2::new(path_row_w, 22.0),
         egui::Layout::right_to_left(egui::Align::Center),
@@ -696,7 +762,7 @@ mod tests {
                 egui::Panel::left("test_explorer_panel")
                     .exact_size(240.0)
                     .show(ui, |ui| {
-                        show_file_tree(ui, tree, ExplorerMode::Local, false, None, true);
+                        show_file_tree(ui, tree, ExplorerMode::Local, false, None, true, &[]);
                     });
                 egui::CentralPanel::default().show(ui, |_| {});
             });
@@ -807,6 +873,7 @@ mod tests {
                             true,
                             Some("⚡ P2P: my-very-long-cloud-pc-name"),
                             true,
+                            &[],
                         );
                     });
                 panel_w = resp.response.rect.width();

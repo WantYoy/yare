@@ -53,7 +53,7 @@ pub enum PluginsPanelAction {
     SaveExtensionLsp {
         ext_root: PathBuf,
         plugin_id: String,
-        lsp: Option<PluginLspConfig>,
+        lsp: Option<Box<PluginLspConfig>>,
     },
     SearchOpenVsx {
         query: String,
@@ -816,6 +816,7 @@ fn show_custom_plugin_form(
                                 fallback_commands: Vec::new(),
                                 initialization_options: None,
                                 trigger_characters: Vec::new(),
+                                root_markers: Vec::new(),
                                 install_command: None,
                                 install_hint: None,
                             }),
@@ -1321,6 +1322,12 @@ fn show_installed_plugin_card(
                                     .split_whitespace()
                                     .map(String::from)
                                     .collect(),
+                                root_markers: plugin
+                                    .manifest
+                                    .lsp
+                                    .as_ref()
+                                    .map(|l| l.root_markers.clone())
+                                    .unwrap_or_default(),
                                 install_command: None,
                                 install_hint: None,
                             })
@@ -1329,7 +1336,7 @@ fn show_installed_plugin_card(
                         *action = Some(PluginsPanelAction::SaveExtensionLsp {
                             ext_root: plugin.root_dir.clone(),
                             plugin_id: plugin.manifest.id.clone(),
-                            lsp: lsp_cfg,
+                            lsp: lsp_cfg.map(Box::new),
                         });
                     }
                     if plugin.manifest.lsp.is_some()

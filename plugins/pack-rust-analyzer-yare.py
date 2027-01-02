@@ -53,6 +53,7 @@ args = []
 languages = ["rust"]
 fallback_commands = ["rustup run stable rust-analyzer"]
 trigger_characters = [".", ":"]
+root_markers = ["Cargo.lock", "Cargo.toml", ".git"]
 install_command = "rustup component add rust-analyzer"
 install_hint = "Run on your remote cloud host (or locally) to install rust-analyzer via rustup."
 

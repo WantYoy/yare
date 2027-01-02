@@ -16,8 +16,8 @@ use crate::types::{
     LspDocumentHighlight, LspDocumentLink, LspDocumentSymbol, LspEvent, LspFileChangeType,
     LspFoldingRange, LspHover, LspInlayHint, LspLocation, LspPrepareRename, LspRange,
     LspRefreshKind, LspSemanticToken, LspSemanticTokensDeltaResponse, LspSemanticTokensLegend,
-    LspSignatureHelp, LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
-    decode_semantic_tokens_u32, extract_markup_text, parse_call_hierarchy_item, parse_code_action,
+    LspSignatureHelp, LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, LspWorkspaceFolder,
+    LspWorkspaceSymbol, decode_semantic_tokens_u32, extract_markup_text, parse_call_hierarchy_item, parse_code_action,
     parse_code_lens, parse_color_info, parse_completion_item, parse_diagnostic,
     parse_document_diagnostic_report, parse_document_highlight, parse_document_link,
     parse_document_symbols, parse_folding_range, parse_incoming_call, parse_inlay_hint,
@@ -64,6 +64,7 @@ pub struct LspClient {
     supports_document_color: bool,
     supports_selection_range: bool,
     supports_call_hierarchy: bool,
+    supports_workspace_folders_change: bool,
     on_type_formatting_triggers: Vec<String>,
     diagnostic_identifier: Option<String>,
     semantic_tokens_legend: Option<LspSemanticTokensLegend>,
@@ -78,6 +79,7 @@ impl LspClient {
     pub async fn start(
         mut transport: LspTransport,
         root_uri: &str,
+        workspace_folders: Vec<LspWorkspaceFolder>,
         server_name: String,
         initialization_options: Option<Value>,
         extra_trigger_chars: Vec<String>,
@@ -193,6 +195,7 @@ impl LspClient {
             supports_document_color: false,
             supports_selection_range: false,
             supports_call_hierarchy: false,
+            supports_workspace_folders_change: false,
             on_type_formatting_triggers: Vec::new(),
             diagnostic_identifier: None,
             semantic_tokens_legend: None,
@@ -326,6 +329,17 @@ impl LspClient {
                 "relativePatternSupport": true
             }
         });
+        let init_folders: Vec<Value> = if workspace_folders.is_empty() {
+            vec![json!({
+                "uri": root_uri,
+                "name": root_uri.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("workspace"),
+            })]
+        } else {
+            workspace_folders
+                .into_iter()
+                .map(|f| json!({ "uri": f.uri, "name": f.name }))
+                .collect()
+        };
         let mut init_params = json!({
             "processId": std::process::id(),
             "clientInfo": {
@@ -333,10 +347,7 @@ impl LspClient {
                 "version": env!("CARGO_PKG_VERSION"),
             },
             "rootUri": root_uri,
-            "workspaceFolders": [{
-                "uri": root_uri,
-                "name": root_uri.rsplit('/').next().unwrap_or("workspace"),
-            }],
+            "workspaceFolders": init_folders,
             "capabilities": {
                 "general": {
                     "positionEncodings": ["utf-16"]
@@ -502,6 +513,13 @@ impl LspClient {
             client.supports_document_color = cap_enabled("colorProvider");
             client.supports_selection_range = cap_enabled("selectionRangeProvider");
             client.supports_call_hierarchy = cap_enabled("callHierarchyProvider");
+            if let Some(wf_cap) = caps.get("workspace").and_then(|w| w.get("workspaceFolders"))
+                && wf_cap.get("supported").and_then(Value::as_bool) != Some(false)
+                && let Some(change_notif) = wf_cap.get("changeNotifications")
+            {
+                client.supports_workspace_folders_change = change_notif.as_bool() == Some(true)
+                    || change_notif.as_str().is_some_and(|s| !s.is_empty());
+            }
             if let Some(otf) = caps.get("documentOnTypeFormattingProvider")
                 && !otf.is_null()
             {
@@ -718,6 +736,10 @@ impl LspClient {
         self.supports_call_hierarchy
     }
 
+    pub fn supports_workspace_folders_change(&self) -> bool {
+        self.supports_workspace_folders_change
+    }
+
     pub fn on_type_formatting_triggers(&self) -> &[String] {
         &self.on_type_formatting_triggers
     }
@@ -781,6 +803,32 @@ impl LspClient {
                     "version": version,
                 },
                 "contentChanges": encoded,
+            }),
+        )
+    }
+
+    /// Notifies the language server when workspace folders are dynamically added or removed
+    /// (`workspace/didChangeWorkspaceFolders`).
+    pub fn did_change_workspace_folders(
+        &self,
+        added: &[LspWorkspaceFolder],
+        removed: &[LspWorkspaceFolder],
+    ) -> Result<()> {
+        if added.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        let encode = |list: &[LspWorkspaceFolder]| -> Vec<Value> {
+            list.iter()
+                .map(|f| json!({ "uri": f.uri, "name": f.name }))
+                .collect()
+        };
+        self.notify(
+            "workspace/didChangeWorkspaceFolders",
+            json!({
+                "event": {
+                    "added": encode(added),
+                    "removed": encode(removed),
+                }
             }),
         )
     }

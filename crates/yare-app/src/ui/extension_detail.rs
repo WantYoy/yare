@@ -26,7 +26,7 @@ pub enum ExtensionDetailAction {
     SaveLspConfig {
         ext_root: PathBuf,
         plugin_id: String,
-        lsp: Option<PluginLspConfig>,
+        lsp: Option<Box<PluginLspConfig>>,
     },
     RestartLsp(String),
     RunInstallServer {
@@ -1009,17 +1009,36 @@ fn show_lsp_remote_tab(
                     command: cmd,
                     args,
                     languages,
-                    fallback_commands: Vec::new(),
-                    initialization_options: None,
+                    fallback_commands: plugin
+                        .manifest
+                        .lsp
+                        .as_ref()
+                        .map(|l| l.fallback_commands.clone())
+                        .unwrap_or_default(),
+                    initialization_options: plugin
+                        .manifest
+                        .lsp
+                        .as_ref()
+                        .and_then(|l| l.initialization_options.clone()),
                     trigger_characters: triggers,
+                    root_markers: plugin
+                        .manifest
+                        .lsp
+                        .as_ref()
+                        .map(|l| l.root_markers.clone())
+                        .unwrap_or_default(),
                     install_command,
-                    install_hint: None,
+                    install_hint: plugin
+                        .manifest
+                        .lsp
+                        .as_ref()
+                        .and_then(|l| l.install_hint.clone()),
                 })
             };
             *action = Some(ExtensionDetailAction::SaveLspConfig {
                 ext_root: plugin.root_dir.clone(),
                 plugin_id: plugin.manifest.id.clone(),
-                lsp: lsp_cfg,
+                lsp: lsp_cfg.map(Box::new),
             });
         }
 

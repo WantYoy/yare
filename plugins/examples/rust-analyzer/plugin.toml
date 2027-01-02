@@ -12,6 +12,7 @@ extensions = ["rs"]
 command = "rust-analyzer"
 args = []
 trigger_characters = [".", ":"]
+root_markers = ["Cargo.lock", "Cargo.toml", ".git"]
 install_command = "rustup component add rust-analyzer"
 install_hint = "Requires rustup (`rustup component add rust-analyzer`)."
 

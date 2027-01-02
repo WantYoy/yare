@@ -226,6 +226,94 @@ pub struct CallHierarchyState {
     pub loading: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceState {
+    /// Ordered workspace root folders (`folders[0]` is the primary root).
+    pub folders: Vec<String>,
+}
+
+impl WorkspaceState {
+    pub fn primary_root(&self) -> Option<&str> {
+        self.folders.first().map(String::as_str)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+    }
+
+    pub fn set_single_root(&mut self, root: String) {
+        self.folders.clear();
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            self.folders.push(trimmed.to_string());
+        }
+    }
+
+    pub fn add_folder(&mut self, root: String) -> bool {
+        let trimmed = root.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.folders.iter().any(|f| f == trimmed) {
+            return false;
+        }
+        self.folders.push(trimmed.to_string());
+        true
+    }
+
+    pub fn remove_folder(&mut self, root: &str) -> bool {
+        let before = self.folders.len();
+        self.folders.retain(|f| f != root);
+        self.folders.len() != before
+    }
+
+    pub fn close(&mut self) {
+        self.folders.clear();
+    }
+
+    /// Returns the deepest workspace folder containing `path` (if any).
+    pub fn matching_root_for(&self, path: &str, is_remote: bool) -> Option<&str> {
+        self.folders
+            .iter()
+            .filter(|root| path_is_within_root(path, root, is_remote))
+            .max_by_key(|root| root.len())
+            .map(String::as_str)
+    }
+
+    pub fn contains_path(&self, path: &str, is_remote: bool) -> bool {
+        self.matching_root_for(path, is_remote).is_some()
+    }
+}
+
+/// Checks whether `path` equals or is nested inside `root` without matching sibling prefixes
+/// (e.g. `/proj-extra/a.rs` is NOT inside `/proj`).
+pub fn path_is_within_root(path: &str, root: &str, is_remote: bool) -> bool {
+    let norm = |s: &str| {
+        let mut out = if is_remote {
+            s.to_string()
+        } else {
+            s.replace('\\', "/")
+        };
+        while out.len() > 1 && out.ends_with('/') {
+            out.pop();
+        }
+        if !is_remote && cfg!(windows) {
+            out.to_ascii_lowercase()
+        } else {
+            out
+        }
+    };
+    let p = norm(path);
+    let r = norm(root);
+    if r.is_empty() {
+        return false;
+    }
+    if r == "/" {
+        return p.starts_with('/');
+    }
+    p == r || p.strip_prefix(&r).is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LspScope {
     Local,
@@ -238,10 +326,12 @@ pub type LspKey = (LspScope, String);
 pub enum LspServerSlot {
     Starting {
         plugin_name: String,
+        workspace_roots: Vec<String>,
     },
     Ready {
         client: Arc<LspClient>,
         server_name: String,
+        workspace_roots: Vec<String>,
     },
     Failed(String),
 }
@@ -294,6 +384,7 @@ pub struct PendingGoto {
 pub enum DialogKind {
     OpenFile,
     OpenFolder,
+    AddWorkspaceFolder,
     SaveAs { tab_index: usize },
     ImportExtension,
 }
@@ -368,6 +459,13 @@ pub enum AppEvent {
         key: LspKey,
         client: Arc<LspClient>,
         server_name: String,
+        workspace_roots: Vec<String>,
+    },
+    RemoteProjectRootResolved {
+        tab_path: String,
+        plugin_id: String,
+        root_dir: String,
+        open_as_workspace: bool,
     },
     LspServerFailed {
         key: LspKey,

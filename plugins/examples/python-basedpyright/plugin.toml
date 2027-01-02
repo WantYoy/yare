@@ -13,5 +13,6 @@ command = "basedpyright-langserver"
 args = ["--stdio"]
 fallback_commands = ["pyright-langserver --stdio", "pylsp"]
 trigger_characters = ["."]
+root_markers = ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt", ".git"]
 install_command = "if command -v uv >/dev/null 2>&1; then uv tool install basedpyright; elif command -v pipx >/dev/null 2>&1; then pipx install basedpyright; else pip3 install --user basedpyright; fi"
 install_hint = "Install via `uv tool install basedpyright`, `pipx install basedpyright`, or `pip install basedpyright`."

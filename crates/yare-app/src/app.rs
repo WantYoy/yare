@@ -17,18 +17,18 @@ use yare_lsp::{
     LspContentChange, LspDiagnostic, LspDocumentDiagnosticReport, LspDocumentHighlightKind,
     LspEvent, LspFileChangeType, LspFoldingRange, LspPosition, LspProgressKind, LspRange,
     LspRefreshKind, LspSemanticToken, LspSemanticTokensDeltaResponse, LspSeverity,
-    LspTextDocumentSyncKind, LspTextEdit, LspTransport, LspWorkspaceEdit,
+    LspTextDocumentSyncKind, LspTextEdit, LspTransport, LspWorkspaceEdit, LspWorkspaceFolder,
     apply_semantic_tokens_edits, apply_text_edits_to_string, path_to_uri, uri_to_path,
 };
 use yare_plugin::{
     FoldDisplayRule, GrammarEngine, LoadedSnippet, OpenVsxExtension, PluginRegistry,
-    ResolvedLspPlugin, download_vsix, fetch_openvsx_details, install_extension_file,
-    install_vsix_bytes, remove_plugin_at, save_extension_lsp_config, save_plugin_manifest,
-    search_openvsx,
+    ResolvedLspPlugin, download_vsix, fetch_openvsx_details, find_local_workspace_root,
+    install_extension_file, install_vsix_bytes, remove_plugin_at, save_extension_lsp_config,
+    save_plugin_manifest, search_openvsx,
 };
 use yare_remote::{
     ConnectCredentials, ConnectionInfo, EntryKind, HostKeyVerifier, HostProfile, MachineInfo,
-    PtyEvent, RelayBackend, RemoteBackend, RemoteEntry, SshBackend, YareConfig,
+    PtyEvent, RelayBackend, RemoteBackend, RemoteEntry, SshBackend, YareConfig, join_remote_path,
     list_online_machines, load_config, load_ssh_config_hosts, parent_remote_path,
     remote_file_name, save_config,
 };
@@ -46,7 +46,7 @@ use crate::state::{
     HoverPopupState, LspKey, LspProgressEntry, LspScope, LspServerSlot, MAX_DIRECT_OPEN_BYTES,
     PathPromptState, PendingGoto, PluginFormState, QuickRunState, ReferenceEntry, RenameModalState,
     SidebarView, SignatureHelpPopupState, SymbolOutlineState, TabSource, TerminalTab, ToastMessage,
-    UnsavedClosePrompt, WorkspaceSymbolState,
+    UnsavedClosePrompt, WorkspaceState, WorkspaceSymbolState, path_is_within_root,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
@@ -82,6 +82,8 @@ pub struct YareApp {
     syntax: SyntaxEngine,
     token_palette: TokenPalette,
     explorer_mode: ExplorerMode,
+    local_workspace: WorkspaceState,
+    remote_workspace: WorkspaceState,
     local_tree: FileTreeState,
     remote_tree: FileTreeState,
     tabs: Vec<EditorTab>,
@@ -110,6 +112,7 @@ pub struct YareApp {
     extension_detail: Option<ExtensionDetailState>,
     lsp_servers: HashMap<LspKey, LspServerSlot>,
     lsp_progress: HashMap<(LspKey, String), LspProgressEntry>,
+    pending_remote_root_probes: HashSet<(String, String)>,
     workspace_diagnostics: HashMap<(LspScope, String), Vec<LspDiagnostic>>,
     completion: CompletionPopupState,
     hover: HoverPopupState,
@@ -183,6 +186,8 @@ impl YareApp {
             syntax: SyntaxEngine::new(),
             token_palette: TokenPalette::neutral_fallback(),
             explorer_mode: ExplorerMode::Local,
+            local_workspace: WorkspaceState::default(),
+            remote_workspace: WorkspaceState::default(),
             local_tree: FileTreeState::default(),
             remote_tree: FileTreeState::default(),
             tabs: Vec::new(),
@@ -209,6 +214,7 @@ impl YareApp {
             extension_detail: None,
             lsp_servers: HashMap::new(),
             lsp_progress: HashMap::new(),
+            pending_remote_root_probes: HashSet::new(),
             workspace_diagnostics: HashMap::new(),
             completion: CompletionPopupState::default(),
             hover: HoverPopupState::default(),
@@ -274,7 +280,9 @@ impl YareApp {
         self.rt.spawn_blocking(move || {
             let outcome = match kind {
                 DialogKind::OpenFile => dialogs::pick_open_file(start_dir.as_deref()),
-                DialogKind::OpenFolder => dialogs::pick_open_folder(start_dir.as_deref()),
+                DialogKind::OpenFolder | DialogKind::AddWorkspaceFolder => {
+                    dialogs::pick_open_folder(start_dir.as_deref())
+                }
                 DialogKind::SaveAs { .. } => {
                     dialogs::pick_save_file(start_dir.as_deref(), &suggested_name)
                 }
@@ -375,9 +383,12 @@ impl YareApp {
     }
 
     fn open_local_folder(&mut self, dir: PathBuf) {
-        let dir_str = dir.to_string_lossy().into_owned();
-        match local_fs::list_local_dir(&dir) {
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let dir_str = canonical.to_string_lossy().into_owned();
+        match local_fs::list_local_dir(&canonical) {
             Ok(entries) => {
+                let old_folders = self.local_workspace.folders.clone();
+                self.local_workspace.set_single_root(dir_str.clone());
                 self.local_tree = FileTreeState {
                     root_dir: dir_str.clone(),
                     root_input: dir_str.clone(),
@@ -388,12 +399,155 @@ impl YareApp {
                 self.explorer_mode = ExplorerMode::Local;
                 self.sidebar_visible = true;
                 self.sidebar_view = SidebarView::Explorer;
+                self.config.record_recent_workspace(&dir_str);
+                let _ = save_config(&self.config);
                 self.reload_plugins();
-                self.show_toast(format!("Opened folder {dir_str}"), false);
+                let new_folders = self.local_workspace.folders.clone();
+                self.reconcile_lsp_for_workspace_change(
+                    LspScope::Local,
+                    &old_folders,
+                    &new_folders,
+                );
+                self.show_toast(format!("Opened workspace {dir_str}"), false);
             }
             Err(err) => {
                 self.show_toast(format!("{err:#}"), true);
             }
+        }
+    }
+
+    fn add_local_workspace_folder(&mut self, dir: PathBuf) {
+        if self.local_workspace.is_empty() {
+            self.open_local_folder(dir);
+            return;
+        }
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let dir_str = canonical.to_string_lossy().into_owned();
+        match local_fs::list_local_dir(&canonical) {
+            Ok(entries) => {
+                let old_folders = self.local_workspace.folders.clone();
+                let added = self.local_workspace.add_folder(dir_str.clone());
+                self.local_tree.root_dir = dir_str.clone();
+                self.local_tree.root_input = dir_str.clone();
+                self.local_tree.expanded.insert(dir_str.clone());
+                self.local_tree.children.insert(dir_str.clone(), entries);
+                self.explorer_mode = ExplorerMode::Local;
+                self.sidebar_visible = true;
+                self.sidebar_view = SidebarView::Explorer;
+                if added {
+                    self.reload_plugins();
+                    let new_folders = self.local_workspace.folders.clone();
+                    self.reconcile_lsp_for_workspace_change(
+                        LspScope::Local,
+                        &old_folders,
+                        &new_folders,
+                    );
+                    self.show_toast(format!("Added folder to workspace: {dir_str}"), false);
+                } else {
+                    self.show_toast(format!("Switched explorer to workspace folder: {dir_str}"), false);
+                }
+            }
+            Err(err) => {
+                self.show_toast(format!("{err:#}"), true);
+            }
+        }
+    }
+
+    fn select_local_workspace_folder(&mut self, dir_str: String) {
+        let path = PathBuf::from(&dir_str);
+        match local_fs::list_local_dir(&path) {
+            Ok(entries) => {
+                self.local_tree.root_dir = dir_str.clone();
+                self.local_tree.root_input = dir_str.clone();
+                self.local_tree.expanded.insert(dir_str.clone());
+                self.local_tree.children.insert(dir_str, entries);
+            }
+            Err(err) => self.show_toast(format!("{err:#}"), true),
+        }
+    }
+
+    fn remove_local_workspace_folder(&mut self, dir_str: String) {
+        let old_folders = self.local_workspace.folders.clone();
+        if !self.local_workspace.remove_folder(&dir_str) {
+            return;
+        }
+        if self.local_workspace.is_empty() {
+            self.local_tree = FileTreeState::default();
+            self.reload_plugins();
+            self.reconcile_lsp_for_workspace_change(LspScope::Local, &old_folders, &[]);
+            self.show_toast("Closed workspace", false);
+            return;
+        }
+        if self.local_tree.root_dir == dir_str
+            && let Some(first) = self.local_workspace.primary_root().map(String::from)
+        {
+            self.select_local_workspace_folder(first);
+        }
+        self.reload_plugins();
+        let new_folders = self.local_workspace.folders.clone();
+        self.reconcile_lsp_for_workspace_change(LspScope::Local, &old_folders, &new_folders);
+        self.show_toast(format!("Removed `{dir_str}` from workspace"), false);
+    }
+
+    fn close_local_workspace(&mut self) {
+        if self.local_workspace.is_empty() {
+            return;
+        }
+        let old_folders = self.local_workspace.folders.clone();
+        self.local_workspace.close();
+        self.local_tree = FileTreeState::default();
+        self.reload_plugins();
+        self.reconcile_lsp_for_workspace_change(LspScope::Local, &old_folders, &[]);
+        self.show_toast("Closed local workspace", false);
+    }
+
+    fn set_remote_workspace_root(&mut self, new_root: String) {
+        let trimmed = new_root.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let old_folders = self.remote_workspace.folders.clone();
+        self.remote_workspace.set_single_root(trimmed.clone());
+        self.remote_tree.root_dir = trimmed.clone();
+        self.remote_tree.root_input = trimmed.clone();
+        self.remote_tree.expanded.clear();
+        self.remote_tree.expanded.insert(trimmed.clone());
+        self.request_list_remote_dir(trimmed.clone());
+        let new_folders = self.remote_workspace.folders.clone();
+        self.reconcile_lsp_for_workspace_change(LspScope::Remote, &old_folders, &new_folders);
+        self.show_toast(format!("Remote workspace set to {trimmed}"), false);
+    }
+
+    fn open_active_file_as_workspace(&mut self) {
+        let Some(tab) = self.active_tab.and_then(|i| self.tabs.get(i)) else {
+            return;
+        };
+        let markers = self
+            .plugins
+            .resolve_lsp_for_path(&tab.path)
+            .map(|p| (p.plugin_id, p.root_markers));
+        match tab.source.clone() {
+            TabSource::Local(p) => {
+                let detected = markers
+                    .as_ref()
+                    .and_then(|(_, m)| find_local_workspace_root(&p, m));
+                let root = detected
+                    .or_else(|| p.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                self.open_local_folder(root);
+            }
+            TabSource::Remote(p) => {
+                if let Some((plugin_id, m)) = markers
+                    && !m.is_empty()
+                    && self.backend.is_some()
+                {
+                    self.spawn_remote_project_root_probe(p, plugin_id, m, true);
+                } else {
+                    let parent = parent_remote_path(&p);
+                    self.set_remote_workspace_root(parent);
+                }
+            }
+            TabSource::Untitled { .. } => {}
         }
     }
 
@@ -672,6 +826,8 @@ impl YareApp {
         } else if let Some(idx) = self.active_tab {
             self.active_tab = Some(idx.min(self.tabs.len() - 1));
         }
+        self.remote_workspace.close();
+        self.pending_remote_root_probes.clear();
         self.remote_tree = FileTreeState::default();
         self.explorer_mode = ExplorerMode::Local;
         self.connection_info = None;
@@ -1059,6 +1215,7 @@ impl YareApp {
                     DialogOutcome::Selected(path) => match kind {
                         DialogKind::OpenFile => self.open_local_file(path),
                         DialogKind::OpenFolder => self.open_local_folder(path),
+                        DialogKind::AddWorkspaceFolder => self.add_local_workspace_folder(path),
                         DialogKind::SaveAs { tab_index } => {
                             self.save_tab_to_local_path(tab_index, path);
                         }
@@ -1079,6 +1236,7 @@ impl YareApp {
                             }
                             DialogKind::OpenFile
                             | DialogKind::OpenFolder
+                            | DialogKind::AddWorkspaceFolder
                             | DialogKind::ImportExtension => self
                                 .active_local_dir_hint()
                                 .map(|d| d.to_string_lossy().into_owned())
@@ -1123,6 +1281,7 @@ impl YareApp {
                     self.connect_modal.password_buf.clear();
                     self.connect_modal.passphrase_buf.clear();
 
+                    self.remote_workspace.set_single_root(root.clone());
                     self.remote_tree = FileTreeState {
                         root_dir: root.clone(),
                         root_input: root.clone(),
@@ -1248,6 +1407,7 @@ impl YareApp {
                     key,
                     client,
                     server_name,
+                    workspace_roots,
                 } => {
                     let scope_label = if key.0 == LspScope::Remote {
                         "Remote"
@@ -1259,9 +1419,27 @@ impl YareApp {
                         LspServerSlot::Ready {
                             client,
                             server_name: server_name.clone(),
+                            workspace_roots,
                         },
                     );
                     self.show_toast(format!("{scope_label} LSP ready: {server_name}"), false);
+                }
+                AppEvent::RemoteProjectRootResolved {
+                    tab_path,
+                    plugin_id,
+                    root_dir,
+                    open_as_workspace,
+                } => {
+                    self.pending_remote_root_probes
+                        .remove(&(tab_path.clone(), plugin_id.clone()));
+                    if open_as_workspace {
+                        self.set_remote_workspace_root(root_dir);
+                    } else if let Some(plugin) = self.plugins.resolve_lsp_for_path(&tab_path)
+                        && plugin.plugin_id == plugin_id
+                    {
+                        let key = (LspScope::Remote, plugin_id);
+                        self.attach_or_start_lsp_with_root(key, plugin, root_dir);
+                    }
                 }
                 AppEvent::LspServerFailed { key, error } => {
                     let plugin_id = key.1.clone();
@@ -2581,39 +2759,39 @@ impl YareApp {
 
     // --- Universal Local & Remote LSP Orchestration ---
 
-    fn workspace_root_for_tab(&self, tab: &EditorTab) -> String {
+    fn workspace_roots_for_tab(&self, tab: &EditorTab, plugin: &ResolvedLspPlugin) -> Vec<String> {
         match &tab.source {
             TabSource::Remote(p) => {
-                if !self.remote_tree.root_dir.is_empty() {
-                    self.remote_tree.root_dir.clone()
+                if !self.remote_workspace.is_empty() {
+                    self.remote_workspace.folders.clone()
                 } else {
-                    parent_remote_path(p)
+                    vec![parent_remote_path(p)]
                 }
             }
             TabSource::Local(p) => {
-                if !self.local_tree.root_dir.is_empty() {
-                    self.local_tree.root_dir.clone()
+                if self.local_workspace.contains_path(&tab.path, false) {
+                    self.local_workspace.folders.clone()
+                } else if let Some(detected) = find_local_workspace_root(p, &plugin.root_markers) {
+                    vec![detected.to_string_lossy().into_owned()]
+                } else if !self.local_workspace.is_empty() {
+                    self.local_workspace.folders.clone()
                 } else {
-                    p.parent()
-                        .map(|d| d.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| ".".to_string())
+                    vec![
+                        p.parent()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| ".".to_string()),
+                    ]
                 }
             }
-            TabSource::Untitled { .. } => ".".to_string(),
+            TabSource::Untitled { .. } => vec![".".to_string()],
         }
     }
-
-    // --- Plugin Registry & Plugin-Driven LSP Orchestration ---
 
     fn reload_plugins(&mut self) {
         let disabled: HashSet<String> = self.config.disabled_plugins.iter().cloned().collect();
         let mut ws_dirs = Vec::new();
-        if !self.local_tree.root_dir.is_empty() {
-            ws_dirs.push(
-                PathBuf::from(&self.local_tree.root_dir)
-                    .join(".yare")
-                    .join("plugins"),
-            );
+        for folder in &self.local_workspace.folders {
+            ws_dirs.push(PathBuf::from(folder).join(".yare").join("plugins"));
         }
         let app_plugins_dir = PluginRegistry::app_plugins_dir();
         self.plugins = PluginRegistry::discover_all(
@@ -2875,7 +3053,7 @@ impl YareApp {
                 ext_root,
                 plugin_id,
                 lsp,
-            } => match save_extension_lsp_config(&ext_root, lsp.as_ref()) {
+            } => match save_extension_lsp_config(&ext_root, lsp.as_deref()) {
                 Ok(_) => {
                     self.reload_plugins();
                     self.restart_plugin_lsp(&plugin_id);
@@ -3080,6 +3258,197 @@ impl YareApp {
         Some(((scope, plugin.plugin_id.clone()), uri, plugin))
     }
 
+    fn reset_tabs_for_lsp_key(&mut self, key: &LspKey) {
+        let mut measurer = EguiTextMeasurer::new(&self.egui_ctx, self.config.editor.font_size);
+        for i in 0..self.tabs.len() {
+            if self.tab_lsp_binding(&self.tabs[i]).map(|(k, _, _)| k) == Some(key.clone()) {
+                let tab = &mut self.tabs[i];
+                tab.lsp_opened = false;
+                tab.lsp_diagnostic_result_id = None;
+                tab.pending_lsp_changes.clear();
+                tab.lsp_force_full_sync = false;
+                tab.lsp_semantic_result_id = None;
+                tab.lsp_semantic_raw_data.clear();
+                tab.lsp_inlay_hints.clear();
+                tab.lsp_document_colors.clear();
+                tab.lsp_viewport_enhancements_range = None;
+                tab.code_lenses.clear();
+                let _ = tab.editor.clear_highlights_layer(SpanLayer::Semantic);
+                let _ = tab.editor.clear_inlay_hints(&mut measurer);
+                let _ = tab.editor.clear_document_highlights();
+                let _ = tab.editor.clear_links();
+                let _ = tab.editor.clear_codelens(&mut measurer);
+                if tab.lsp_folding_active {
+                    tab.lsp_folding_active = false;
+                    tab.needs_highlight = true;
+                }
+                tab.render_model = None;
+            }
+        }
+    }
+
+    /// Synchronizes all running LSP servers in `scope` when workspace folders change:
+    /// - Adding/removing secondary folders uses `workspace/didChangeWorkspaceFolders` when supported.
+    /// - Changing the primary workspace root or closing the workspace gracefully restarts affected
+    ///   servers in the new `cwd`/`rootUri` so no stale project state leaks across workspaces.
+    fn reconcile_lsp_for_workspace_change(
+        &mut self,
+        scope: LspScope,
+        old_folders: &[String],
+        new_folders: &[String],
+    ) {
+        if old_folders == new_folders {
+            return;
+        }
+        let is_remote = scope == LspScope::Remote;
+        let primary_changed = old_folders.first() != new_folders.first();
+        let added: Vec<LspWorkspaceFolder> = new_folders
+            .iter()
+            .filter(|f| !old_folders.contains(f))
+            .map(|f| LspWorkspaceFolder::from_path(f, is_remote))
+            .collect();
+        let removed: Vec<LspWorkspaceFolder> = old_folders
+            .iter()
+            .filter(|f| !new_folders.contains(f))
+            .map(|f| LspWorkspaceFolder::from_path(f, is_remote))
+            .collect();
+
+        let keys: Vec<LspKey> = self
+            .lsp_servers
+            .keys()
+            .filter(|(s, _)| *s == scope)
+            .cloned()
+            .collect();
+        let mut restarted_any = false;
+        for key in keys {
+            let can_update_in_place = !primary_changed
+                && !new_folders.is_empty()
+                && matches!(
+                    self.lsp_servers.get(&key),
+                    Some(LspServerSlot::Ready { client, .. }) if client.supports_workspace_folders_change()
+                );
+            if can_update_in_place {
+                if let Some(LspServerSlot::Ready {
+                    client,
+                    workspace_roots,
+                    ..
+                }) = self.lsp_servers.get_mut(&key)
+                {
+                    let _ = client.did_change_workspace_folders(&added, &removed);
+                    *workspace_roots = new_folders.to_vec();
+                }
+            } else {
+                self.lsp_progress.retain(|(k, _), _| k != &key);
+                if let Some(LspServerSlot::Ready { client, .. }) = self.lsp_servers.remove(&key) {
+                    self.rt.spawn(async move {
+                        client.shutdown().await;
+                    });
+                } else {
+                    self.lsp_servers.remove(&key);
+                }
+                self.reset_tabs_for_lsp_key(&key);
+                restarted_any = true;
+            }
+        }
+
+        if primary_changed || new_folders.is_empty() {
+            self.workspace_diagnostics
+                .retain(|(s, _), _| *s != scope);
+            for tab in &mut self.tabs {
+                if tab.source.is_remote() == is_remote {
+                    tab.diagnostics.clear();
+                    apply_diagnostics_to_tab(tab);
+                }
+            }
+        }
+        if restarted_any {
+            for i in 0..self.tabs.len() {
+                if self.tabs[i].source.is_remote() == is_remote {
+                    self.ensure_lsp_for_tab(i);
+                }
+            }
+        }
+    }
+
+    fn spawn_remote_project_root_probe(
+        &mut self,
+        tab_path: String,
+        plugin_id: String,
+        root_markers: Vec<String>,
+        open_as_workspace: bool,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let probe_key = (tab_path.clone(), plugin_id.clone());
+        if !open_as_workspace && !self.pending_remote_root_probes.insert(probe_key) {
+            return;
+        }
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let detected = resolve_remote_workspace_root(&backend, &tab_path, &root_markers).await;
+            let root_dir = detected.unwrap_or_else(|| parent_remote_path(&tab_path));
+            let _ = tx.send(AppEvent::RemoteProjectRootResolved {
+                tab_path,
+                plugin_id,
+                root_dir,
+                open_as_workspace,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn attach_or_start_lsp_with_root(
+        &mut self,
+        key: LspKey,
+        plugin: ResolvedLspPlugin,
+        root_dir: String,
+    ) {
+        let scope = key.0;
+        let is_remote = scope == LspScope::Remote;
+        match self.lsp_servers.get_mut(&key) {
+            None => {
+                let mut roots = if is_remote {
+                    self.remote_workspace.folders.clone()
+                } else {
+                    self.local_workspace.folders.clone()
+                };
+                if !roots.iter().any(|r| r == &root_dir) {
+                    roots.push(root_dir);
+                }
+                self.start_lsp_server(key, plugin, roots);
+            }
+            Some(LspServerSlot::Ready {
+                client,
+                workspace_roots,
+                ..
+            }) => {
+                if workspace_roots.iter().any(|r| r == &root_dir) {
+                    return;
+                }
+                if client.supports_workspace_folders_change() {
+                    let added = [LspWorkspaceFolder::from_path(&root_dir, is_remote)];
+                    let _ = client.did_change_workspace_folders(&added, &[]);
+                    workspace_roots.push(root_dir);
+                } else {
+                    let mut merged = workspace_roots.clone();
+                    merged.push(root_dir);
+                    if let Some(LspServerSlot::Ready { client, .. }) =
+                        self.lsp_servers.remove(&key)
+                    {
+                        self.rt.spawn(async move {
+                            client.shutdown().await;
+                        });
+                    }
+                    self.reset_tabs_for_lsp_key(&key);
+                    self.start_lsp_server(key, plugin, merged);
+                }
+            }
+            Some(LspServerSlot::Starting { .. } | LspServerSlot::Failed(_)) => {}
+        }
+    }
+
     fn ensure_lsp_for_tab(&mut self, tab_idx: usize) {
         let Some(tab) = self.tabs.get(tab_idx) else {
             return;
@@ -3087,16 +3456,75 @@ impl YareApp {
         let Some((key, _, plugin)) = self.tab_lsp_binding(tab) else {
             return;
         };
-        if self.lsp_servers.contains_key(&key) {
+        let is_remote = key.0 == LspScope::Remote;
+        let tab_path = tab.path.clone();
+        let tab_source = tab.source.clone();
+
+        if let Some(slot) = self.lsp_servers.get(&key) {
+            // If the server is already running for another root and this file lies outside its
+            // workspace folders, dynamically attach this file's project root!
+            if let LspServerSlot::Ready {
+                workspace_roots, ..
+            } = slot
+            {
+                let covered = workspace_roots
+                    .iter()
+                    .any(|r| path_is_within_root(&tab_path, r, is_remote));
+                if !covered {
+                    match &tab_source {
+                        TabSource::Local(p) => {
+                            let extra_root = find_local_workspace_root(p, &plugin.root_markers)
+                                .or_else(|| p.parent().map(Path::to_path_buf))
+                                .map(|d| d.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| ".".to_string());
+                            self.attach_or_start_lsp_with_root(key, plugin, extra_root);
+                        }
+                        TabSource::Remote(p) => {
+                            if !plugin.root_markers.is_empty() {
+                                self.spawn_remote_project_root_probe(
+                                    p.clone(),
+                                    plugin.plugin_id.clone(),
+                                    plugin.root_markers.clone(),
+                                    false,
+                                );
+                            } else {
+                                let extra_root = parent_remote_path(p);
+                                self.attach_or_start_lsp_with_root(key, plugin, extra_root);
+                            }
+                        }
+                        TabSource::Untitled { .. } => {}
+                    }
+                }
+            }
             return;
         }
-        let root_dir = self.workspace_root_for_tab(tab);
-        self.start_lsp_server(key, plugin, root_dir);
+
+        if let TabSource::Remote(p) = &tab_source
+            && !self.remote_workspace.contains_path(p, true)
+            && !plugin.root_markers.is_empty()
+        {
+            self.spawn_remote_project_root_probe(
+                p.clone(),
+                plugin.plugin_id.clone(),
+                plugin.root_markers.clone(),
+                false,
+            );
+            return;
+        }
+
+        let roots = self.workspace_roots_for_tab(tab, &plugin);
+        self.start_lsp_server(key, plugin, roots);
     }
 
-    fn start_lsp_server(&mut self, key: LspKey, plugin: ResolvedLspPlugin, root_dir: String) {
+    fn start_lsp_server(
+        &mut self,
+        key: LspKey,
+        plugin: ResolvedLspPlugin,
+        workspace_roots: Vec<String>,
+    ) {
         let scope = key.0;
-        let backend_opt = if scope == LspScope::Remote {
+        let is_remote = scope == LspScope::Remote;
+        let backend_opt = if is_remote {
             match self.backend.clone() {
                 Some(b) => Some(b),
                 None => return,
@@ -3104,19 +3532,30 @@ impl YareApp {
         } else {
             None
         };
+        let roots = if workspace_roots.is_empty() {
+            vec![".".to_string()]
+        } else {
+            workspace_roots
+        };
+        let primary_root = roots[0].clone();
+        let lsp_folders: Vec<LspWorkspaceFolder> = roots
+            .iter()
+            .map(|r| LspWorkspaceFolder::from_path(r, is_remote))
+            .collect();
 
         self.lsp_servers.insert(
             key.clone(),
             LspServerSlot::Starting {
                 plugin_name: plugin.plugin_name.clone(),
+                workspace_roots: roots.clone(),
             },
         );
 
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
-        let root_uri = path_to_uri(&root_dir, scope == LspScope::Remote);
+        let root_uri = path_to_uri(&primary_root, is_remote);
         let display_cmd = plugin.command.clone();
-        let launch_cmd = if scope == LspScope::Remote || cfg!(unix) {
+        let launch_cmd = if is_remote || cfg!(unix) {
             plugin.unix_launch_command
         } else {
             plugin.command
@@ -3128,9 +3567,9 @@ impl YareApp {
         self.rt.spawn(async move {
             let transport_res = match (&backend_opt, scope) {
                 (Some(backend), LspScope::Remote) => {
-                    LspTransport::spawn_remote(backend, &launch_cmd, Some(&root_dir)).await
+                    LspTransport::spawn_remote(backend, &launch_cmd, Some(&primary_root)).await
                 }
-                (_, LspScope::Local) => LspTransport::spawn_local(&launch_cmd, Some(&root_dir)),
+                (_, LspScope::Local) => LspTransport::spawn_local(&launch_cmd, Some(&primary_root)),
                 _ => Err(anyhow::anyhow!("remote backend unavailable")),
             };
 
@@ -3203,6 +3642,7 @@ impl YareApp {
             match LspClient::start(
                 transport,
                 &root_uri,
+                lsp_folders,
                 server_name.clone(),
                 init_opts,
                 extra_triggers,
@@ -3215,6 +3655,7 @@ impl YareApp {
                         key,
                         client,
                         server_name,
+                        workspace_roots: roots,
                     });
                 }
                 Err(err) => {
@@ -4943,6 +5384,7 @@ impl YareApp {
                 LspServerSlot::Ready {
                     client,
                     server_name,
+                    ..
                 } => PluginRuntimeStatus::Running {
                     scope: scope_label,
                     server_name: server_name.clone(),
@@ -5000,6 +5442,15 @@ impl YareApp {
             FileTreeAction::OpenLocalFolderDialog => {
                 self.spawn_file_dialog(DialogKind::OpenFolder);
             }
+            FileTreeAction::AddWorkspaceFolderDialog => {
+                self.spawn_file_dialog(DialogKind::AddWorkspaceFolder);
+            }
+            FileTreeAction::SelectWorkspaceFolder(dir) => {
+                self.select_local_workspace_folder(dir);
+            }
+            FileTreeAction::RemoveWorkspaceFolder(dir) => {
+                self.remove_local_workspace_folder(dir);
+            }
             FileTreeAction::OpenLocalFileDialog => {
                 self.spawn_file_dialog(DialogKind::OpenFile);
             }
@@ -5011,13 +5462,7 @@ impl YareApp {
             }
             FileTreeAction::ChangeRoot(new_root) => match self.explorer_mode {
                 ExplorerMode::Local => self.open_local_folder(PathBuf::from(new_root)),
-                ExplorerMode::Remote => {
-                    self.remote_tree.root_dir = new_root.clone();
-                    self.remote_tree.root_input = new_root.clone();
-                    self.remote_tree.expanded.clear();
-                    self.remote_tree.expanded.insert(new_root.clone());
-                    self.request_list_remote_dir(new_root);
-                }
+                ExplorerMode::Remote => self.set_remote_workspace_root(new_root),
             },
             FileTreeAction::RefreshDir(dir) | FileTreeAction::ExpandDir(dir) => {
                 match self.explorer_mode {
@@ -5416,13 +5861,15 @@ impl YareApp {
         let mut keep = true;
         let title = match prompt.kind {
             DialogKind::OpenFile => "Open Local File",
-            DialogKind::OpenFolder => "Open Local Folder",
+            DialogKind::OpenFolder => "Open Folder as Workspace",
+            DialogKind::AddWorkspaceFolder => "Add Folder to Workspace",
             DialogKind::SaveAs { .. } => "Save File As",
             DialogKind::ImportExtension => "Import Extension Package (.yare / .vsix)",
         };
         let action_label = match prompt.kind {
             DialogKind::SaveAs { .. } => "Save",
             DialogKind::ImportExtension => "Import",
+            DialogKind::AddWorkspaceFolder => "Add",
             _ => "Open",
         };
 
@@ -5464,6 +5911,7 @@ impl YareApp {
                         match prompt.kind {
                             DialogKind::OpenFile => self.open_local_file(p),
                             DialogKind::OpenFolder => self.open_local_folder(p),
+                            DialogKind::AddWorkspaceFolder => self.add_local_workspace_folder(p),
                             DialogKind::SaveAs { tab_index } => {
                                 self.save_tab_to_local_path(tab_index, p);
                             }
@@ -5887,15 +6335,30 @@ impl YareApp {
                     // Live plugin-backed LSP status indicator (only displayed if an enabled plugin owns this file)
                     if let Some((lsp_key, _, plugin)) = self.tab_lsp_binding(tab) {
                         let (lsp_label, lsp_color, lsp_tip) = match self.lsp_servers.get(&lsp_key) {
-                            Some(LspServerSlot::Ready { server_name, .. }) => (
+                            Some(LspServerSlot::Ready {
+                                server_name,
+                                workspace_roots,
+                                ..
+                            }) => (
                                 format!("LSP: {server_name}"),
                                 theme::accent_green(),
-                                format!("Plugin `{}` active (click to restart)", plugin.plugin_id),
+                                format!(
+                                    "Plugin `{}` active\nWorkspace: {}\n(Click to restart)",
+                                    plugin.plugin_id,
+                                    workspace_roots.join(", ")
+                                ),
                             ),
-                            Some(LspServerSlot::Starting { plugin_name }) => (
+                            Some(LspServerSlot::Starting {
+                                plugin_name,
+                                workspace_roots,
+                            }) => (
                                 format!("LSP: starting ({plugin_name})..."),
                                 theme::accent_amber(),
-                                format!("Starting `{}`...", plugin.command),
+                                format!(
+                                    "Starting `{}` in {}...",
+                                    plugin.command,
+                                    workspace_roots.join(", ")
+                                ),
                             ),
                             Some(LspServerSlot::Failed(err)) => (
                                 format!("LSP: {} error", plugin.plugin_name),
@@ -5918,7 +6381,7 @@ impl YareApp {
                             .on_hover_text(lsp_tip)
                             .clicked()
                         {
-                            let root = self.workspace_root_for_tab(tab);
+                            let roots = self.workspace_roots_for_tab(tab, &plugin);
                             self.lsp_progress.retain(|(k, _), _| k != &lsp_key);
                             if let Some(LspServerSlot::Ready { client, .. }) =
                                 self.lsp_servers.remove(&lsp_key)
@@ -5929,7 +6392,8 @@ impl YareApp {
                             } else {
                                 self.lsp_servers.remove(&lsp_key);
                             }
-                            self.start_lsp_server(lsp_key.clone(), plugin, root);
+                            self.reset_tabs_for_lsp_key(&lsp_key);
+                            self.start_lsp_server(lsp_key.clone(), plugin, roots);
                         }
 
                         // Live LSP background progress indicator (`$/progress` workDoneProgress)
@@ -6046,19 +6510,28 @@ impl eframe::App for YareApp {
             )
             .show(ui, |ui| {
                 let active_tab_ref = self.active_tab.and_then(|i| self.tabs.get(i));
-                let local_root_name = if self.local_tree.root_dir.is_empty() {
-                    None
-                } else {
-                    Path::new(&self.local_tree.root_dir)
+                let workspace_title = self.local_workspace.primary_root().map(|primary| {
+                    let base = Path::new(primary)
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .or(Some(self.local_tree.root_dir.as_str()))
-                };
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(primary);
+                    if self.local_workspace.folders.len() > 1 {
+                        format!("{base} (+{})", self.local_workspace.folders.len() - 1)
+                    } else {
+                        base.to_string()
+                    }
+                });
+                let can_open_file_as_ws = active_tab_ref
+                    .is_some_and(|t| !matches!(t.source, TabSource::Untitled { .. }));
                 if let Some(act) = show_top_bar(
                     ui,
                     self.connection_info.as_ref(),
                     self.connect_modal.connecting,
-                    local_root_name,
+                    workspace_title.as_deref(),
+                    !self.local_workspace.is_empty(),
+                    &self.config.recent_workspaces,
+                    can_open_file_as_ws,
                     active_tab_ref.is_some_and(|t| t.dirty),
                     active_tab_ref.is_some(),
                     self.sidebar_visible,
@@ -6070,6 +6543,22 @@ impl eframe::App for YareApp {
                         TopBarAction::OpenLocalFile => self.spawn_file_dialog(DialogKind::OpenFile),
                         TopBarAction::OpenLocalFolder => {
                             self.spawn_file_dialog(DialogKind::OpenFolder)
+                        }
+                        TopBarAction::AddWorkspaceFolder => {
+                            self.spawn_file_dialog(DialogKind::AddWorkspaceFolder)
+                        }
+                        TopBarAction::OpenCurrentFileAsWorkspace => {
+                            self.open_active_file_as_workspace();
+                        }
+                        TopBarAction::OpenRecentWorkspace(ws) => {
+                            self.open_local_folder(PathBuf::from(ws));
+                        }
+                        TopBarAction::ClearRecentWorkspaces => {
+                            self.config.recent_workspaces.clear();
+                            let _ = save_config(&self.config);
+                        }
+                        TopBarAction::CloseWorkspace => {
+                            self.close_local_workspace();
                         }
                         TopBarAction::SaveActiveTab => {
                             if let Some(idx) = self.active_tab {
@@ -6268,7 +6757,11 @@ impl eframe::App for YareApp {
                             .connection_info
                             .as_ref()
                             .map(|i| i.label.clone());
-                        let has_local_root = !self.local_tree.root_dir.is_empty();
+                        let has_local_root = !self.local_workspace.is_empty();
+                        let ws_folders = match mode {
+                            ExplorerMode::Local => self.local_workspace.folders.clone(),
+                            ExplorerMode::Remote => self.remote_workspace.folders.clone(),
+                        };
                         let active_tree = match mode {
                             ExplorerMode::Local => &mut self.local_tree,
                             ExplorerMode::Remote => &mut self.remote_tree,
@@ -6280,6 +6773,7 @@ impl eframe::App for YareApp {
                             remote_connected,
                             remote_label.as_deref(),
                             has_local_root,
+                            &ws_folders,
                         ) {
                             self.handle_file_tree_action(act);
                         }
@@ -6826,6 +7320,8 @@ impl YareApp {
         let mut open_file = false;
         let mut open_folder = false;
         let mut open_remote = false;
+        let mut open_recent: Option<String> = None;
+        let recent_list = self.config.recent_workspaces.clone();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             let left_pad = ((ui.available_width() - 640.0) * 0.5).max(36.0);
@@ -6878,6 +7374,37 @@ impl YareApp {
                             theme::accent_cyan(),
                         ) {
                             open_remote = true;
+                        }
+
+                        if !recent_list.is_empty() {
+                            cols[0].add_space(16.0);
+                            cols[0].label(
+                                RichText::new("Recent Workspaces")
+                                    .size(14.0)
+                                    .color(theme::text_primary()),
+                            );
+                            cols[0].add_space(6.0);
+                            for ws in recent_list.iter().take(5) {
+                                let name = Path::new(ws)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(ws.as_str());
+                                if cols[0]
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(name)
+                                                .size(12.5)
+                                                .color(theme::accent_blue()),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text(ws)
+                                    .clicked()
+                                {
+                                    open_recent = Some(ws.clone());
+                                }
+                            }
                         }
 
                         // Right column: Shortcuts & Saved Hosts
@@ -6955,7 +7482,48 @@ impl YareApp {
         if open_remote {
             self.connect_modal.open = true;
         }
+        if let Some(ws) = open_recent {
+            self.open_local_folder(PathBuf::from(ws));
+        }
     }
+}
+
+/// Walks remote ancestor directories via `RemoteBackend::stat` (zero local cache) looking for
+/// plugin-declared `root_markers` in priority order.
+async fn resolve_remote_workspace_root(
+    backend: &Arc<dyn RemoteBackend>,
+    file_path: &str,
+    markers: &[String],
+) -> Option<String> {
+    if markers.is_empty() {
+        return None;
+    }
+    let mut ancestors = Vec::new();
+    let mut cur = parent_remote_path(file_path);
+    for _ in 0..24 {
+        if cur.is_empty() {
+            break;
+        }
+        ancestors.push(cur.clone());
+        let parent = parent_remote_path(&cur);
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    for raw_marker in markers {
+        let marker = raw_marker.trim();
+        if marker.is_empty() {
+            continue;
+        }
+        for dir in &ancestors {
+            let candidate = join_remote_path(dir, marker);
+            if backend.stat(&candidate).await.is_ok() {
+                return Some(dir.clone());
+            }
+        }
+    }
+    None
 }
 
 fn welcome_link(ui: &mut egui::Ui, label: &str, shortcut: &str, color: Color32) -> bool {
@@ -8215,5 +8783,30 @@ mod tests {
             parse_file_link_target("https://example.com/docs", true),
             None
         );
+    }
+
+    #[test]
+    fn workspace_state_tracks_multi_root_and_avoids_sibling_prefix_false_positives() {
+        assert!(path_is_within_root("/home/dev/proj/src/main.rs", "/home/dev/proj", true));
+        assert!(path_is_within_root("/home/dev/proj", "/home/dev/proj/", true));
+        assert!(!path_is_within_root("/home/dev/proj-extra/main.rs", "/home/dev/proj", true));
+
+        let mut ws = WorkspaceState::default();
+        ws.set_single_root("/home/dev/proj".into());
+        assert!(ws.add_folder("/home/dev/proj/crates/app".into()));
+        assert!(!ws.add_folder("/home/dev/proj".into()));
+        assert_eq!(
+            ws.matching_root_for("/home/dev/proj/crates/app/src/lib.rs", true),
+            Some("/home/dev/proj/crates/app")
+        );
+        assert!(!ws.contains_path("/home/dev/other/lib.rs", true));
+        let lsp_folders: Vec<LspWorkspaceFolder> = ws
+            .folders
+            .iter()
+            .map(|p| LspWorkspaceFolder::from_path(p, true))
+            .collect();
+        assert_eq!(lsp_folders.len(), 2);
+        assert_eq!(lsp_folders[0].name, "proj");
+        assert_eq!(lsp_folders[1].uri, "file:///home/dev/proj/crates/app");
     }
 }

@@ -12,6 +12,7 @@ extensions = ["go"]
 command = "gopls"
 args = []
 trigger_characters = ["."]
+root_markers = ["go.work", "go.mod", ".git"]
 install_command = "go install golang.org/x/tools/gopls@latest"
 install_hint = "Requires Go toolchain (`go install golang.org/x/tools/gopls@latest`)."
 

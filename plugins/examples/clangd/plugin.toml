@@ -16,5 +16,6 @@ extensions = ["cc", "cpp", "cxx", "hpp", "hh", "hxx"]
 command = "clangd"
 args = ["--background-index", "--clang-tidy"]
 trigger_characters = [".", ">", ":"]
+root_markers = ["compile_commands.json", "CMakeLists.txt", ".clangd", "Makefile", ".git"]
 install_command = "sudo apt-get update && sudo apt-get install -y clangd"
 install_hint = "Install clangd via apt/dnf/pacman/brew/winget."

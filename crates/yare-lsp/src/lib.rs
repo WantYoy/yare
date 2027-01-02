@@ -15,7 +15,7 @@ pub use types::{
     LspPrepareRename, LspProgress, LspProgressKind, LspRange, LspRefreshKind, LspSemanticToken,
     LspSemanticTokensDeltaResponse, LspSemanticTokensEdit, LspSemanticTokensLegend, LspSeverity,
     LspSignatureHelp, LspSignatureInfo, LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit,
-    LspWorkspaceSymbol, apply_semantic_tokens_edits, apply_text_edits_to_string,
+    LspWorkspaceFolder, LspWorkspaceSymbol, apply_semantic_tokens_edits, apply_text_edits_to_string,
     decode_semantic_tokens, decode_semantic_tokens_u32, path_to_uri, strip_snippet_placeholders,
     uri_to_path,
 };
@@ -212,6 +212,12 @@ mod tests {
                                                 },
                                                 "range": true,
                                                 "full": { "delta": true }
+                                            },
+                                            "workspace": {
+                                                "workspaceFolders": {
+                                                    "supported": true,
+                                                    "changeNotifications": true
+                                                }
                                             }
                                         }
                                     }
@@ -284,6 +290,21 @@ mod tests {
                                     "jsonrpc": "2.0",
                                     "method": "textDocument/publishDiagnostics",
                                     "params": { "uri": uri, "diagnostics": [] }
+                                }),
+                            );
+                        }
+                        "workspace/didChangeWorkspaceFolders" => {
+                            let added = msg["params"]["event"]["added"].as_array().unwrap();
+                            let removed = msg["params"]["event"]["removed"].as_array().unwrap();
+                            assert_eq!(added.len(), 1);
+                            assert_eq!(added[0]["uri"], "file:///workspace-extra");
+                            assert!(removed.is_empty());
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2003,
+                                    "method": "workspace/codeLens/refresh"
                                 }),
                             );
                         }
@@ -938,6 +959,10 @@ mod tests {
         let client = LspClient::start(
             transport,
             "file:///workspace",
+            vec![LspWorkspaceFolder {
+                uri: "file:///workspace".into(),
+                name: "workspace".into(),
+            }],
             "mock-lsp".to_string(),
             None,
             Vec::new(),
@@ -1402,6 +1427,20 @@ mod tests {
             refresh_kinds,
             vec![LspRefreshKind::SemanticTokens, LspRefreshKind::InlayHints]
         );
+
+        // Dynamic multi-root workspace folder notification (`workspace/didChangeWorkspaceFolders`)
+        assert!(client.supports_workspace_folders_change());
+        client
+            .did_change_workspace_folders(
+                &[LspWorkspaceFolder::from_path("/workspace-extra", true)],
+                &[],
+            )
+            .unwrap();
+        let wf_ev = tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(wf_ev, LspEvent::Refresh(LspRefreshKind::CodeLens)));
 
         client.shutdown().await;
         let _ = mock_server.await;

@@ -24,5 +24,6 @@ extensions = ["jsx"]
 command = "typescript-language-server"
 args = ["--stdio"]
 trigger_characters = ["."]
+root_markers = ["tsconfig.json", "jsconfig.json", "package.json", ".git"]
 install_command = "npm install -g typescript typescript-language-server"
 install_hint = "Requires Node.js (`npm install -g typescript typescript-language-server`)."

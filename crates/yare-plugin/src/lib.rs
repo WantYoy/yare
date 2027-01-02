@@ -289,6 +289,11 @@ pub struct PluginLspConfig {
     /// Optional extra completion trigger characters.
     #[serde(default)]
     pub trigger_characters: Vec<String>,
+    /// Optional priority-ordered workspace root marker filenames/directories declared by this
+    /// plugin (e.g. `["Cargo.lock", "Cargo.toml", ".git"]`). Used when opening standalone files
+    /// outside an explicitly opened workspace folder.
+    #[serde(default)]
+    pub root_markers: Vec<String>,
     /// Optional shell command the user can trigger from the Extensions panel to install the server.
     #[serde(default)]
     pub install_command: Option<String>,
@@ -427,7 +432,37 @@ pub struct ResolvedLspPlugin {
     pub unix_launch_command: String,
     pub initialization_options: Option<Value>,
     pub trigger_characters: Vec<String>,
+    pub root_markers: Vec<String>,
     pub install_command: Option<String>,
+}
+
+/// Searches ancestor directories of `file_path` for the highest-priority plugin-declared workspace
+/// root marker (checking each marker in `markers` in order of precedence, up to 32 ancestor levels).
+///
+/// The yare kernel contains zero hardcoded language root markers; markers come strictly from
+/// installed external `.yare` / `.vsix` plugins.
+pub fn find_local_workspace_root(file_path: &Path, markers: &[String]) -> Option<PathBuf> {
+    if markers.is_empty() {
+        return None;
+    }
+    let start_dir = if file_path.is_dir() {
+        file_path
+    } else {
+        file_path.parent()?
+    };
+    let ancestors: Vec<&Path> = start_dir.ancestors().take(32).collect();
+    for raw_marker in markers {
+        let marker = raw_marker.trim();
+        if marker.is_empty() {
+            continue;
+        }
+        for dir in &ancestors {
+            if dir.join(marker).exists() {
+                return Some((*dir).to_path_buf());
+            }
+        }
+    }
+    None
 }
 
 /// Installs a local `.yare` or `.vsix` package archive into `plugins_dir`.
@@ -883,6 +918,7 @@ fn build_resolved_lsp(
         unix_launch_command: lsp.unix_launch_command(),
         initialization_options: lsp.initialization_options_json(),
         trigger_characters: lsp.trigger_characters.clone(),
+        root_markers: lsp.root_markers.clone(),
         install_command: lsp.install_command.clone(),
     }
 }
@@ -1305,6 +1341,7 @@ extensions = ["rs"]
                 fallback_commands: Vec::new(),
                 initialization_options: None,
                 trigger_characters: vec![".".into(), ":".into()],
+                root_markers: vec!["Cargo.lock".into(), "Cargo.toml".into()],
                 install_command: Some("rustup component add rust-analyzer".into()),
                 install_hint: None,
             }),
@@ -1399,6 +1436,38 @@ collapsed_text = "… */"
             replace_rule.match_line(Some("imports"), "  import java.lang.String;"),
             Some((Some(2), Some("import ...".to_string())))
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_local_workspace_root_respects_plugin_marker_priority() {
+        let tmp = std::env::temp_dir().join(format!("yare-root-marker-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sub_src = tmp.join("crates").join("app").join("src");
+        fs::create_dir_all(&sub_src).unwrap();
+        fs::write(tmp.join("Cargo.lock"), "").unwrap();
+        fs::write(tmp.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::write(tmp.join("crates").join("app").join("Cargo.toml"), "[package]\n").unwrap();
+        let main_rs = sub_src.join("main.rs");
+        fs::write(&main_rs, "fn main() {}\n").unwrap();
+
+        // Priority-ordered markers find the Cargo workspace root via `Cargo.lock`
+        let ws_root = find_local_workspace_root(
+            &main_rs,
+            &["Cargo.lock".into(), "Cargo.toml".into()],
+        );
+        assert_eq!(ws_root.as_deref(), Some(tmp.as_path()));
+
+        // Without `Cargo.lock` in priority list, falls back to nearest `Cargo.toml`
+        let crate_root = find_local_workspace_root(&main_rs, &["Cargo.toml".into()]);
+        assert_eq!(
+            crate_root.as_deref(),
+            Some(tmp.join("crates").join("app").as_path())
+        );
+
+        // Empty plugin markers never fall back to hardcoded filenames
+        assert_eq!(find_local_workspace_root(&main_rs, &[]), None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

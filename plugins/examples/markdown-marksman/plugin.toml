@@ -12,5 +12,6 @@ extensions = ["md", "markdown", "mdx", "mkd"]
 command = "marksman"
 args = ["server"]
 trigger_characters = ["[", "#", "/"]
+root_markers = [".marksman.toml", ".git"]
 install_command = "mkdir -p \"$HOME/.local/bin\" && ARCH=$(uname -m) && case \"$ARCH\" in x86_64) BIN=marksman-linux-x64;; aarch64|arm64) BIN=marksman-linux-arm64;; *) echo \"Unsupported arch: $ARCH\"; exit 1;; esac && curl -fsSL \"https://github.com/artempyanykh/marksman/releases/latest/download/$BIN\" -o \"$HOME/.local/bin/marksman\" && chmod +x \"$HOME/.local/bin/marksman\" && \"$HOME/.local/bin/marksman\" --version"
 install_hint = "Downloads official Marksman binary to `~/.local/bin/marksman` (or `brew install marksman`)."

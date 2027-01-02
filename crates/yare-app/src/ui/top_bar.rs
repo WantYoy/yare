@@ -10,6 +10,11 @@ pub enum TopBarAction {
     NewUntitledFile,
     OpenLocalFile,
     OpenLocalFolder,
+    AddWorkspaceFolder,
+    OpenCurrentFileAsWorkspace,
+    OpenRecentWorkspace(String),
+    ClearRecentWorkspaces,
+    CloseWorkspace,
     SaveActiveTab,
     SaveAsActiveTab,
     CloseActiveTab,
@@ -35,7 +40,10 @@ pub fn show_top_bar(
     ui: &mut egui::Ui,
     connection: Option<&ConnectionInfo>,
     connecting: bool,
-    local_root_name: Option<&str>,
+    workspace_title: Option<&str>,
+    has_local_workspace: bool,
+    recent_workspaces: &[String],
+    can_open_file_as_workspace: bool,
     has_dirty_active: bool,
     has_active_tab: bool,
     sidebar_visible: bool,
@@ -93,8 +101,65 @@ pub fn show_top_bar(
                         action = Some(TopBarAction::OpenLocalFile);
                         ui.close();
                     }
-                    if menu_item(ui, "Open Folder...", "Ctrl+Shift+O", true) {
+                    if menu_item(ui, "Open Folder as Workspace...", "Ctrl+Shift+O", true) {
                         action = Some(TopBarAction::OpenLocalFolder);
+                        ui.close();
+                    }
+                    if menu_item(ui, "Add Folder to Workspace...", "", has_local_workspace) {
+                        action = Some(TopBarAction::AddWorkspaceFolder);
+                        ui.close();
+                    }
+                    if menu_item(
+                        ui,
+                        "Open Current File's Project as Workspace",
+                        "",
+                        can_open_file_as_workspace,
+                    ) {
+                        action = Some(TopBarAction::OpenCurrentFileAsWorkspace);
+                        ui.close();
+                    }
+                    if !recent_workspaces.is_empty() {
+                        ui.menu_button(
+                            RichText::new("Open Recent Workspace")
+                                .size(12.0)
+                                .color(theme::text_primary()),
+                            |ui| {
+                                ui.set_min_width(240.0);
+                                for ws in recent_workspaces {
+                                    let short = std::path::Path::new(ws)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(ws.as_str());
+                                    if ui
+                                        .button(
+                                            RichText::new(format!("{short}  —  {ws}"))
+                                                .size(11.5)
+                                                .color(theme::text_primary()),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(TopBarAction::OpenRecentWorkspace(ws.clone()));
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new("Clear Recent Workspaces")
+                                            .size(11.5)
+                                            .color(theme::text_muted()),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(TopBarAction::ClearRecentWorkspaces);
+                                    ui.close();
+                                }
+                            },
+                        );
+                    }
+                    if menu_item(ui, "Close Workspace", "", has_local_workspace) {
+                        action = Some(TopBarAction::CloseWorkspace);
                         ui.close();
                     }
                     ui.separator();
@@ -353,7 +418,7 @@ pub fn show_top_bar(
             format!("{}  ({}@{})", info.label, info.username, info.host)
         } else if connecting {
             "Connecting to remote host...".to_string()
-        } else if let Some(folder) = local_root_name {
+        } else if let Some(folder) = workspace_title {
             format!("{folder}  —  yare")
         } else {
             "yare  —  Local & Remote Code Editor".to_string()
@@ -577,7 +642,20 @@ mod tests {
                 .exact_size(32.0)
                 .frame(egui::Frame::new().inner_margin(egui::Margin::ZERO))
                 .show(ui, |ui| {
-                    show_top_bar(ui, None, false, None, false, false, true, false, false);
+                    show_top_bar(
+                        ui,
+                        None,
+                        false,
+                        None,
+                        false,
+                        &[],
+                        false,
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                    );
                 });
         });
         out.textures_delta.clear();

@@ -140,6 +140,23 @@ pub struct YareConfig {
     /// or `"__none__"` when disabled) whenever multiple highlight plugins match the same file.
     #[serde(default)]
     pub preferred_grammars: HashMap<String, String>,
+    /// Recently opened local workspace folders (paths only, max 8; never caches source files).
+    #[serde(default)]
+    pub recent_workspaces: Vec<String>,
+}
+
+impl YareConfig {
+    /// Records `path` as the most recently opened local workspace folder (deduped, capped at 8).
+    pub fn record_recent_workspace(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_workspaces
+            .retain(|existing| existing != trimmed);
+        self.recent_workspaces.insert(0, trimmed.to_string());
+        self.recent_workspaces.truncate(8);
+    }
 }
 
 impl Default for YareConfig {
@@ -153,6 +170,7 @@ impl Default for YareConfig {
             active_theme: None,
             openvsx_url: default_openvsx_url(),
             preferred_grammars: HashMap::new(),
+            recent_workspaces: Vec::new(),
         }
     }
 }
