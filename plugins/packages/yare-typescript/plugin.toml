@@ -1,0 +1,86 @@
+id = "yare.typescript"
+name = "TypeScript & JavaScript (LSP)"
+version = "1.0.0"
+description = "TS/JS/TSX/JSX completion, type diagnostics, hover, go-to-definition, formatting, semantic tokens, folding, and Node/NPM tasks via typescript-language-server."
+author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+homepage = "https://github.com/typescript-language-server/typescript-language-server"
+categories = ["Programming Languages", "Formatters", "Linters"]
+keywords = ["typescript", "javascript", "tsx", "jsx", "lsp", "remote"]
+readme = "./README.md"
+
+[[languages]]
+id = "typescript"
+aliases = ["TypeScript", "ts"]
+extensions = ["ts", "mts", "cts"]
+
+[[languages]]
+id = "typescriptreact"
+aliases = ["TypeScript React", "tsx"]
+extensions = ["tsx"]
+
+[[languages]]
+id = "javascript"
+aliases = ["JavaScript", "js"]
+extensions = ["js", "mjs", "cjs"]
+
+[[languages]]
+id = "javascriptreact"
+aliases = ["JavaScript React", "jsx"]
+extensions = ["jsx"]
+
+[[folding]]
+kind = "comment"
+start = '^\s*/\*'
+end = '\*/'
+nested = false
+opaque = true
+prefix = "/*"
+collapsed_text = "… */"
+
+[[folding]]
+kind = "imports"
+group = '^\s*import\b'
+prefix = "import"
+
+[[folding]]
+delimiters = ["{", "}"]
+
+[[tasks]]
+name = "Node Current File"
+command = "node \"{file}\""
+description = "Run the active JavaScript file with Node.js"
+
+[[tasks]]
+name = "NPM Test"
+command = "npm test"
+description = "Run package.json test script"
+
+[[tasks]]
+name = "TypeScript Check"
+command = "npx tsc --noEmit"
+description = "Type-check TypeScript workspace without emitting files"
+
+[lsp]
+command = "typescript-language-server"
+args = ["--stdio"]
+languages = ["typescript", "typescriptreact", "javascript", "javascriptreact"]
+trigger_characters = ["."]
+root_markers = ["tsconfig.json", "jsconfig.json", "package.json", ".git"]
+install_hint = "Installs via `npm`, `pnpm`, or Homebrew depending on the target host."
+
+[[lsp.install]]
+kind = "package"
+manager = "npm"
+packages = ["typescript", "typescript-language-server"]
+
+[[lsp.install]]
+kind = "package"
+manager = "pnpm"
+packages = ["typescript", "typescript-language-server"]
+
+[[lsp.install]]
+kind = "package"
+manager = "brew"
+package = "typescript-language-server"

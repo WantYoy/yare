@@ -215,6 +215,8 @@ impl SshBackend {
             port: profile.port,
             username: profile.username.clone(),
             root_dir,
+            remote_os: None,
+            remote_arch: None,
         };
 
         Ok(Self {

@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use egui::{CornerRadius, Pos2, RichText, ScrollArea, Stroke, Vec2};
 use yare_plugin::{
     GrammarEngine, OpenVsxExtension, PluginFormat, PluginLanguage, PluginLspConfig, PluginManifest,
-    PluginRegistry, PluginSource,
+    PluginRegistry, PluginSource, TargetEnvironment,
 };
 
 use crate::state::{PluginFormState, PluginsPanelTab};
@@ -44,9 +44,11 @@ pub enum PluginsPanelAction {
     CreatePlugin(Box<PluginManifest>),
     EditManifest(PathBuf),
     RestartLsp(String),
-    RunInstallServer {
+    InstallLspServer {
+        plugin_id: String,
         plugin_name: String,
         command: String,
+        interactive: bool,
     },
     OpenPluginsFolder,
     ApplyTheme(Option<String>),
@@ -70,6 +72,8 @@ pub fn show_plugins_panel(
     active_theme_id: Option<&str>,
     plugins_dir: Option<&Path>,
     remote_connected: bool,
+    target_env: &TargetEnvironment,
+    installing_lsp_ids: &HashSet<String>,
     form: &mut PluginFormState,
 ) -> Option<PluginsPanelAction> {
     let mut action = None;
@@ -242,6 +246,8 @@ pub fn show_plugins_panel(
                 runtime_status,
                 active_theme_id,
                 remote_connected,
+                target_env,
+                installing_lsp_ids,
                 form,
                 &mut action,
             );
@@ -261,6 +267,8 @@ fn show_installed_tab(
     runtime_status: &HashMap<String, PluginRuntimeStatus>,
     active_theme_id: Option<&str>,
     remote_connected: bool,
+    target_env: &TargetEnvironment,
+    installing_lsp_ids: &HashSet<String>,
     form: &mut PluginFormState,
     action: &mut Option<PluginsPanelAction>,
 ) {
@@ -416,6 +424,8 @@ fn show_installed_tab(
                         runtime_status.get(&plugin.manifest.id),
                         active_theme_id,
                         remote_connected,
+                        target_env,
+                        installing_lsp_ids.contains(&plugin.manifest.id),
                         form,
                         action,
                     );
@@ -812,15 +822,10 @@ fn show_custom_plugin_form(
                             lsp: Some(PluginLspConfig {
                                 command: cmd,
                                 args,
-                                languages: Vec::new(),
-                                fallback_commands: Vec::new(),
-                                initialization_options: None,
-                                trigger_characters: Vec::new(),
-                                root_markers: Vec::new(),
-                                install_command: None,
-                                install_hint: None,
+                                ..Default::default()
                             }),
                             folding: Vec::new(),
+                            tasks: Vec::new(),
                             grammars: Vec::new(),
                             themes: Vec::new(),
                             snippets: Vec::new(),
@@ -848,6 +853,8 @@ fn show_installed_plugin_card(
     status: Option<&PluginRuntimeStatus>,
     active_theme_id: Option<&str>,
     remote_connected: bool,
+    target_env: &TargetEnvironment,
+    is_installing_lsp: bool,
     form: &mut PluginFormState,
     action: &mut Option<PluginsPanelAction>,
 ) {
@@ -994,6 +1001,13 @@ fn show_installed_plugin_card(
                         RichText::new(format!("Snippets({})", plugin.manifest.snippets.len()))
                             .size(9.5)
                             .color(t.accent_blue),
+                    );
+                }
+                if !plugin.manifest.tasks.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Tasks({})", plugin.manifest.tasks.len()))
+                            .size(9.5)
+                            .color(t.accent_cyan),
                     );
                 }
 
@@ -1229,39 +1243,53 @@ fn show_installed_plugin_card(
                 }
 
                 if let Some(lsp) = &plugin.manifest.lsp
-                    && let Some(install_cmd) = &lsp.install_command
+                    && !lsp.install.is_empty()
                 {
-                    let btn_label = if remote_connected {
-                        "Install on Remote"
+                    if is_installing_lsp {
+                        ui.label(
+                            RichText::new("Installing...")
+                                .size(10.5)
+                                .color(t.accent_amber),
+                        );
                     } else {
-                        "Install Cmd"
-                    };
-                    let fill = if is_failed {
-                        t.accent_blue
-                    } else {
-                        t.bg_chrome
-                    };
-                    let txt_color = if is_failed {
-                        t.text_on_accent
-                    } else {
-                        t.accent_cyan
-                    };
-                    let tip = lsp
-                        .install_hint
-                        .as_deref()
-                        .unwrap_or(install_cmd.as_str());
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(btn_label).size(10.5).color(txt_color))
-                                .fill(fill),
-                        )
-                        .on_hover_text(format!("{tip}\n\nCommand:\n{install_cmd}"))
-                        .clicked()
-                    {
-                        *action = Some(PluginsPanelAction::RunInstallServer {
-                            plugin_name: plugin.manifest.name.clone(),
-                            command: install_cmd.clone(),
-                        });
+                        let plans = lsp.resolve_install_plans(target_env);
+                        if let Some(plan) = plans.iter().find(|p| p.recommended || p.available) {
+                            let scope_prefix = if remote_connected { "Remote: " } else { "" };
+                            let btn_label = format!("Install ({})", plan.badge);
+                            let fill = if is_failed {
+                                t.accent_blue
+                            } else {
+                                t.bg_chrome
+                            };
+                            let txt_color = if is_failed {
+                                t.text_on_accent
+                            } else {
+                                t.accent_cyan
+                            };
+                            let tip = format!(
+                                "{scope_prefix}{}\nTarget: {}\n\nCommand:\n{}",
+                                plan.label,
+                                target_env.summary_label(),
+                                plan.command
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(btn_label).size(10.5).color(txt_color),
+                                    )
+                                    .fill(fill),
+                                )
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                *action = Some(PluginsPanelAction::InstallLspServer {
+                                    plugin_id: plugin.manifest.id.clone(),
+                                    plugin_name: plugin.manifest.name.clone(),
+                                    command: plan.command.clone(),
+                                    interactive: plan.interactive,
+                                });
+                            }
+                        }
                     }
                 }
             });
@@ -1307,6 +1335,7 @@ fn show_installed_plugin_card(
                         let lsp_cfg = if cmd.is_empty() {
                             None
                         } else {
+                            let existing = plugin.manifest.lsp.as_ref();
                             Some(PluginLspConfig {
                                 command: cmd,
                                 args: form
@@ -1314,22 +1343,31 @@ fn show_installed_plugin_card(
                                     .split_whitespace()
                                     .map(String::from)
                                     .collect(),
-                                languages: plugin.manifest.activation_languages.clone(),
-                                fallback_commands: Vec::new(),
-                                initialization_options: None,
+                                languages: existing
+                                    .map(|l| l.languages.clone())
+                                    .filter(|l| !l.is_empty())
+                                    .unwrap_or_else(|| plugin.manifest.activation_languages.clone()),
+                                fallback_commands: existing
+                                    .map(|l| l.fallback_commands.clone())
+                                    .unwrap_or_default(),
+                                env: existing.map(|l| l.env.clone()).unwrap_or_default(),
+                                extra_paths: existing
+                                    .map(|l| l.extra_paths.clone())
+                                    .unwrap_or_default(),
+                                platform: existing.map(|l| l.platform.clone()).unwrap_or_default(),
+                                initialization_options: existing
+                                    .and_then(|l| l.initialization_options.clone()),
+                                settings: existing.and_then(|l| l.settings.clone()),
                                 trigger_characters: form
                                     .lsp_edit_triggers
                                     .split_whitespace()
                                     .map(String::from)
                                     .collect(),
-                                root_markers: plugin
-                                    .manifest
-                                    .lsp
-                                    .as_ref()
+                                root_markers: existing
                                     .map(|l| l.root_markers.clone())
                                     .unwrap_or_default(),
-                                install_command: None,
-                                install_hint: None,
+                                install: existing.map(|l| l.install.clone()).unwrap_or_default(),
+                                install_hint: existing.and_then(|l| l.install_hint.clone()),
                             })
                         };
                         form.lsp_edit_plugin_id = None;
@@ -1442,6 +1480,8 @@ mod tests {
             ..Default::default()
         };
 
+        let target_env = TargetEnvironment::local_current();
+        let installing_lsp = HashSet::new();
         let mut last_w = 0.0f32;
         for i in 0..15 {
             let mut out = ctx.run_ui(
@@ -1464,6 +1504,8 @@ mod tests {
                                 None,
                                 Some(Path::new("/home/dev/.config/yare/plugins")),
                                 true,
+                                &target_env,
+                                &installing_lsp,
                                 &mut form,
                             );
                         });

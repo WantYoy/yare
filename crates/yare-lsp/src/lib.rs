@@ -112,6 +112,28 @@ mod tests {
     }
 
     #[test]
+    fn workspace_configuration_resolves_exact_and_dotted_plugin_settings() {
+        let settings = json!({
+            "rust-analyzer": { "check": { "command": "clippy" } },
+            "basedpyright": {
+                "analysis": { "typeCheckingMode": "standard" }
+            }
+        });
+        assert_eq!(
+            client::resolve_configuration_section(&settings, Some("rust-analyzer")),
+            json!({ "check": { "command": "clippy" } })
+        );
+        assert_eq!(
+            client::resolve_configuration_section(&settings, Some("basedpyright.analysis")),
+            json!({ "typeCheckingMode": "standard" })
+        );
+        assert_eq!(
+            client::resolve_configuration_section(&settings, Some("unknown.section")),
+            json!({})
+        );
+    }
+
+    #[test]
     fn frame_decoder_handles_fragmented_and_batched_chunks() {
         let m1 = encode_lsp_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {}})).unwrap();
         let m2 = encode_lsp_message(&json!({"jsonrpc": "2.0", "method": "exit"})).unwrap();
@@ -965,6 +987,10 @@ mod tests {
             }],
             "mock-lsp".to_string(),
             None,
+            Some(json!({
+                "rust-analyzer": { "check": { "command": "clippy" } },
+                "basedpyright": { "analysis": { "typeCheckingMode": "standard" } }
+            })),
             Vec::new(),
             event_tx,
         )

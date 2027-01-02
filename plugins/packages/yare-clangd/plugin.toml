@@ -1,0 +1,114 @@
+id = "yare.clangd"
+name = "C / C++ (clangd)"
+version = "1.0.0"
+description = "C and C++ completion, clang-tidy diagnostics, hover, go-to-definition, formatting, semantic tokens, code folding, and build tasks via clangd."
+author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+homepage = "https://clangd.llvm.org/"
+categories = ["Programming Languages", "Formatters", "Linters"]
+keywords = ["c", "cpp", "c++", "clangd", "lsp", "remote"]
+readme = "./README.md"
+
+[[languages]]
+id = "c"
+aliases = ["C"]
+extensions = ["c", "h"]
+
+[[languages]]
+id = "cpp"
+aliases = ["C++", "Cpp"]
+extensions = ["cc", "cpp", "cxx", "hpp", "hh", "hxx", "h++", "ipp"]
+
+[[folding]]
+kind = "comment"
+start = '^\s*/\*'
+end = '\*/'
+nested = false
+opaque = true
+prefix = "/*"
+collapsed_text = "… */"
+
+[[folding]]
+kind = "imports"
+group = '^\s*#\s*include\b'
+prefix = "#include"
+
+[[folding]]
+kind = "region"
+start = '^\s*#\s*if(?:n?def)?\b'
+end = '^\s*#\s*endif\b'
+nested = true
+include_end = false
+
+[[folding]]
+delimiters = ["{", "}"]
+
+[[tasks]]
+name = "CMake Build"
+command = "cmake -B build && cmake --build build -j"
+description = "Configure and build CMake project"
+
+[[tasks]]
+name = "Make"
+command = "make -j"
+description = "Run Makefile build in workspace"
+
+[[tasks]]
+name = "CTest"
+command = "ctest --test-dir build --output-on-failure"
+description = "Run CMake tests"
+
+[lsp]
+command = "clangd"
+args = ["--background-index", "--clang-tidy"]
+languages = ["c", "cpp"]
+trigger_characters = [".", ">", ":"]
+root_markers = ["compile_commands.json", "CMakeLists.txt", ".clangd", "Makefile", ".git"]
+install_hint = "Supports prebuilt GitHub Release binaries (no root needed), apt/dnf/pacman/apk on Linux, Homebrew, and winget/scoop on Windows."
+
+[[lsp.install]]
+kind = "github_release"
+repo = "clangd/clangd"
+binary = "clangd"
+label = "Download prebuilt clangd binary (GitHub Release)"
+
+[lsp.install.assets]
+"linux-x86_64" = { asset_pattern = "clangd-linux-[0-9.]+\\.zip", archive = "zip", bin_path = "bin/clangd" }
+"windows-x86_64" = { asset_pattern = "clangd-windows-[0-9.]+\\.zip", archive = "zip", bin_path = "bin/clangd.exe" }
+"macos-aarch64" = { asset_pattern = "clangd-mac-[0-9.]+\\.zip", archive = "zip", bin_path = "bin/clangd" }
+
+[[lsp.install]]
+kind = "package"
+manager = "apt"
+package = "clangd"
+
+[[lsp.install]]
+kind = "package"
+manager = "dnf"
+package = "clang-tools-extra"
+
+[[lsp.install]]
+kind = "package"
+manager = "pacman"
+package = "clang"
+
+[[lsp.install]]
+kind = "package"
+manager = "apk"
+package = "clang-extra-tools"
+
+[[lsp.install]]
+kind = "package"
+manager = "brew"
+package = "llvm"
+
+[[lsp.install]]
+kind = "package"
+manager = "winget"
+package = "LLVM.LLVM"
+
+[[lsp.install]]
+kind = "package"
+manager = "scoop"
+package = "llvm"

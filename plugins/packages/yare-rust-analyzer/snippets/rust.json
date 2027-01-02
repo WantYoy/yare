@@ -1,0 +1,146 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:args}) -> ${3:()} {",
+      "    ${0:todo!()}",
+      "}"
+    ],
+    "description": "Define a Rust function"
+  },
+  "Public Function": {
+    "prefix": "pfn",
+    "body": [
+      "pub fn ${1:name}(${2:args}) -> ${3:()} {",
+      "    ${0:todo!()}",
+      "}"
+    ],
+    "description": "Define a public Rust function"
+  },
+  "Async Function": {
+    "prefix": "afn",
+    "body": [
+      "async fn ${1:name}(${2:args}) -> ${3:anyhow::Result<()>} {",
+      "    ${0:Ok(())}",
+      "}"
+    ],
+    "description": "Define an async Rust function"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "#[derive(Debug, Clone)]",
+      "pub struct ${1:Name} {",
+      "    pub ${2:field}: ${3:String},",
+      "}"
+    ],
+    "description": "Define a Rust struct with Debug and Clone"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "#[derive(Debug, Clone, PartialEq, Eq)]",
+      "pub enum ${1:Name} {",
+      "    ${2:Variant},",
+      "}"
+    ],
+    "description": "Define a Rust enum"
+  },
+  "Impl Block": {
+    "prefix": "impl",
+    "body": [
+      "impl ${1:Type} {",
+      "    ${0}",
+      "}"
+    ],
+    "description": "Implement methods for a type"
+  },
+  "Trait": {
+    "prefix": "trait",
+    "body": [
+      "pub trait ${1:Name} {",
+      "    fn ${2:method}(&self);",
+      "}"
+    ],
+    "description": "Define a Rust trait"
+  },
+  "Match Expression": {
+    "prefix": "match",
+    "body": [
+      "match ${1:expr} {",
+      "    ${2:pattern} => ${3:todo!()},",
+      "    _ => ${0:todo!()},",
+      "}"
+    ],
+    "description": "Create a match expression"
+  },
+  "If Let": {
+    "prefix": "iflet",
+    "body": [
+      "if let Some(${1:val}) = ${2:expr} {",
+      "    ${0}",
+      "}"
+    ],
+    "description": "Create an if let Some(...) block"
+  },
+  "Unit Test Function": {
+    "prefix": "test",
+    "body": [
+      "#[test]",
+      "fn ${1:test_name}() {",
+      "    ${0:assert!(true);}",
+      "}"
+    ],
+    "description": "Create a #[test] function"
+  },
+  "Tests Module": {
+    "prefix": "tmod",
+    "body": [
+      "#[cfg(test)]",
+      "mod tests {",
+      "    use super::*;",
+      "",
+      "    #[test]",
+      "    fn ${1:it_works}() {",
+      "        ${0}",
+      "    }",
+      "}"
+    ],
+    "description": "Create a #[cfg(test)] mod tests block"
+  },
+  "Derive Attribute": {
+    "prefix": "derive",
+    "body": [
+      "#[derive(${1:Debug, Clone})]"
+    ],
+    "description": "Insert #[derive(...)] attribute"
+  },
+  "Println": {
+    "prefix": "println",
+    "body": [
+      "println!(\"${1:{:?}}\", ${2:value});"
+    ],
+    "description": "Print formatted output to stdout"
+  },
+  "Eprintln": {
+    "prefix": "eprintln",
+    "body": [
+      "eprintln!(\"${1:{:?}}\", ${2:value});"
+    ],
+    "description": "Print formatted output to stderr"
+  },
+  "Debug Macro": {
+    "prefix": "dbg",
+    "body": [
+      "dbg!(&${1:value});"
+    ],
+    "description": "Inspect a value with dbg!()"
+  },
+  "Allow Lint": {
+    "prefix": "allow",
+    "body": [
+      "#[allow(${1:dead_code})]"
+    ],
+    "description": "Insert #[allow(...)] attribute"
+  }
+}

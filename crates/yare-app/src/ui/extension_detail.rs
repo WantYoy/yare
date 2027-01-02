@@ -2,10 +2,11 @@ use std::path::PathBuf;
 
 use egui::{CornerRadius, Pos2, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2};
 use yare_plugin::{
-    GrammarEngine, InstalledPlugin, OpenVsxExtension, PluginFormat, PluginLspConfig, PluginSource,
+    GrammarEngine, InstalledPlugin, LspInstallMethod, OpenVsxExtension, PluginFormat,
+    PluginLspConfig, PluginSource, TargetEnvironment,
 };
 
-use crate::state::{ExtensionDetailState, ExtensionDetailTab};
+use crate::state::{ExtensionDetailState, ExtensionDetailTab, LspBinaryStatus};
 use crate::ui::plugins_panel::PluginRuntimeStatus;
 use crate::ui::theme;
 
@@ -29,9 +30,13 @@ pub enum ExtensionDetailAction {
         lsp: Option<Box<PluginLspConfig>>,
     },
     RestartLsp(String),
-    RunInstallServer {
+    ProbeEnvironment,
+    CheckLspBinary(String),
+    InstallLspServer {
+        plugin_id: String,
         plugin_name: String,
         command: String,
+        interactive: bool,
     },
 }
 
@@ -43,7 +48,10 @@ pub fn show_extension_detail(
     runtime_status: Option<&PluginRuntimeStatus>,
     active_theme_id: Option<&str>,
     remote_label: Option<&str>,
+    target_env: &TargetEnvironment,
+    binary_status: Option<&LspBinaryStatus>,
     is_installing: bool,
+    is_installing_lsp: bool,
 ) -> Option<ExtensionDetailAction> {
     let mut action = None;
     let t = theme::current();
@@ -433,20 +441,43 @@ pub fn show_extension_detail(
                                                 plugin.manifest.id.clone(),
                                             ));
                                         }
-                                        if let Some(cmd) = &lsp.install_command
-                                            && ui
-                                                .small_button(if remote_label.is_some() {
-                                                    "Install Server on Remote"
+                                        if is_installing_lsp {
+                                            ui.label(
+                                                RichText::new("Installing LSP...")
+                                                    .size(11.5)
+                                                    .color(t.accent_amber),
+                                            );
+                                        } else {
+                                            let plans = lsp.resolve_install_plans(target_env);
+                                            if let Some(plan) =
+                                                plans.iter().find(|p| p.recommended || p.available)
+                                            {
+                                                let btn_lbl = if remote_label.is_some() {
+                                                    format!("Install on Remote ({})", plan.badge)
                                                 } else {
-                                                    "Copy Server Install Cmd"
-                                                })
-                                                .on_hover_text(cmd)
-                                                .clicked()
-                                        {
-                                            action = Some(ExtensionDetailAction::RunInstallServer {
-                                                plugin_name: plugin.manifest.name.clone(),
-                                                command: cmd.clone(),
-                                            });
+                                                    format!("Install Locally ({})", plan.badge)
+                                                };
+                                                if ui
+                                                    .small_button(btn_lbl)
+                                                    .on_hover_text(format!(
+                                                        "{}\n\nCommand:\n{}",
+                                                        plan.label, plan.command
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    action = Some(
+                                                        ExtensionDetailAction::InstallLspServer {
+                                                            plugin_id: plugin.manifest.id.clone(),
+                                                            plugin_name: plugin
+                                                                .manifest
+                                                                .name
+                                                                .clone(),
+                                                            command: plan.command.clone(),
+                                                            interactive: plan.interactive,
+                                                        },
+                                                    );
+                                                }
+                                            }
                                         }
                                     });
                                 });
@@ -545,6 +576,9 @@ pub fn show_extension_detail(
                                             installed,
                                             runtime_status,
                                             remote_label,
+                                            target_env,
+                                            binary_status,
+                                            is_installing_lsp,
                                             &mut action,
                                         );
                                     }
@@ -845,19 +879,73 @@ fn show_features_tab(
             });
         }
     }
+
+    ui.add_space(12.0);
+    // Declarative Code Folding Rules
+    section_heading(ui, &format!("Code Folding Rules ({})", m.folding.len()));
+    if m.folding.is_empty() {
+        ui.label(RichText::new("None").size(12.0).color(t.text_muted));
+    } else {
+        for rule in &m.folding {
+            ui.horizontal_wrapped(|ui| {
+                let target = if rule.languages.is_empty() {
+                    "all".to_string()
+                } else {
+                    rule.languages.join(", ")
+                };
+                pill_badge(ui, &target, t.accent_cyan, t.bg_elevated);
+                ui.label(
+                    RichText::new(rule.summary_label())
+                        .monospace()
+                        .size(11.5)
+                        .color(t.text_primary),
+                );
+            });
+            ui.add_space(3.0);
+        }
+    }
+
+    ui.add_space(12.0);
+    // Quick Run Tasks
+    section_heading(ui, &format!("Quick Run Tasks ({})", m.tasks.len()));
+    if m.tasks.is_empty() {
+        ui.label(RichText::new("None").size(12.0).color(t.text_muted));
+    } else {
+        for task in &m.tasks {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&task.name)
+                        .strong()
+                        .size(12.0)
+                        .color(t.text_bright),
+                );
+                ui.label(
+                    RichText::new(&task.command)
+                        .monospace()
+                        .size(11.5)
+                        .color(t.accent_cyan),
+                );
+            });
+            ui.add_space(3.0);
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_lsp_remote_tab(
     ui: &mut egui::Ui,
     state: &mut ExtensionDetailState,
     installed: Option<&InstalledPlugin>,
     runtime_status: Option<&PluginRuntimeStatus>,
     remote_label: Option<&str>,
+    target_env: &TargetEnvironment,
+    binary_status: Option<&LspBinaryStatus>,
+    is_installing_lsp: bool,
     action: &mut Option<ExtensionDetailAction>,
 ) {
     let t = theme::current();
 
-    // Clear architecture explanation: local plugin metadata + remote cloud LSP server execution
+    // Clear architecture explanation + probed target environment summary
     egui::Frame::new()
         .fill(t.bg_elevated)
         .stroke(Stroke::new(1.0, t.border_strong))
@@ -865,7 +953,7 @@ fn show_lsp_remote_tab(
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("How Remote & Local LSP Works in yare")
+                RichText::new("Target Execution Environment & Remote-First LSP")
                     .size(13.0)
                     .strong()
                     .color(t.text_bright),
@@ -873,29 +961,58 @@ fn show_lsp_remote_tab(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "• Extension packages (.yare / .vsix) stay on your local client for UI themes, syntax highlighting, snippets, and docs.\n\
-                     • When connected to a remote cloud host, yare launches the LSP server binary directly on the remote host over SSH / Relay / P2P — all indexes and caches stay on the cloud host (zero local disk cache).\n\
-                     • Therefore, install the actual language server executable (e.g. `rust-analyzer`, `clangd`, `gopls`) on the remote cloud machine.",
+                    "• Extension packages (.yare / .vsix) stay on your client for themes, syntax highlighting, folding, and snippets.\n\
+                     • When connected remotely, yare probes the remote OS/arch/toolchains and installs/runs the LSP directly on the remote host (zero local disk cache).\n\
+                     • Prebuilt binaries downloaded by yare are placed in the target host's managed bin directory and automatically added to LSP PATH.",
                 )
                 .size(12.0)
                 .color(t.text_secondary),
             );
             ui.add_space(6.0);
             let target_line = match remote_label {
-                Some(host) => format!("Current execution target: Remote Host `{host}`"),
-                None => "Current execution target: Local Machine (not connected to a remote host)"
-                    .to_string(),
+                Some(host) => format!("Target: Remote `{host}` · {}", target_env.summary_label()),
+                None => format!("Target: Local Machine · {}", target_env.summary_label()),
             };
-            ui.label(
-                RichText::new(target_line)
-                    .size(12.0)
-                    .strong()
-                    .color(if remote_label.is_some() {
-                        t.accent_green
-                    } else {
-                        t.accent_cyan
-                    }),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(target_line)
+                        .size(12.0)
+                        .strong()
+                        .color(if remote_label.is_some() {
+                            t.accent_green
+                        } else {
+                            t.accent_cyan
+                        }),
+                );
+                if ui.small_button("Re-probe Env").clicked() {
+                    *action = Some(ExtensionDetailAction::ProbeEnvironment);
+                }
+                if let Some(plugin) = installed
+                    && plugin.manifest.lsp.is_some()
+                    && ui.small_button("Check Binary").clicked()
+                {
+                    *action = Some(ExtensionDetailAction::CheckLspBinary(
+                        plugin.manifest.id.clone(),
+                    ));
+                }
+            });
+            if let Some(bin_st) = binary_status {
+                ui.add_space(4.0);
+                let (msg, color) = match bin_st {
+                    LspBinaryStatus::Checking => {
+                        ("Binary check: probing target PATH...".to_string(), t.accent_amber)
+                    }
+                    LspBinaryStatus::Found(path) => {
+                        (format!("Binary check: ✓ Found `{path}`"), t.accent_green)
+                    }
+                    LspBinaryStatus::Missing => (
+                        "Binary check: ✕ Not found on target host — use an install method below."
+                            .to_string(),
+                        t.accent_red,
+                    ),
+                };
+                ui.label(RichText::new(msg).monospace().size(11.5).color(color));
+            }
         });
 
     ui.add_space(14.0);
@@ -908,6 +1025,148 @@ fn show_lsp_remote_tab(
         );
         return;
     };
+
+    // Environment-aware multi-strategy installer section
+    if let Some(lsp) = &plugin.manifest.lsp
+        && !lsp.install.is_empty()
+    {
+        section_heading(ui, &format!("Install Language Server ({})", lsp.install.len()));
+        if let Some(hint) = lsp.install_hint.as_deref().filter(|s| !s.trim().is_empty()) {
+            ui.label(RichText::new(hint).size(11.5).color(t.text_secondary));
+            ui.add_space(4.0);
+        }
+        let plans = lsp.resolve_install_plans(target_env);
+        for plan in plans {
+            egui::Frame::new()
+                .fill(if plan.recommended {
+                    t.bg_elevated
+                } else {
+                    t.bg_chrome
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if plan.recommended {
+                        t.accent_blue
+                    } else {
+                        t.border_subtle
+                    },
+                ))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        pill_badge(
+                            ui,
+                            &plan.badge,
+                            if plan.available {
+                                t.accent_cyan
+                            } else {
+                                t.text_muted
+                            },
+                            t.bg_editor,
+                        );
+                        if plan.recommended {
+                            pill_badge(ui, "Recommended", t.accent_green, t.bg_editor);
+                        }
+                        if plan.interactive {
+                            pill_badge(ui, "Interactive", t.accent_amber, t.bg_editor);
+                        }
+                        ui.label(
+                            RichText::new(&plan.label)
+                                .size(12.0)
+                                .strong()
+                                .color(if plan.available {
+                                    t.text_primary
+                                } else {
+                                    t.text_muted
+                                }),
+                        );
+                    });
+
+                    if let Some(reason) = &plan.reason {
+                        ui.label(
+                            RichText::new(format!("Unavailable: {reason}"))
+                                .size(11.0)
+                                .color(t.text_muted),
+                        );
+                    } else {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(&plan.command)
+                                .monospace()
+                                .size(10.5)
+                                .color(t.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if is_installing_lsp {
+                                ui.label(
+                                    RichText::new("Installing...")
+                                        .size(11.5)
+                                        .color(t.accent_amber),
+                                );
+                            } else {
+                                let primary_lbl = if plan.interactive {
+                                    "Run in Terminal"
+                                } else if remote_label.is_some() {
+                                    "Install on Remote"
+                                } else {
+                                    "Install Locally"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(primary_lbl).size(11.5).color(
+                                                if plan.recommended {
+                                                    t.text_on_accent
+                                                } else {
+                                                    t.text_primary
+                                                },
+                                            ),
+                                        )
+                                        .fill(if plan.recommended {
+                                            t.accent_blue
+                                        } else {
+                                            t.bg_elevated
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    *action = Some(ExtensionDetailAction::InstallLspServer {
+                                        plugin_id: plugin.manifest.id.clone(),
+                                        plugin_name: plugin.manifest.name.clone(),
+                                        command: plan.command.clone(),
+                                        interactive: plan.interactive,
+                                    });
+                                }
+                                if !plan.interactive
+                                    && remote_label.is_some()
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Run in Terminal")
+                                                    .size(11.0)
+                                                    .color(t.text_secondary),
+                                            )
+                                            .fill(t.bg_elevated),
+                                        )
+                                        .clicked()
+                                {
+                                    *action = Some(ExtensionDetailAction::InstallLspServer {
+                                        plugin_id: plugin.manifest.id.clone(),
+                                        plugin_name: plugin.manifest.name.clone(),
+                                        command: plan.command.clone(),
+                                        interactive: true,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                });
+            ui.add_space(5.0);
+        }
+        ui.add_space(10.0);
+    }
 
     section_heading(ui, "Language Server Binding (saved to yare-lsp.toml)");
     ui.label(
@@ -959,12 +1218,12 @@ fn show_lsp_remote_tab(
             );
             ui.end_row();
 
-            ui.label(RichText::new("Install Command:").color(t.text_primary));
+            ui.label(RichText::new("Custom Install Cmd:").color(t.text_primary));
             ui.add(
                 egui::TextEdit::singleline(&mut state.lsp_install_cmd)
                     .desired_width(340.0)
                     .font(egui::TextStyle::Monospace)
-                    .hint_text("Optional remote shell cmd, e.g. rustup component add rust-analyzer"),
+                    .hint_text("Optional custom command override (in addition to [[lsp.install]])"),
             );
             ui.end_row();
         });
@@ -1003,36 +1262,39 @@ fn show_lsp_remote_tab(
                     .split_whitespace()
                     .map(String::from)
                     .collect();
-                let install_command = Some(state.lsp_install_cmd.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                let existing = plugin.manifest.lsp.as_ref();
+                let mut install = existing.map(|l| l.install.clone()).unwrap_or_default();
+                install.retain(|m| !matches!(m, LspInstallMethod::Command { label, .. } if label.as_deref() == Some("Custom override")));
+                let custom_cmd = state.lsp_install_cmd.trim();
+                if !custom_cmd.is_empty() {
+                    install.insert(
+                        0,
+                        LspInstallMethod::Command {
+                            label: Some("Custom override".to_string()),
+                            command: custom_cmd.to_string(),
+                            os: Vec::new(),
+                            arch: Vec::new(),
+                            requires: Vec::new(),
+                            interactive: false,
+                        },
+                    );
+                }
                 Some(PluginLspConfig {
                     command: cmd,
                     args,
                     languages,
-                    fallback_commands: plugin
-                        .manifest
-                        .lsp
-                        .as_ref()
+                    fallback_commands: existing
                         .map(|l| l.fallback_commands.clone())
                         .unwrap_or_default(),
-                    initialization_options: plugin
-                        .manifest
-                        .lsp
-                        .as_ref()
-                        .and_then(|l| l.initialization_options.clone()),
+                    env: existing.map(|l| l.env.clone()).unwrap_or_default(),
+                    extra_paths: existing.map(|l| l.extra_paths.clone()).unwrap_or_default(),
+                    platform: existing.map(|l| l.platform.clone()).unwrap_or_default(),
+                    initialization_options: existing.and_then(|l| l.initialization_options.clone()),
+                    settings: existing.and_then(|l| l.settings.clone()),
                     trigger_characters: triggers,
-                    root_markers: plugin
-                        .manifest
-                        .lsp
-                        .as_ref()
-                        .map(|l| l.root_markers.clone())
-                        .unwrap_or_default(),
-                    install_command,
-                    install_hint: plugin
-                        .manifest
-                        .lsp
-                        .as_ref()
-                        .and_then(|l| l.install_hint.clone()),
+                    root_markers: existing.map(|l| l.root_markers.clone()).unwrap_or_default(),
+                    install,
+                    install_hint: existing.and_then(|l| l.install_hint.clone()),
                 })
             };
             *action = Some(ExtensionDetailAction::SaveLspConfig {
@@ -1058,27 +1320,6 @@ fn show_lsp_remote_tab(
                 plugin_id: plugin.manifest.id.clone(),
                 lsp: None,
             });
-        }
-
-        if !state.lsp_install_cmd.trim().is_empty() {
-            let btn = if remote_label.is_some() {
-                "Run Install Cmd on Remote Terminal"
-            } else {
-                "Copy Install Cmd"
-            };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(btn).size(12.0).color(t.accent_cyan))
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0, t.border_strong)),
-                )
-                .clicked()
-            {
-                *action = Some(ExtensionDetailAction::RunInstallServer {
-                    plugin_name: plugin.manifest.name.clone(),
-                    command: state.lsp_install_cmd.trim().to_string(),
-                });
-            }
         }
     });
 

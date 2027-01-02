@@ -1,0 +1,67 @@
+id = "yare.sweetline-python"
+name = "Python (SweetLine)"
+version = "1.1.0"
+description = "SweetLine incremental syntax highlighting, code folding, and editor configuration for Python (.py, .pyi, .pyw)."
+author = "yare / SweetLine"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+categories = ["Programming Languages", "Syntax Highlighting"]
+readme = "./README.md"
+
+[[languages]]
+id = "python"
+aliases = ["Python", "py"]
+extensions = ["py", "pyi", "pyw"]
+configuration = "./language-configuration.json"
+
+[[grammars]]
+engine = "sweetline"
+language = "python"
+name = "python"
+path = "./syntaxes/python.json"
+inline_style = false
+
+# Multi-line triple-quoted docstrings / string blocks
+[[folding]]
+kind = "comment"
+start = '"""'
+end = '"""'
+nested = false
+opaque = true
+prefix = '"""'
+collapsed_text = '… """'
+
+[[folding]]
+kind = "comment"
+start = "'''"
+end = "'''"
+nested = false
+opaque = true
+prefix = "'''"
+collapsed_text = "… '''"
+
+# Consecutive `import` / `from ... import` groups -> `import …` or `from …`
+[[folding]]
+kind = "imports"
+group = '^\s*(?:import|from)\b'
+prefix = "import"
+
+[[folding]]
+kind = "imports"
+prefix = "from"
+
+# Consecutive `#` comments (excluding `# region` / `# endregion` markers)
+[[folding]]
+kind = "comment"
+group = '^\s*#(?!\s*(?:end)?region\b)'
+prefix = "#"
+
+# Multi-line bracketed expressions (tuples, lists, dicts, calls)
+[[folding]]
+delimiters = ["(", ")"]
+
+[[folding]]
+delimiters = ["[", "]"]
+
+[[folding]]
+delimiters = ["{", "}"]

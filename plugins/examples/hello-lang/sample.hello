@@ -1,0 +1,34 @@
+/*
+ * HelloLang 插件示例测试文件（可直接用 yare 打开体验高亮与全部代码折叠模式）
+ * 本块注释支持折叠展示定制（由 plugin.toml 的 prefix + collapsed_text 控制）
+ */
+
+import std.io;
+import std.fmt;
+import std.time;
+
+// == 核心逻辑（一级章节折叠）
+
+/// 打印问候语
+/// 连续多行 /// 文档注释折叠后显示为：/// …
+fn greet(name) {
+    let message = "Hello, { not a brace }";
+    // } 注释中的右花括号不会破坏块折叠
+    return message;
+}
+
+// === 工具函数（二级章节折叠，嵌套在 == 之内）
+
+// #region Helpers（来自 language-configuration.json 的 folding.markers）
+fn add(a, b) {
+let sum = a + b;
+return sum;
+}
+// #endregion
+
+// == 内嵌文档围栏示例
+
+```
+// === 围栏内部的章节标记会被 opaque 屏蔽，不会误折叠
+raw notes inside fence
+```

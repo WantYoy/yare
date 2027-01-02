@@ -2,9 +2,13 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use yare_plugin::{GrammarEngine, PluginRegistry, PluginSource, install_extension_file};
+use yare_plugin::{
+    FoldRule, GrammarEngine, HostOs, LanguageConfiguration, PluginRegistry, PluginSource,
+    install_extension_file, parse_remote_probe_output,
+};
 use yare_syntax::{
-    ExternalGrammarSpec, GrammarBackend, SyntaxEngine, TokenColorRuleInput, TokenPalette,
+    ExternalGrammarSpec, FoldingRuleSpec, GrammarBackend, LanguageFoldingContext, SyntaxEngine,
+    TokenColorRuleInput, TokenPalette, analyze_structure_with_rules,
 };
 
 fn dist_dir() -> PathBuf {
@@ -453,19 +457,27 @@ fn yare_rust_analyzer_package_pairs_cleanly_with_sweetline_rust() {
     assert_eq!(grammars.len(), 1);
     assert_eq!(grammars[0].id, "yare.sweetline-rust::sweetline::rust");
 
-    // 3. LSP resolves directly to `rust-analyzer` with cargo/procMacro initializationOptions
+    // 3. LSP resolves directly to `rust-analyzer` with cargo/procMacro init opts, settings,
+    //    cross-platform launch command, multi-strategy install plans, and Cargo tasks
     let lsp = reg
         .resolve_lsp_for_path("/cloud/proj/src/lib.rs")
         .expect("rust-analyzer LSP resolved");
     assert_eq!(lsp.plugin_id, "yare.rust-analyzer");
     assert_eq!(lsp.language_id, "rust");
     assert_eq!(lsp.command, "rust-analyzer");
-    assert!(lsp.unix_launch_command.contains("rust-analyzer"));
-    assert!(lsp.unix_launch_command.contains("rustup run stable rust-analyzer"));
-    assert_eq!(
-        lsp.install_command.as_deref(),
-        Some("rustup component add rust-analyzer")
+
+    let linux_env = parse_remote_probe_output(
+        "YARE_OS=Linux\nYARE_ARCH=x86_64\nYARE_UID=1000\nYARE_HOME=/home/dev\nYARE_TOOLS=rustup curl gzip\n",
     );
+    let linux_launch = lsp.launch_command_for(&linux_env);
+    assert!(linux_launch.contains("rust-analyzer"));
+    assert!(linux_launch.contains("rustup run stable rust-analyzer"));
+    assert!(linux_launch.contains("/home/dev/.local/share/yare/bin"));
+
+    let plans = lsp.resolve_install_plans(&linux_env);
+    assert!(plans.iter().any(|p| p.recommended && p.badge == "rustup" && p.command.contains("rustup component add 'rust-analyzer'")));
+    assert!(plans.iter().any(|p| p.available && p.badge == "GitHub Release" && !p.interactive));
+
     let init = lsp
         .initialization_options
         .expect("initialization_options present");
@@ -475,8 +487,10 @@ fn yare_rust_analyzer_package_pairs_cleanly_with_sweetline_rust() {
         init["cargo"]["buildScripts"]["enable"],
         serde_json::json!(true)
     );
+    let settings = lsp.settings.expect("workspace settings present");
+    assert_eq!(settings["rust-analyzer"]["checkOnSave"], serde_json::json!(true));
 
-    // 4. Rust snippets loaded cleanly
+    // 4. Rust snippets & Cargo Quick Run tasks loaded cleanly
     let snippets = reg.snippets_for_language("rust");
     assert!(
         snippets.len() >= 10,
@@ -486,5 +500,383 @@ fn yare_rust_analyzer_package_pairs_cleanly_with_sweetline_rust() {
     assert!(snippets.iter().any(|s| s.prefixes.iter().any(|p| p == "fn")));
     assert!(snippets.iter().any(|s| s.prefixes.iter().any(|p| p == "tmod")));
 
+    let tasks = reg.tasks_for_language(Some("rust"), Some(HostOs::Linux));
+    assert!(tasks.iter().any(|t| t.name == "Cargo Check"));
+    assert!(tasks.iter().any(|t| t.name == "Cargo Test"));
+
     let _ = fs::remove_dir_all(&plugins_dir);
+}
+
+#[test]
+fn all_six_official_lsp_yare_packages_resolve_cross_platform_installers_and_tasks() {
+    let plugins_dir = fresh_temp_dir("all-lsp-packages");
+    for archive in [
+        "yare-rust-analyzer.yare",
+        "yare-clangd.yare",
+        "yare-gopls.yare",
+        "yare-basedpyright.yare",
+        "yare-marksman.yare",
+        "yare-typescript.yare",
+    ] {
+        install_extension_file(&plugins_dir, &dist_dir().join(archive))
+            .unwrap_or_else(|e| panic!("failed to install {archive}: {e:#}"));
+    }
+
+    let reg = PluginRegistry::discover(Some(&plugins_dir), &[], &HashSet::new());
+    assert!(reg.load_errors().is_empty(), "{:?}", reg.load_errors());
+    assert_eq!(reg.plugins().len(), 6);
+
+    let linux_env = parse_remote_probe_output(
+        "YARE_OS=Linux\nYARE_ARCH=x86_64\nYARE_UID=1000\nYARE_HOME=/home/dev\nYARE_DISTRO=ubuntu\nYARE_TOOLS=rustup go uv npm curl gzip unzip tar apt-get sudo\n",
+    );
+    let win_env = parse_remote_probe_output(
+        "YARE_OS=windows\nYARE_ARCH=AMD64\nYARE_HOME=C:\\Users\\dev\nYARE_MANAGED_BIN=C:\\Users\\dev\\AppData\\Local\\yare\\bin\nYARE_TOOLS=rustup go uv npm winget scoop\n",
+    );
+
+    let cases = [
+        ("src/main.rs", "yare.rust-analyzer", "rustup", "rustup"),
+        ("src/main.cpp", "yare.clangd", "GitHub Release", "GitHub Release"),
+        ("cmd/app/main.go", "yare.gopls", "go", "go"),
+        ("app.py", "yare.basedpyright", "uv", "uv"),
+        ("docs/README.md", "yare.marksman", "GitHub Release", "GitHub Release"),
+        ("src/index.ts", "yare.typescript", "npm", "npm"),
+    ];
+
+    for (file, expected_id, expected_linux_badge, expected_win_badge) in cases {
+        let lsp = reg
+            .resolve_lsp_for_path(file)
+            .unwrap_or_else(|| panic!("expected LSP for {file}"));
+        assert_eq!(lsp.plugin_id, expected_id);
+        assert!(!lsp.root_markers.is_empty(), "{expected_id} missing root_markers");
+
+        let linux_plans = lsp.resolve_install_plans(&linux_env);
+        let linux_rec = linux_plans
+            .iter()
+            .find(|p| p.recommended)
+            .unwrap_or_else(|| panic!("{expected_id} has no recommended Linux plan: {linux_plans:?}"));
+        assert_eq!(linux_rec.badge, expected_linux_badge, "{expected_id} linux plan");
+        assert!(!linux_rec.command.is_empty());
+
+        let win_plans = lsp.resolve_install_plans(&win_env);
+        let win_rec = win_plans
+            .iter()
+            .find(|p| p.recommended)
+            .unwrap_or_else(|| panic!("{expected_id} has no recommended Windows plan: {win_plans:?}"));
+        assert_eq!(win_rec.badge, expected_win_badge, "{expected_id} windows plan");
+        assert!(!win_rec.command.is_empty());
+    }
+
+    // Verify OS-filtered tasks for Python (`python3` on Linux vs `python` on Windows)
+    let py_linux_tasks = reg.tasks_for_language(Some("python"), Some(HostOs::Linux));
+    assert!(py_linux_tasks.iter().any(|t| t.command.contains("python3")));
+    assert!(!py_linux_tasks.iter().any(|t| t.command == "python \"{file}\""));
+
+    let py_win_tasks = reg.tasks_for_language(Some("python"), Some(HostOs::Windows));
+    assert!(py_win_tasks.iter().any(|t| t.command == "python \"{file}\""));
+    assert!(!py_win_tasks.iter().any(|t| t.command.contains("python3")));
+
+    let _ = fs::remove_dir_all(&plugins_dir);
+}
+
+fn to_folding_ctx(cfg: &LanguageConfiguration) -> LanguageFoldingContext {
+    LanguageFoldingContext {
+        line_comment: cfg.line_comment.clone(),
+        block_comment: cfg.block_comment.clone(),
+        single_quote_strings: cfg.auto_closing_pairs.contains(&('\'', '\'')),
+        backtick_strings: cfg.auto_closing_pairs.contains(&('`', '`')),
+        off_side: cfg.folding.as_ref().is_some_and(|f| f.off_side),
+        start_marker: cfg.folding.as_ref().and_then(|f| f.start_marker.clone()),
+        end_marker: cfg.folding.as_ref().and_then(|f| f.end_marker.clone()),
+    }
+}
+
+fn to_folding_specs(rules: &[FoldRule]) -> Vec<FoldingRuleSpec> {
+    rules
+        .iter()
+        .map(|r| FoldingRuleSpec {
+            kind: r.kind.clone(),
+            start: r.start.clone(),
+            end: r.end.clone(),
+            nested: r.nested,
+            include_end: r.include_end,
+            opaque: r.opaque,
+            fence: r.fence.clone(),
+            group: r.group.clone(),
+            min_lines: r.min_lines,
+            section: r.section.clone(),
+            delimiters: r.delimiters.clone(),
+            prefix: r.prefix.clone(),
+            replace_line: r.replace_line,
+            collapsed_text: r.collapsed_text.clone(),
+        })
+        .collect()
+}
+
+fn analyze_file_with_registry(
+    reg: &PluginRegistry,
+    file_path: &str,
+    src: &str,
+) -> yare_syntax::StructureAnalysis {
+    let lang = reg
+        .resolve_language_for_path(file_path)
+        .unwrap_or_else(|| panic!("no language resolved for {file_path}"));
+    let ctx = lang.configuration.as_ref().map(to_folding_ctx);
+    let specs = to_folding_specs(&reg.folding_rules_for_language(&lang.id));
+    analyze_structure_with_rules(src, 4, ctx.as_ref(), &specs)
+}
+
+#[test]
+fn all_packaged_language_plugins_provide_complete_declarative_code_folding() {
+    let plugins_dir = fresh_temp_dir("folding-all");
+    for archive in [
+        "yare-sweetline-rust.yare",
+        "yare-rust-analyzer.yare",
+        "yare-sweetline-python.yare",
+        "yare-sweetline-golang.yare",
+        "yare-sweetline-markdown.yare",
+        "yare-sweetline-cpp.yare",
+    ] {
+        install_extension_file(&plugins_dir, &dist_dir().join(archive))
+            .unwrap_or_else(|e| panic!("failed to install {archive}: {e:#}"));
+    }
+
+    let reg = PluginRegistry::discover(Some(&plugins_dir), &[], &HashSet::new());
+    assert!(reg.load_errors().is_empty(), "{:?}", reg.load_errors());
+
+    // 1. Rust: `//!`, `use`, `/* ... */`, `///`, `// #region`, and unindented `{ ... }`
+    let rust_src = "\
+//! Module doc 1
+//! Module doc 2
+
+use std::fs;
+use std::io;
+
+/*
+ * Block comment
+ */
+
+// #region Demo
+/// Doc line 1
+/// Doc line 2
+fn run<'a>(s: &'a str) {
+let c = '{';
+println!(\"{s} {c}\");
+}
+// #endregion
+";
+    let rust = analyze_file_with_registry(&reg, "src/lib.rs", rust_src);
+    assert!(rust.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 1 && r.start_column == Some(3)));
+    assert!(rust.fold_regions.iter().any(|r| r.start_line == 3 && r.end_line == 4 && r.start_column == Some(3)));
+    assert!(rust.fold_regions.iter().any(|r| r.start_line == 6 && r.end_line == 8 && r.collapsed_text.as_deref() == Some("… */")));
+    assert!(rust.fold_regions.iter().any(|r| r.start_line == 10 && r.end_line == 17));
+    assert!(rust.fold_regions.iter().any(|r| r.start_line == 11 && r.end_line == 12 && r.start_column == Some(3)));
+    assert!(rust.fold_regions.iter().any(|r| r.start_line == 13 && r.end_line == 15));
+
+    // 2. Python: `from`/`import` group, `# region`, `def`, `"""..."""` docstring, `#` comments
+    let py_src = "\
+# Header 1
+# Header 2
+from pathlib import Path
+import os
+
+# region Core
+def greet():
+    \"\"\"
+    Multi-line docstring
+    \"\"\"
+    return 1
+# endregion
+";
+    let py = analyze_file_with_registry(&reg, "app.py", py_src);
+    assert!(py.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 1 && r.start_column == Some(1)));
+    assert!(py.fold_regions.iter().any(|r| r.start_line == 2 && r.end_line == 3 && r.start_column == Some(4)));
+    assert!(py.fold_regions.iter().any(|r| r.start_line == 5 && r.end_line == 11));
+    assert!(py.fold_regions.iter().any(|r| r.start_line == 6 && r.end_line == 10));
+    assert!(py.fold_regions.iter().any(|r| r.start_line == 7 && r.end_line == 9 && r.collapsed_text.as_deref() == Some("… \"\"\"")));
+
+    // 3. Go + go.mod: `/* ... */`, `import (...)`, `{ ... }`, and `require (...)`
+    let go_src = "\
+/*
+Header comment
+*/
+package main
+
+import (
+\t\"fmt\"
+\t\"os\"
+)
+
+func main() {
+\tfmt.Println(os.Args)
+}
+";
+    let go = analyze_file_with_registry(&reg, "main.go", go_src);
+    assert!(go.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 2 && r.collapsed_text.as_deref() == Some("… */")));
+    assert!(go.fold_regions.iter().any(|r| r.start_line == 5 && r.end_line == 8 && r.collapsed_text.as_deref() == Some("… )")));
+    assert!(go.fold_regions.iter().any(|r| r.start_line == 10 && r.end_line == 11));
+
+    let gomod_src = "module demo\n\nrequire (\n\texample.com/a v1.0.0\n\texample.com/b v1.2.0\n)\n";
+    let gomod = analyze_file_with_registry(&reg, "go.mod", gomod_src);
+    assert!(gomod.fold_regions.iter().any(|r| r.start_line == 2 && r.end_line == 4));
+
+    // 4. Markdown: ATX headings, opaque fenced code block, HTML comments, `<!-- #region -->`
+    let md_src = "\
+# Guide
+
+Intro.
+
+## Example
+
+```python
+# not a heading
+print(1)
+```
+
+<!--
+note
+-->
+
+## End
+
+Bye.
+";
+    let md = analyze_file_with_registry(&reg, "README.md", md_src);
+    assert!(md.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 17));
+    assert!(md.fold_regions.iter().any(|r| r.start_line == 4 && r.end_line == 13));
+    assert!(md.fold_regions.iter().any(|r| r.start_line == 6 && r.end_line == 9));
+    assert!(!md.fold_regions.iter().any(|r| r.start_line == 7), "opaque fence leaked heading fold: {:?}", md.fold_regions);
+    assert!(md.fold_regions.iter().any(|r| r.start_line == 11 && r.end_line == 13 && r.collapsed_text.as_deref() == Some("… -->")));
+    assert!(md.fold_regions.iter().any(|r| r.start_line == 15 && r.end_line == 17));
+
+    // 5. C/C++: `#include`, `#ifdef..#endif`, `#pragma region`, unindented `namespace`, `/* ... */`
+    let cpp_src = "\
+/*
+ * License
+ */
+#include <iostream>
+#include <vector>
+
+#ifdef DEBUG
+int dbg = 1;
+#endif
+
+#pragma region Core
+namespace demo {
+int value = 1;
+int other = 2;
+}
+#pragma endregion
+";
+    let cpp = analyze_file_with_registry(&reg, "main.cpp", cpp_src);
+    assert!(cpp.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 2 && r.collapsed_text.as_deref() == Some("… */")));
+    assert!(cpp.fold_regions.iter().any(|r| r.start_line == 3 && r.end_line == 4 && r.start_column == Some(8)));
+    assert!(cpp.fold_regions.iter().any(|r| r.start_line == 6 && r.end_line == 7));
+    assert!(cpp.fold_regions.iter().any(|r| r.start_line == 10 && r.end_line == 15));
+    assert!(cpp.fold_regions.iter().any(|r| r.start_line == 11 && r.end_line == 13));
+
+    let _ = fs::remove_dir_all(&plugins_dir);
+}
+
+#[test]
+fn hello_lang_plugin_example_loads_highlights_and_folds_sample_file() {
+    let example_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples");
+    let hello_dir = example_root.join("hello-lang");
+    assert!(hello_dir.join("plugin.toml").is_file());
+
+    // Copy `hello-lang/` into a fresh plugins dir to verify unpacked directory loading (zero packing required)
+    let plugins_dir = fresh_temp_dir("hello-lang-example");
+    let dest = plugins_dir.join("example.hello-lang");
+    copy_dir_recursive(&hello_dir, &dest);
+
+    let reg = PluginRegistry::discover(Some(&plugins_dir), &[], &HashSet::new());
+    assert!(reg.load_errors().is_empty(), "{:?}", reg.load_errors());
+    let plugin = reg
+        .get_plugin("example.hello-lang")
+        .expect("hello-lang loaded");
+    assert!(plugin.manifest.readme_path.as_deref().is_some_and(Path::is_file));
+    assert_eq!(plugin.manifest.grammars.len(), 1);
+    assert_eq!(plugin.manifest.themes.len(), 1);
+    assert_eq!(plugin.manifest.snippets.len(), 1);
+    assert!(plugin.manifest.folding.len() >= 5);
+
+    // Load its theme + compile its SweetLine grammar + highlight `sample.hello`
+    let theme = reg
+        .load_theme("example.hello-lang::Hello Example Dark")
+        .expect("load Hello Example Dark");
+    let rules: Vec<TokenColorRuleInput> = theme
+        .token_colors
+        .iter()
+        .map(|r| TokenColorRuleInput {
+            scopes: r.scopes.clone(),
+            foreground: r.foreground.clone(),
+            background: r.background.clone(),
+            font_style: r.font_style.clone(),
+        })
+        .collect();
+    let palette = TokenPalette::from_vscode_rules(&rules);
+    let mut engine = SyntaxEngine::new();
+    let warnings = engine.rebuild(&to_syntax_specs(&reg), &palette);
+    assert!(warnings.is_empty(), "hello-lang warnings: {warnings:?}");
+
+    let sample_src = fs::read_to_string(hello_dir.join("sample.hello")).expect("read sample.hello");
+    let gid = reg.matching_grammars_for_path("sample.hello")[0].id.clone();
+    let spans = engine.highlight_with_grammar(&gid, &sample_src, &palette);
+    assert!(spans.len() >= 5, "expected rich syntax spans: {spans:?}");
+    assert!(
+        !spans
+            .iter()
+            .flat_map(|(_, row)| row.iter())
+            .any(|s| s.style_id == palette.deprecated_style_id()),
+        "hello-lang emitted deprecated style ID"
+    );
+
+    // Verify snippets
+    let snippets = reg.snippets_for_language("hello");
+    assert_eq!(snippets.len(), 3);
+
+    // Verify ALL declarative folding modes on `sample.hello`
+    let folded = analyze_file_with_registry(&reg, "sample.hello", &sample_src);
+    // Block comment `/* ... */` (lines 0..=3) -> `/* … */`
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 3 && r.collapsed_text.as_deref() == Some("… */")));
+    // Consecutive `import` group (lines 5..=7) -> `import …`
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 5 && r.end_line == 7 && r.start_column == Some(6)));
+    // Level-2 section `// == 核心逻辑` (line 9..=26)
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 9 && r.end_line == 26));
+    // Consecutive `///` doc comments (lines 11..=12) -> `/// …`
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 11 && r.end_line == 12 && r.start_column == Some(3)));
+    // `fn greet(name) { ... }` (lines 13..=16) ignoring `{` in string and `}` in comment
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 13 && r.end_line == 16));
+    // Nested level-3 section `// === 工具函数` (line 19..=26)
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 19 && r.end_line == 26));
+    // `// #region Helpers` .. `// #endregion` (lines 21..=26)
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 21 && r.end_line == 26));
+    // Unindented `fn add(a, b) { ... }` (lines 22..=24)
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 22 && r.end_line == 24));
+    // Opaque fence block (lines 30..=33) suppressing inner `// ===` on line 31
+    assert!(folded.fold_regions.iter().any(|r| r.start_line == 30 && r.end_line == 33));
+    assert!(
+        !folded.fold_regions.iter().any(|r| r.start_line == 31),
+        "fence must mask inner section header on line 31: {:?}",
+        folded.fold_regions
+    );
+
+    let _ = fs::remove_dir_all(&plugins_dir);
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }

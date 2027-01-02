@@ -76,12 +76,14 @@ pub struct LspClient {
 
 impl LspClient {
     /// Starts an LSP client on top of `transport` and completes the `initialize` -> `initialized` handshake.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         mut transport: LspTransport,
         root_uri: &str,
         workspace_folders: Vec<LspWorkspaceFolder>,
         server_name: String,
         initialization_options: Option<Value>,
+        workspace_settings: Option<Value>,
         extra_trigger_chars: Vec<String>,
         event_tx: mpsc::UnboundedSender<LspEvent>,
     ) -> Result<Arc<Self>> {
@@ -98,6 +100,7 @@ impl LspClient {
         let pending_reader = Arc::clone(&pending);
         let reply_tx = stdin_tx.clone();
         let events_reader = event_tx.clone();
+        let settings_reader = Arc::new(workspace_settings.unwrap_or_else(|| json!({})));
         let recent_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let stderr_reader = Arc::clone(&recent_stderr);
 
@@ -115,6 +118,7 @@ impl LspClient {
                                         &pending_reader,
                                         &reply_tx,
                                         &events_reader,
+                                        &settings_reader,
                                     )
                                     .await;
                                 }
@@ -1748,6 +1752,7 @@ async fn handle_incoming_message(
     pending: &PendingMap,
     reply_tx: &mpsc::UnboundedSender<Vec<u8>>,
     event_tx: &mpsc::UnboundedSender<LspEvent>,
+    workspace_settings: &Value,
 ) {
     let has_method = msg.get("method").and_then(Value::as_str);
     let has_id = msg.get("id").filter(|v| !v.is_null());
@@ -1775,13 +1780,21 @@ async fn handle_incoming_message(
         (Some(method), Some(id_val)) => {
             let result = match method {
                 "workspace/configuration" => {
-                    let count = msg
+                    let items = msg
                         .get("params")
                         .and_then(|p| p.get("items"))
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(1);
-                    Value::Array(vec![Value::Object(Default::default()); count])
+                        .and_then(Value::as_array);
+                    let values: Vec<Value> = match items {
+                        Some(arr) => arr
+                            .iter()
+                            .map(|item| {
+                                let section = item.get("section").and_then(Value::as_str);
+                                resolve_configuration_section(workspace_settings, section)
+                            })
+                            .collect(),
+                        None => vec![resolve_configuration_section(workspace_settings, None)],
+                    };
+                    Value::Array(values)
                 }
                 "workspace/applyEdit" => {
                     if let Some(edit) = msg
@@ -1859,4 +1872,30 @@ async fn handle_incoming_message(
         },
         (None, None) => {}
     }
+}
+
+/// Resolves an LSP `workspace/configuration` item section (e.g. `"rust-analyzer"`,
+/// `"basedpyright.analysis"`, or `None`) against plugin-supplied `[lsp.settings]`.
+pub(crate) fn resolve_configuration_section(settings: &Value, section: Option<&str>) -> Value {
+    let Some(section) = section.map(str::trim).filter(|s| !s.is_empty()) else {
+        return if settings.is_object() {
+            settings.clone()
+        } else {
+            json!({})
+        };
+    };
+
+    if let Some(exact) = settings.get(section) {
+        return exact.clone();
+    }
+
+    let mut cur = settings;
+    for part in section.split('.') {
+        if let Some(next) = cur.get(part) {
+            cur = next;
+        } else {
+            return json!({});
+        }
+    }
+    cur.clone()
 }

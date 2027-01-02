@@ -1,0 +1,130 @@
+id = "yare.rust-analyzer"
+name = "rust-analyzer (yare)"
+version = "1.2.0"
+description = "Native yare Rust IDE support via rust-analyzer LSP: completion, diagnostics, hover, go-to-definition, formatting, semantic tokens, code folding, Cargo tasks, and Rust snippets. Runs directly on remote cloud hosts with zero local cache."
+author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+homepage = "https://rust-analyzer.github.io/"
+categories = ["Programming Languages", "Formatters", "Linters", "Snippets"]
+keywords = ["rust", "lsp", "rust-analyzer", "cargo", "remote"]
+readme = "./README.md"
+
+[[languages]]
+id = "rust"
+aliases = ["Rust", "rs"]
+extensions = ["rs"]
+configuration = "./language-configuration.json"
+
+[[snippets]]
+language = "rust"
+path = "./snippets/rust.json"
+
+[[folding]]
+kind = "comment"
+start = '^\s*/\*'
+end = '\*/'
+nested = true
+opaque = true
+prefix = "/*"
+collapsed_text = "… */"
+
+[[folding]]
+kind = "imports"
+group = '^\s*(?:pub(?:\([^)]*\))?\s+)?use\b'
+prefix = "use"
+
+[[folding]]
+kind = "comment"
+group = '^\s*//!'
+prefix = "//!"
+
+[[folding]]
+kind = "comment"
+group = '^\s*///'
+prefix = "///"
+
+[[folding]]
+kind = "comment"
+group = '^\s*//(?![/!])(?!\s*#?(?:end)?region\b)'
+prefix = "//"
+
+[[folding]]
+delimiters = ["{", "}"]
+
+[[tasks]]
+name = "Cargo Check"
+command = "cargo check"
+description = "Type-check the Rust workspace"
+
+[[tasks]]
+name = "Cargo Test"
+command = "cargo test"
+description = "Run Rust unit and integration tests"
+
+[[tasks]]
+name = "Cargo Run"
+command = "cargo run"
+description = "Build and run the active binary crate"
+
+[[tasks]]
+name = "Cargo Clippy"
+command = "cargo clippy --all-targets -- -D warnings"
+description = "Run Clippy lints strictly"
+
+[lsp]
+command = "rust-analyzer"
+args = []
+languages = ["rust"]
+fallback_commands = ["rustup run stable rust-analyzer"]
+trigger_characters = [".", ":"]
+root_markers = ["Cargo.lock", "Cargo.toml", ".git"]
+install_hint = "Automatically adapts to rustup, prebuilt GitHub Release binaries (no rustup/root needed), Homebrew, or Pacman."
+
+[[lsp.install]]
+kind = "package"
+manager = "rustup"
+package = "rust-analyzer"
+
+[[lsp.install]]
+kind = "github_release"
+repo = "rust-lang/rust-analyzer"
+binary = "rust-analyzer"
+label = "Download prebuilt rust-analyzer binary (GitHub Release)"
+
+[lsp.install.assets]
+"linux-x86_64" = { file = "rust-analyzer-x86_64-unknown-linux-gnu.gz", archive = "gz" }
+"linux-aarch64" = { file = "rust-analyzer-aarch64-unknown-linux-gnu.gz", archive = "gz" }
+"windows-x86_64" = { file = "rust-analyzer-x86_64-pc-windows-msvc.zip", archive = "zip", bin_path = "rust-analyzer.exe" }
+"macos-aarch64" = { file = "rust-analyzer-aarch64-apple-darwin.gz", archive = "gz" }
+
+[[lsp.install]]
+kind = "package"
+manager = "brew"
+package = "rust-analyzer"
+
+[[lsp.install]]
+kind = "package"
+manager = "pacman"
+package = "rust-analyzer"
+
+[lsp.initialization_options]
+checkOnSave = true
+
+[lsp.initialization_options.cargo]
+buildScripts = { enable = true }
+
+[lsp.initialization_options.procMacro]
+enable = true
+
+[lsp.initialization_options.check]
+command = "check"
+
+[lsp.settings."rust-analyzer"]
+checkOnSave = true
+
+[lsp.settings."rust-analyzer".cargo]
+buildScripts = { enable = true }
+
+[lsp.settings."rust-analyzer".procMacro]
+enable = true

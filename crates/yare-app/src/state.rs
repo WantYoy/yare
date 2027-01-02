@@ -12,7 +12,7 @@ use yare_lsp::{
     LspProgress, LspRange, LspRefreshKind, LspSemanticToken, LspSemanticTokensEdit, LspSeverity,
     LspSignatureHelp, LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol,
 };
-use yare_plugin::{OpenVsxExtension, OpenVsxExtensionDetails};
+use yare_plugin::{OpenVsxExtension, OpenVsxExtensionDetails, TargetEnvironment};
 use yare_remote::{
     ConnectionInfo, HostKeyPrompt, HostProfile, MachineInfo, PtyWriter, RemoteBackend, RemoteEntry,
 };
@@ -395,6 +395,13 @@ pub struct PathPromptState {
     pub request_focus: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspBinaryStatus {
+    Checking,
+    Found(String),
+    Missing,
+}
+
 pub enum AppEvent {
     DialogFinished {
         kind: DialogKind,
@@ -466,6 +473,18 @@ pub enum AppEvent {
         plugin_id: String,
         root_dir: String,
         open_as_workspace: bool,
+    },
+    RemoteEnvProbed(TargetEnvironment),
+    LspBinaryChecked {
+        key: LspKey,
+        found_path: Option<String>,
+    },
+    LspInstallFinished {
+        plugin_id: String,
+        plugin_name: String,
+        scope: LspScope,
+        ok: bool,
+        detail: String,
     },
     LspServerFailed {
         key: LspKey,

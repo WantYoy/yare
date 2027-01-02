@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::jsonc::parse_jsonc;
 use crate::vsix::load_language_configuration;
 use crate::{
-    FoldDisplayRule, GrammarContribution, GrammarEngine, PluginLanguage, PluginLspConfig,
-    PluginManifest, SnippetContribution, ThemeContribution, dir_size_bytes, find_doc_file,
+    FoldRule, GrammarContribution, GrammarEngine, PluginLanguage, PluginLspConfig, PluginManifest,
+    PluginTask, SnippetContribution, ThemeContribution, dir_size_bytes, find_doc_file,
     validate_manifest,
 };
 
@@ -304,6 +304,7 @@ pub fn load_yare_manifest(manifest_path: &Path) -> Result<PluginManifest> {
         languages,
         lsp,
         folding: parsed.folding,
+        tasks: parsed.tasks,
         grammars,
         themes,
         snippets,
@@ -355,7 +356,9 @@ struct RawYareManifest {
     #[serde(default)]
     lsp: Option<PluginLspConfig>,
     #[serde(default)]
-    folding: Vec<FoldDisplayRule>,
+    folding: Vec<FoldRule>,
+    #[serde(default)]
+    tasks: Vec<PluginTask>,
 }
 
 fn default_version() -> String {

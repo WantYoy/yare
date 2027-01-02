@@ -1,0 +1,85 @@
+id = "yare.basedpyright"
+name = "Python (BasedPyright)"
+version = "1.0.0"
+description = "Python type checking, completion, hover, go-to-definition, semantic tokens, code folding, and Python tasks via basedpyright (with pyright/pylsp fallback)."
+author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+homepage = "https://docs.basedpyright.com/"
+categories = ["Programming Languages", "Linters"]
+keywords = ["python", "basedpyright", "pyright", "lsp", "remote"]
+readme = "./README.md"
+
+[[languages]]
+id = "python"
+aliases = ["Python", "py"]
+extensions = ["py", "pyi", "pyw"]
+
+[[folding]]
+kind = "comment"
+start = '"""'
+end = '"""'
+nested = false
+opaque = true
+prefix = '"""'
+collapsed_text = '… """'
+
+[[folding]]
+kind = "imports"
+group = '^\s*(?:import|from)\b'
+prefix = "import"
+
+[[folding]]
+kind = "imports"
+prefix = "from"
+
+[[tasks]]
+name = "Run Python File"
+command = "python3 \"{file}\""
+description = "Execute the active Python file"
+os = ["linux", "macos"]
+
+[[tasks]]
+name = "Run Python File"
+command = "python \"{file}\""
+description = "Execute the active Python file"
+os = ["windows"]
+
+[[tasks]]
+name = "Pytest"
+command = "pytest"
+description = "Run pytest test suite"
+
+[lsp]
+command = "basedpyright-langserver"
+args = ["--stdio"]
+languages = ["python"]
+fallback_commands = ["pyright-langserver --stdio", "pylsp"]
+trigger_characters = ["."]
+root_markers = ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt", ".git"]
+install_hint = "Automatically selects `uv`, `pipx`, `pip`, or `npm` depending on the target host."
+
+[[lsp.install]]
+kind = "package"
+manager = "uv"
+package = "basedpyright"
+
+[[lsp.install]]
+kind = "package"
+manager = "pipx"
+package = "basedpyright"
+
+[[lsp.install]]
+kind = "package"
+manager = "pip"
+package = "basedpyright"
+
+[[lsp.install]]
+kind = "package"
+manager = "npm"
+package = "basedpyright"
+
+[lsp.settings.basedpyright.analysis]
+typeCheckingMode = "standard"
+autoSearchPaths = true
+useLibraryCodeForTypes = true

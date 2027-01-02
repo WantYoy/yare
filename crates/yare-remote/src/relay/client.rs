@@ -566,6 +566,8 @@ impl RelayBackend {
             port: parsed_host.1,
             username: format!("{}/{}", machine.os, machine.arch),
             root_dir,
+            remote_os: Some(machine.os.clone()),
+            remote_arch: Some(machine.arch.clone()),
         }));
 
         let (writer_upgrade_tx, writer_upgrade_rx) = oneshot::channel::<DirectClientQuicWriters>();

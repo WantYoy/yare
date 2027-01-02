@@ -1,0 +1,83 @@
+id = "yare.gopls"
+name = "Go (gopls)"
+version = "1.0.0"
+description = "Go completion, staticcheck diagnostics, hover, go-to-definition, gofmt, semantic tokens, code folding, and Go tasks via gopls."
+author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+homepage = "https://pkg.go.dev/golang.org/x/tools/gopls"
+categories = ["Programming Languages", "Formatters", "Linters"]
+keywords = ["go", "golang", "gopls", "lsp", "remote"]
+readme = "./README.md"
+
+[[languages]]
+id = "go"
+aliases = ["Go", "Golang"]
+extensions = ["go"]
+
+[[folding]]
+kind = "comment"
+start = '^\s*/\*'
+end = '\*/'
+nested = false
+opaque = true
+prefix = "/*"
+collapsed_text = "… */"
+
+[[folding]]
+kind = "imports"
+start = '^\s*import\s*\('
+end = '^\s*\)'
+nested = false
+include_end = true
+prefix = "import ("
+collapsed_text = "… )"
+
+[[folding]]
+delimiters = ["{", "}"]
+
+[[tasks]]
+name = "Go Test"
+command = "go test ./..."
+description = "Run all Go tests in the module"
+
+[[tasks]]
+name = "Go Run Dir"
+command = "go run \"{dir}\""
+description = "Run the Go package containing the active file"
+
+[[tasks]]
+name = "Go Build"
+command = "go build ./..."
+description = "Build all packages in the Go module"
+
+[lsp]
+command = "gopls"
+args = []
+languages = ["go"]
+trigger_characters = ["."]
+root_markers = ["go.work", "go.mod", ".git"]
+install_hint = "Installs via `go install` (cross-platform), Homebrew, or Pacman."
+
+[[lsp.install]]
+kind = "package"
+manager = "go"
+package = "golang.org/x/tools/gopls@latest"
+
+[[lsp.install]]
+kind = "package"
+manager = "brew"
+package = "gopls"
+
+[[lsp.install]]
+kind = "package"
+manager = "pacman"
+package = "gopls"
+
+[lsp.initialization_options]
+semanticTokens = true
+staticcheck = true
+
+[lsp.settings.gopls]
+semanticTokens = true
+staticcheck = true

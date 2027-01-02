@@ -8,8 +8,9 @@ use serde_json::Value;
 
 use crate::jsonc::parse_jsonc;
 use crate::{
-    GrammarContribution, GrammarEngine, LanguageConfiguration, PluginLanguage, PluginLspConfig,
-    PluginManifest, SnippetContribution, ThemeContribution, dir_size_bytes, find_doc_file,
+    GrammarContribution, GrammarEngine, LanguageConfiguration, LanguageFoldingConfig,
+    PluginLanguage, PluginLspConfig, PluginManifest, SnippetContribution, ThemeContribution,
+    dir_size_bytes, find_doc_file,
 };
 
 /// A VS Code color theme loaded dynamically from an installed `.vsix` extension.
@@ -361,6 +362,33 @@ pub fn load_language_configuration(path: &Path) -> Option<LanguageConfiguration>
         }
     }
 
+    if let Some(folding_obj) = json.get("folding").and_then(Value::as_object) {
+        let off_side = folding_obj
+            .get("offSide")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let markers = folding_obj.get("markers").and_then(Value::as_object);
+        let start_marker = markers
+            .and_then(|m| m.get("start"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let end_marker = markers
+            .and_then(|m| m.get("end"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if off_side || (start_marker.is_some() && end_marker.is_some()) {
+            cfg.folding = Some(LanguageFoldingConfig {
+                off_side,
+                start_marker,
+                end_marker,
+            });
+        }
+    }
+
     Some(cfg)
 }
 
@@ -638,6 +666,7 @@ fn parse_vsix_manifest_from_dir(
         languages,
         lsp,
         folding: Vec::new(),
+        tasks: Vec::new(),
         grammars,
         themes,
         snippets,

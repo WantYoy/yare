@@ -1,9 +1,10 @@
 pub mod jsonc;
 pub mod openvsx;
+pub mod platform;
 pub mod vsix;
 pub mod yare_pkg;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,11 @@ use serde_json::Value;
 pub use openvsx::{
     DEFAULT_OPENVSX_URL, OpenVsxExtension, OpenVsxExtensionDetails, OpenVsxSearchResponse,
     download_vsix, fetch_openvsx_details, search_openvsx,
+};
+pub use platform::{
+    ArchiveFormat, HostArch, HostOs, LspInstallMethod, PackageManager, PlatformLspOverride,
+    ReleaseAsset, ResolvedInstallPlan, TargetEnvironment, build_binary_check_command,
+    build_launch_command, parse_remote_probe_output, remote_probe_command, resolve_install_plans,
 };
 pub use vsix::{
     LoadedSnippet, LoadedVscodeTheme, VscodeTokenColor, install_vsix_bytes, install_vsix_file,
@@ -39,6 +45,21 @@ impl GrammarEngine {
     }
 }
 
+/// Optional folding configuration parsed from a VS Code-compatible `language-configuration.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LanguageFoldingConfig {
+    /// When true (e.g. Python, YAML), blank lines between indented blocks are treated as
+    /// off-side rather than extending the previous block.
+    #[serde(default)]
+    pub off_side: bool,
+    /// Optional line regex opening an explicit marker fold (e.g. `^\s*//\s*#?region\b`).
+    #[serde(default)]
+    pub start_marker: Option<String>,
+    /// Optional line regex closing an explicit marker fold (e.g. `^\s*//\s*#?endregion\b`).
+    #[serde(default)]
+    pub end_marker: Option<String>,
+}
+
 /// Language configuration loaded dynamically from an external `language-configuration.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LanguageConfiguration {
@@ -50,6 +71,8 @@ pub struct LanguageConfiguration {
     pub brackets: Vec<(char, char)>,
     #[serde(default)]
     pub auto_closing_pairs: Vec<(char, char)>,
+    #[serde(default)]
+    pub folding: Option<LanguageFoldingConfig>,
 }
 
 /// Syntax grammar contribution loaded dynamically from an external `.vsix` or `.yare` plugin.
@@ -88,20 +111,62 @@ pub struct SnippetContribution {
     pub path: PathBuf,
 }
 
-/// Declarative fold-display rule contributed by an external `.yare` plugin (`[[folding]]`).
+/// Declarative code-folding rule contributed by an external `.yare` plugin (`[[folding]]`).
 ///
-/// Allows external language plugins to customize how collapsed regions render (for example,
-/// turning a Java `import` block into `import …` instead of `import java.lang.String; …`)
-/// without hardcoding any language rules into the yare kernel.
+/// Supports both:
+/// - **Region detection** (for standalone / non-LSP / instant-on-open folding): paired
+///   `start`/`end` markers, opaque symmetric `fence` blocks, consecutive line `group`s,
+///   hierarchical `section` headings, and string/comment-aware balanced `delimiters`.
+/// - **Collapsed display customization** (for BOTH rule-detected regions and LSP
+///   `FoldingRange`s): `prefix` retention, `replace_line`, and custom `collapsed_text`.
+///
+/// Zero language or folding rules are hardcoded into the yare kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct FoldDisplayRule {
+pub struct FoldRule {
     /// Optional language IDs this rule targets. When empty, applies to all languages declared
     /// by the contributing plugin.
     #[serde(default)]
     pub languages: Vec<String>,
-    /// Optional LSP `FoldingRange.kind` filter (e.g. `"imports"`, `"comment"`, `"region"`).
+    /// Optional LSP-compatible fold kind (`"imports"`, `"comment"`, `"region"`).
+    /// Tags regions detected by this rule and filters LSP `FoldingRange.kind` for display rules.
     #[serde(default)]
     pub kind: Option<String>,
+    /// Regex matching the start line of a paired marker/block fold (e.g. `^\s*/\*`, `^\s*#\s*if`).
+    #[serde(default)]
+    pub start: Option<String>,
+    /// Regex matching the end line of a paired marker/block fold (e.g. `\*/`, `^\s*#\s*endif\b`).
+    #[serde(default)]
+    pub end: Option<String>,
+    /// Whether `start`/`end` pairs nest (`None` defaults to `true` when `start != end`, `false`
+    /// when `start == end` for symmetric toggle markers like `"""`).
+    #[serde(default)]
+    pub nested: Option<bool>,
+    /// Whether the closing line itself is hidden inside the collapsed fold (`None` defaults to
+    /// `true` for `start`/`end` & `fence` rules and `false` for `delimiters` rules).
+    #[serde(default)]
+    pub include_end: Option<bool>,
+    /// When true, interior lines are masked as opaque so outer rules (such as headings) do not
+    /// trigger inside this block. Always treated as true for `fence` rules.
+    #[serde(default)]
+    pub opaque: bool,
+    /// Symmetric fence regex with capture group 1 = fence delimiter (e.g. ``^\s*(`{3,}|~{3,})``).
+    /// Closes on a subsequent line beginning with at least as many repetitions of the same char.
+    #[serde(default)]
+    pub fence: Option<String>,
+    /// Regex matching consecutive lines to group into a single fold (e.g. `use`, `#include`, `///`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Minimum consecutive matching lines required for a `group` fold (default: 2).
+    #[serde(default)]
+    pub min_lines: Option<usize>,
+    /// Hierarchical section/heading regex where capture group 1's length encodes nesting level
+    /// (e.g. `^\s*(#{1,6})(?:\s+|$)` for Markdown headings, or no capture group for flat sections).
+    #[serde(default)]
+    pub section: Option<String>,
+    /// Balanced delimiter pair `[open, close]` scanned with string/comment awareness
+    /// (e.g. `["{", "}"]`, `["(", ")"]`, `["[", "]"]`).
+    #[serde(default)]
+    pub delimiters: Option<(String, String)>,
     /// Optional literal prefix matched after leading indentation on the fold's first line
     /// (e.g. `"import"`, `"use"`, `"/*"`). Keeps `[0, indent + prefix)` visible with syntax
     /// highlighting when `replace_line` is false.
@@ -117,14 +182,69 @@ pub struct FoldDisplayRule {
     pub collapsed_text: Option<String>,
 }
 
-impl FoldDisplayRule {
-    /// Evaluates this rule against an optional LSP `kind` and the fold header's source line.
-    /// Returns `Some((start_column_utf16, collapsed_text))` when matched.
+impl FoldRule {
+    /// Returns `true` when this rule declares a region-detection pattern (rather than display-only).
+    pub fn is_region_detector(&self) -> bool {
+        (self.start.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && self.end.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            || self.fence.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.group.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self
+                .section
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .delimiters
+                .as_ref()
+                .is_some_and(|(o, c)| !o.is_empty() && !c.is_empty())
+    }
+
+    /// Short human-readable description shown in the Extensions detail UI.
+    pub fn summary_label(&self) -> String {
+        let mode = if self.fence.is_some() {
+            "fence"
+        } else if self.section.is_some() {
+            "section"
+        } else if self.group.is_some() {
+            "group"
+        } else if self.delimiters.is_some() {
+            "delimiters"
+        } else if self.start.is_some() && self.end.is_some() {
+            "markers"
+        } else {
+            "display"
+        };
+        let mut parts = vec![mode.to_string()];
+        if let Some(kind) = self.kind.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("kind={kind}"));
+        }
+        if let Some((o, c)) = &self.delimiters {
+            parts.push(format!("{o}…{c}"));
+        } else if let Some(prefix) = self.prefix.as_deref().filter(|s| !s.is_empty()) {
+            let suffix = self.collapsed_text.as_deref().unwrap_or("…");
+            if self.replace_line {
+                parts.push(format!("-> {suffix}"));
+            } else {
+                parts.push(format!("{prefix} {suffix}"));
+            }
+        } else if let Some(ct) = self.collapsed_text.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("-> {ct}"));
+        }
+        parts.join(" · ")
+    }
+
+    /// Evaluates display customization for a region detected externally (e.g. LSP `FoldingRange`
+    /// or indentation fallback). Region-detector rules without a `prefix` guard do not hijack
+    /// unrelated external regions.
     pub fn match_line(
         &self,
         kind: Option<&str>,
         start_line_text: &str,
     ) -> Option<(Option<u32>, Option<String>)> {
+        let has_prefix = self.prefix.as_deref().is_some_and(|s| !s.is_empty());
+        if self.is_region_detector() && !has_prefix {
+            return None;
+        }
         if let Some(expected_kind) = self
             .kind
             .as_deref()
@@ -136,7 +256,11 @@ impl FoldDisplayRule {
                 return None;
             }
         }
+        self.compute_display(start_line_text)
+    }
 
+    /// Evaluates display customization for a region detected directly by this rule.
+    pub fn compute_display(&self, start_line_text: &str) -> Option<(Option<u32>, Option<String>)> {
         let indent_bytes = start_line_text
             .bytes()
             .take_while(|&b| b == b' ' || b == b'\t')
@@ -184,10 +308,41 @@ impl FoldDisplayRule {
     }
 }
 
+/// Quick-run task template contributed by an external `.yare` plugin (`[[tasks]]`).
+///
+/// Commands support `{file}`, `{dir}`, and `{root}` placeholders and run on the active remote
+/// host (or locally when working on local projects).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PluginTask {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub description: String,
+    /// Optional language IDs this task targets; empty applies to all languages declared by the plugin.
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Optional target OS restriction; empty means cross-platform.
+    #[serde(default)]
+    pub os: Vec<HostOs>,
+    /// Optional working directory template (e.g. `"{root}"` or `"{dir}"`).
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// Resolved task ready to present in Quick Run (`F5` / `Ctrl+Shift+R`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTask {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub name: String,
+    pub command: String,
+    pub description: String,
+}
+
 /// External extension manifest loaded either from an unpacked VS Code `.vsix`
 /// (`<plugins_dir>/<publisher.name>/package.json`) or a native `.yare` / `plugin.toml` extension.
 ///
-/// The IDE kernel contains ZERO hardcoded extensions, themes, snippets, or language definitions.
+/// The IDE kernel contains ZERO hardcoded extensions, themes, snippets, tasks, or language definitions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginManifest {
     pub id: String,
@@ -213,7 +368,9 @@ pub struct PluginManifest {
     #[serde(default)]
     pub lsp: Option<PluginLspConfig>,
     #[serde(default)]
-    pub folding: Vec<FoldDisplayRule>,
+    pub folding: Vec<FoldRule>,
+    #[serde(default)]
+    pub tasks: Vec<PluginTask>,
     #[serde(skip)]
     pub grammars: Vec<GrammarContribution>,
     #[serde(skip)]
@@ -269,7 +426,7 @@ impl PluginLanguage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PluginLspConfig {
     /// Executable or command string used to start the language server over stdio.
     pub command: String,
@@ -283,9 +440,21 @@ pub struct PluginLspConfig {
     /// Optional fallback full commands declared by this external plugin.
     #[serde(default)]
     pub fallback_commands: Vec<String>,
+    /// Optional extra environment variables injected when spawning the language server.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional extra bin directories prepended to `PATH` when launching/checking the server.
+    #[serde(default)]
+    pub extra_paths: Vec<String>,
+    /// Optional per-OS overrides (`[lsp.platform.linux]`, `[lsp.platform.windows]`, `[lsp.platform.macos]`).
+    #[serde(default)]
+    pub platform: BTreeMap<String, PlatformLspOverride>,
     /// Optional LSP `initialize.initializationOptions` table.
     #[serde(default)]
     pub initialization_options: Option<toml::Value>,
+    /// Optional LSP `workspace/configuration` settings table (resolved by section name).
+    #[serde(default)]
+    pub settings: Option<toml::Value>,
     /// Optional extra completion trigger characters.
     #[serde(default)]
     pub trigger_characters: Vec<String>,
@@ -294,70 +463,43 @@ pub struct PluginLspConfig {
     /// outside an explicitly opened workspace folder.
     #[serde(default)]
     pub root_markers: Vec<String>,
-    /// Optional shell command the user can trigger from the Extensions panel to install the server.
+    /// Priority-ordered, environment-aware installation strategies (`[[lsp.install]]`).
+    /// Evaluated dynamically against the probed `TargetEnvironment` (remote or local).
     #[serde(default)]
-    pub install_command: Option<String>,
-    /// Short human-readable installation hint shown in the Extensions panel.
+    pub install: Vec<LspInstallMethod>,
+    /// Optional human-readable installation note shown in the Extensions panel.
     #[serde(default)]
     pub install_hint: Option<String>,
 }
 
 impl PluginLspConfig {
     pub fn full_command(&self) -> String {
-        let base = self.command.trim();
-        if self.args.is_empty() {
-            return base.to_string();
-        }
-        let mut parts = Vec::with_capacity(self.args.len() + 1);
-        parts.push(base.to_string());
-        for arg in &self.args {
-            if arg.chars().any(char::is_whitespace) && !arg.starts_with('"') {
-                parts.push(format!("\"{}\"", arg.replace('"', "\\\"")));
-            } else {
-                parts.push(arg.clone());
-            }
-        }
-        parts.join(" ")
+        platform::format_cmd_and_args(&self.command, &self.args)
     }
 
-    pub fn unix_launch_command(&self) -> String {
-        let mut candidates = Vec::with_capacity(1 + self.fallback_commands.len());
-        candidates.push(self.full_command());
-        for fb in &self.fallback_commands {
-            let trimmed = fb.trim();
-            if !trimmed.is_empty() {
-                candidates.push(trimmed.to_string());
-            }
-        }
+    /// Generates a platform-adapted command line to launch the LSP server over stdio on `env`.
+    pub fn launch_command_for(&self, env: &TargetEnvironment) -> String {
+        platform::build_launch_command(self, env)
+    }
 
-        let path_setup =
-            "export PATH=\"$HOME/.cargo/bin:$HOME/go/bin:$HOME/.local/bin:/usr/local/go/bin:$PATH\"";
-        if candidates.len() == 1 {
-            return format!("{path_setup}; exec {}", candidates[0]);
-        }
+    /// Generates a platform-adapted command checking whether the LSP binary exists on `env`.
+    pub fn binary_check_command_for(&self, env: &TargetEnvironment) -> String {
+        platform::build_binary_check_command(self, env)
+    }
 
-        let mut script = format!("{path_setup}; ");
-        let mut bins_tried = Vec::new();
-        for (idx, full) in candidates.iter().enumerate() {
-            let bin = full.split_whitespace().next().unwrap_or("");
-            if bin.is_empty() {
-                continue;
-            }
-            bins_tried.push(bin);
-            let kw = if idx == 0 { "if" } else { "elif" };
-            script.push_str(&format!(
-                "{kw} command -v {bin} >/dev/null 2>&1; then exec {full}; "
-            ));
-        }
-        let missing = bins_tried.join(", ");
-        script.push_str(&format!(
-            "else echo \"LSP binary not found in PATH (tried: {missing})\" >&2; exit 127; fi"
-        ));
-        script
+    /// Evaluates all declared `[[lsp.install]]` methods against `env`.
+    pub fn resolve_install_plans(&self, env: &TargetEnvironment) -> Vec<ResolvedInstallPlan> {
+        platform::resolve_install_plans(self, env)
     }
 
     pub fn initialization_options_json(&self) -> Option<Value> {
         self.initialization_options
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok())
+    }
+
+    pub fn settings_json(&self) -> Option<Value> {
+        self.settings
             .as_ref()
             .and_then(|v| serde_json::to_value(v).ok())
     }
@@ -429,11 +571,25 @@ pub struct ResolvedLspPlugin {
     pub plugin_name: String,
     pub language_id: String,
     pub command: String,
-    pub unix_launch_command: String,
     pub initialization_options: Option<Value>,
+    pub settings: Option<Value>,
     pub trigger_characters: Vec<String>,
     pub root_markers: Vec<String>,
-    pub install_command: Option<String>,
+    pub config: PluginLspConfig,
+}
+
+impl ResolvedLspPlugin {
+    pub fn launch_command_for(&self, env: &TargetEnvironment) -> String {
+        self.config.launch_command_for(env)
+    }
+
+    pub fn binary_check_command_for(&self, env: &TargetEnvironment) -> String {
+        self.config.binary_check_command_for(env)
+    }
+
+    pub fn resolve_install_plans(&self, env: &TargetEnvironment) -> Vec<ResolvedInstallPlan> {
+        self.config.resolve_install_plans(env)
+    }
 }
 
 /// Searches ancestor directories of `file_path` for the highest-priority plugin-declared workspace
@@ -802,9 +958,9 @@ impl PluginRegistry {
         out
     }
 
-    /// Returns all declarative fold-display rules contributed by enabled external plugins
-    /// targeting `language_id`.
-    pub fn folding_rules_for_language(&self, language_id: &str) -> Vec<FoldDisplayRule> {
+    /// Returns all declarative folding rules contributed by enabled external plugins
+    /// targeting `language_id` (deduplicated in discovery order).
+    pub fn folding_rules_for_language(&self, language_id: &str) -> Vec<FoldRule> {
         let mut out = Vec::new();
         for plugin in &self.plugins {
             if !plugin.enabled || plugin.manifest.folding.is_empty() {
@@ -834,12 +990,83 @@ impl PluginRegistry {
                         .iter()
                         .any(|id| id.eq_ignore_ascii_case(language_id))
                 };
-                if matches_lang {
+                if matches_lang && !out.contains(rule) {
                     out.push(rule.clone());
                 }
             }
         }
         out
+    }
+
+    /// Returns Quick Run tasks contributed by enabled external plugins (`[[tasks]]`),
+    /// prioritizing tasks matching `language_id` (or all plugin tasks when `language_id` is `None`)
+    /// and filtered by `target_os` when provided.
+    pub fn tasks_for_language(
+        &self,
+        language_id: Option<&str>,
+        target_os: Option<HostOs>,
+    ) -> Vec<ResolvedTask> {
+        let mut matched = Vec::new();
+        let mut other = Vec::new();
+
+        for plugin in &self.plugins {
+            if !plugin.enabled || plugin.manifest.tasks.is_empty() {
+                continue;
+            }
+            let plugin_targets_lang = language_id.is_some_and(|lang| {
+                plugin
+                    .manifest
+                    .languages
+                    .iter()
+                    .any(|l| l.id.eq_ignore_ascii_case(lang))
+                    || plugin.manifest.lsp.as_ref().is_some_and(|l| {
+                        l.languages.iter().any(|id| id.eq_ignore_ascii_case(lang))
+                    })
+                    || plugin.manifest.grammars.iter().any(|g| {
+                        g.language
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(lang))
+                    })
+            });
+
+            for task in &plugin.manifest.tasks {
+                if task.name.trim().is_empty() || task.command.trim().is_empty() {
+                    continue;
+                }
+                if let Some(os) = target_os
+                    && !task.os.is_empty()
+                    && !task.os.contains(&os)
+                {
+                    continue;
+                }
+                let entry = ResolvedTask {
+                    plugin_id: plugin.manifest.id.clone(),
+                    plugin_name: plugin.manifest.name.clone(),
+                    name: task.name.clone(),
+                    command: task.command.clone(),
+                    description: task.description.clone(),
+                };
+                let task_matches_lang = match language_id {
+                    Some(lang) => {
+                        if task.languages.is_empty() {
+                            plugin_targets_lang
+                        } else {
+                            task.languages
+                                .iter()
+                                .any(|id| id.eq_ignore_ascii_case(lang))
+                        }
+                    }
+                    None => true,
+                };
+                if task_matches_lang {
+                    matched.push(entry);
+                } else {
+                    other.push(entry);
+                }
+            }
+        }
+        matched.extend(other);
+        matched
     }
 
     /// Resolves the enabled LSP plugin (if any) matching a file path's filename, extension,
@@ -915,11 +1142,11 @@ fn build_resolved_lsp(
         plugin_name: plugin.manifest.name.clone(),
         language_id: lang_id.to_string(),
         command: lsp.full_command(),
-        unix_launch_command: lsp.unix_launch_command(),
         initialization_options: lsp.initialization_options_json(),
+        settings: lsp.settings_json(),
         trigger_characters: lsp.trigger_characters.clone(),
         root_markers: lsp.root_markers.clone(),
-        install_command: lsp.install_command.clone(),
+        config: lsp.clone(),
     }
 }
 
@@ -1336,14 +1563,17 @@ extensions = ["rs"]
             vsix_root,
             Some(&PluginLspConfig {
                 command: "rust-analyzer".into(),
-                args: Vec::new(),
-                languages: Vec::new(),
-                fallback_commands: Vec::new(),
-                initialization_options: None,
                 trigger_characters: vec![".".into(), ":".into()],
                 root_markers: vec!["Cargo.lock".into(), "Cargo.toml".into()],
-                install_command: Some("rustup component add rust-analyzer".into()),
-                install_hint: None,
+                install: vec![LspInstallMethod::Package {
+                    manager: PackageManager::Rustup,
+                    package: Some("rust-analyzer".into()),
+                    packages: Vec::new(),
+                    label: None,
+                    os: Vec::new(),
+                    interactive: None,
+                }],
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -1425,16 +1655,72 @@ collapsed_text = "… */"
         );
 
         // Replace-line mode sets start_column to leading indent so collapsed_text replaces the line
-        let replace_rule = FoldDisplayRule {
+        let replace_rule = FoldRule {
             languages: vec!["java".into()],
             kind: Some("imports".into()),
             prefix: Some("import".into()),
             replace_line: true,
             collapsed_text: Some("import ...".into()),
+            ..Default::default()
         };
         assert_eq!(
             replace_rule.match_line(Some("imports"), "  import java.lang.String;"),
             Some((Some(2), Some("import ...".to_string())))
+        );
+
+        // Region-detector rule without `prefix` must NOT hijack unrelated external/LSP regions
+        let detector_without_prefix = FoldRule {
+            kind: Some("region".into()),
+            start: Some(r"^\s*#\s*if\b".into()),
+            end: Some(r"^\s*#\s*endif\b".into()),
+            collapsed_text: Some("… #endif".into()),
+            ..Default::default()
+        };
+        assert!(detector_without_prefix.is_region_detector());
+        assert_eq!(
+            detector_without_prefix.match_line(Some("region"), "void unrelated() {"),
+            None
+        );
+        assert_eq!(
+            detector_without_prefix.compute_display("#ifdef DEBUG"),
+            Some((None, Some("… #endif".to_string())))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn loads_language_configuration_folding_markers_and_off_side() {
+        let tmp = std::env::temp_dir().join(format!("yare-lcfg-fold-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg_path = tmp.join("language-configuration.json");
+        fs::write(
+            &cfg_path,
+            r##"{
+                "comments": { "lineComment": "#" },
+                "brackets": [["(", ")"], ["[", "]"]],
+                "folding": {
+                    "offSide": true,
+                    "markers": {
+                        "start": "^\\s*#\\s*region\\b",
+                        "end": "^\\s*#\\s*endregion\\b"
+                    }
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let cfg = load_language_configuration(&cfg_path).expect("load language-configuration.json");
+        let folding = cfg.folding.expect("folding config parsed");
+        assert!(folding.off_side);
+        assert_eq!(
+            folding.start_marker.as_deref(),
+            Some(r"^\s*#\s*region\b")
+        );
+        assert_eq!(
+            folding.end_marker.as_deref(),
+            Some(r"^\s*#\s*endregion\b")
         );
 
         let _ = fs::remove_dir_all(&tmp);
@@ -1470,5 +1756,139 @@ collapsed_text = "… */"
         assert_eq!(find_local_workspace_root(&main_rs, &[]), None);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn platform_probe_and_multi_strategy_lsp_installer_adapt_to_linux_and_windows() {
+        // 1. Parse probed Ubuntu non-root remote host (has curl, gzip, apt-get, sudo; NO rustup)
+        let linux_probe = "\
+YARE_OS=Linux
+YARE_ARCH=x86_64
+YARE_UID=1000
+YARE_HOME=/home/dev
+YARE_MANAGED_BIN=/home/dev/.local/share/yare/bin
+YARE_DISTRO=ubuntu
+YARE_TOOLS= curl gzip tar apt-get sudo
+";
+        let linux_env = parse_remote_probe_output(linux_probe);
+        assert_eq!(linux_env.os, HostOs::Linux);
+        assert_eq!(linux_env.arch, HostArch::X86_64);
+        assert_eq!(linux_env.distro.as_deref(), Some("ubuntu"));
+        assert!(!linux_env.is_root);
+        assert!(linux_env.has_sudo);
+        assert_eq!(
+            linux_env.managed_bin_dir.as_deref(),
+            Some("/home/dev/.local/share/yare/bin")
+        );
+
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "linux-x86_64".into(),
+            ReleaseAsset {
+                file: Some("rust-analyzer-x86_64-unknown-linux-gnu.gz".into()),
+                archive: ArchiveFormat::Gz,
+                ..Default::default()
+            },
+        );
+        assets.insert(
+            "windows-x86_64".into(),
+            ReleaseAsset {
+                file: Some("rust-analyzer-x86_64-pc-windows-msvc.zip".into()),
+                archive: ArchiveFormat::Zip,
+                bin_path: Some("rust-analyzer.exe".into()),
+                ..Default::default()
+            },
+        );
+        let mut win_override = BTreeMap::new();
+        win_override.insert(
+            "windows".into(),
+            PlatformLspOverride {
+                command: Some("rust-analyzer.exe".into()),
+                ..Default::default()
+            },
+        );
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert("RA_LOG".into(), "error".into());
+
+        let lsp = PluginLspConfig {
+            command: "rust-analyzer".into(),
+            fallback_commands: vec!["rustup run stable rust-analyzer".into()],
+            env: env_vars,
+            platform: win_override,
+            install: vec![
+                LspInstallMethod::Package {
+                    manager: PackageManager::Rustup,
+                    package: Some("rust-analyzer".into()),
+                    packages: Vec::new(),
+                    label: None,
+                    os: Vec::new(),
+                    interactive: None,
+                },
+                LspInstallMethod::GithubRelease {
+                    repo: "rust-lang/rust-analyzer".into(),
+                    tag: None,
+                    binary: "rust-analyzer".into(),
+                    label: None,
+                    assets,
+                },
+                LspInstallMethod::Package {
+                    manager: PackageManager::Apt,
+                    package: Some("rust-analyzer".into()),
+                    packages: Vec::new(),
+                    label: None,
+                    os: Vec::new(),
+                    interactive: None,
+                },
+                LspInstallMethod::Package {
+                    manager: PackageManager::Winget,
+                    package: Some("rust-lang.rust-analyzer".into()),
+                    packages: Vec::new(),
+                    label: None,
+                    os: Vec::new(),
+                    interactive: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // On Ubuntu without `rustup`: rustup is unavailable, GitHub Release becomes recommended
+        // (non-interactive, installs to `/home/dev/.local/share/yare/bin`), apt is available (sudo/interactive), winget is Windows-only!
+        let linux_plans = lsp.resolve_install_plans(&linux_env);
+        assert_eq!(linux_plans.len(), 4);
+        assert!(!linux_plans[0].available); // rustup missing
+        assert!(linux_plans[1].available && linux_plans[1].recommended && !linux_plans[1].interactive);
+        assert!(linux_plans[1].command.contains("/home/dev/.local/share/yare/bin"));
+        assert!(linux_plans[1].command.contains("gzip -dc"));
+        assert!(linux_plans[2].available && linux_plans[2].interactive); // sudo apt-get
+        assert!(linux_plans[2].command.contains("sudo apt-get"));
+        assert!(!linux_plans[3].available); // winget not on Linux
+
+        let linux_launch = lsp.launch_command_for(&linux_env);
+        assert!(linux_launch.contains("/home/dev/.local/share/yare/bin"));
+        assert!(linux_launch.contains("export RA_LOG='error'"));
+        assert!(linux_launch.contains("exec rust-analyzer"));
+
+        // 2. Same plugin config on Windows x86_64 with winget -> zero plugin edits needed!
+        let win_probe = "\
+YARE_OS=windows
+YARE_ARCH=AMD64
+YARE_HOME=C:\\Users\\dev
+YARE_MANAGED_BIN=C:\\Users\\dev\\AppData\\Local\\yare\\bin
+YARE_TOOLS=winget
+";
+        let win_env = parse_remote_probe_output(win_probe);
+        assert_eq!(win_env.os, HostOs::Windows);
+        assert_eq!(win_env.arch, HostArch::X86_64);
+        let win_plans = lsp.resolve_install_plans(&win_env);
+        assert!(!win_plans[0].available); // rustup missing
+        assert!(win_plans[1].available && win_plans[1].recommended); // GitHub Release windows-x86_64 zip!
+        assert!(win_plans[1].command.contains("Expand-Archive"));
+        assert!(!win_plans[2].available); // apt not on Windows
+        assert!(win_plans[3].available && win_plans[3].command.contains("winget install"));
+
+        let win_launch = lsp.launch_command_for(&win_env);
+        assert!(win_launch.contains("C:\\Users\\dev\\AppData\\Local\\yare\\bin"));
+        assert!(win_launch.contains("rust-analyzer.exe"));
+        assert!(win_launch.contains("set \"RA_LOG=error\""));
     }
 }

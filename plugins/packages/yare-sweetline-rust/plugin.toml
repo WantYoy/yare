@@ -1,0 +1,64 @@
+id = "yare.sweetline-rust"
+name = "Rust (SweetLine)"
+version = "1.1.0"
+description = "SweetLine incremental syntax highlighting, code folding, and editor configuration for Rust (.rs)."
+author = "yare / SweetLine"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+categories = ["Programming Languages", "Syntax Highlighting"]
+readme = "./README.md"
+
+[[languages]]
+id = "rust"
+aliases = ["Rust", "rs"]
+extensions = ["rs"]
+configuration = "./language-configuration.json"
+
+[[grammars]]
+engine = "sweetline"
+language = "rust"
+name = "rust"
+path = "./syntaxes/rust.json"
+inline_style = false
+
+# Multi-line block comments (Rust supports nested `/* /* */ */`)
+[[folding]]
+kind = "comment"
+start = '^\s*/\*'
+end = '\*/'
+nested = true
+opaque = true
+prefix = "/*"
+collapsed_text = "… */"
+
+# Consecutive `use` import statements -> `use …`
+[[folding]]
+kind = "imports"
+group = '^\s*(?:pub(?:\([^)]*\))?\s+)?use\b'
+prefix = "use"
+
+# Consecutive inner/outer doc comments & line comments
+[[folding]]
+kind = "comment"
+group = '^\s*//!'
+prefix = "//!"
+
+[[folding]]
+kind = "comment"
+group = '^\s*///'
+prefix = "///"
+
+[[folding]]
+kind = "comment"
+group = '^\s*//(?![/!])(?!\s*#?(?:end)?region\b)'
+prefix = "//"
+
+# Balanced blocks (handles unindented blocks, `vec![...]`, multi-line calls)
+[[folding]]
+delimiters = ["{", "}"]
+
+[[folding]]
+delimiters = ["[", "]"]
+
+[[folding]]
+delimiters = ["(", ")"]

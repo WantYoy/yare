@@ -1,0 +1,27 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:greet}(${2:name}) {",
+      "    return ${0:\"hello\"};",
+      "}"
+    ],
+    "description": "定义一个 HelloLang 函数"
+  },
+  "Import": {
+    "prefix": "imp",
+    "body": [
+      "import ${1:std.io};"
+    ],
+    "description": "导入一个模块"
+  },
+  "Foldable Region": {
+    "prefix": "region",
+    "body": [
+      "// #region ${1:Section}",
+      "${0}",
+      "// #endregion"
+    ],
+    "description": "插入可折叠的 #region 区域"
+  }
+}

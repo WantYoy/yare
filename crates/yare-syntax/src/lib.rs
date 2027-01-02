@@ -3,7 +3,10 @@ pub mod textmate;
 pub mod theme;
 pub mod tm_convert;
 
-pub use folding::{StructureAnalysis, analyze_structure};
+pub use folding::{
+    FoldingRuleSpec, LanguageFoldingContext, StructureAnalysis, analyze_structure,
+    analyze_structure_with_rules,
+};
 pub use sweetline::{
     EditSummary, HighlightToken, ScopeIndentGuide, SweetLineSession, ViewportHighlight,
 };
@@ -295,5 +298,219 @@ jobs:
             "expected nested indented block (1..=4), got {:?}",
             yaml.fold_regions
         );
+    }
+
+    #[test]
+    fn declarative_folding_supports_fences_sections_groups_markers_and_delimiters() {
+        // 1. Markdown-style opaque fences + HTML comments + hierarchical headings
+        let md_src = "\
+# Chapter 1
+
+Intro text.
+
+## Code Block
+
+```python
+# Not a heading inside fenced code!
+def helper():
+    return 42
+```
+
+<!--
+multi-line
+comment
+-->
+
+## Summary
+
+Done.
+";
+        let md_rules = vec![
+            FoldingRuleSpec {
+                kind: Some("region".into()),
+                fence: Some(r"^\s*(`{3,}|~{3,})".into()),
+                ..Default::default()
+            },
+            FoldingRuleSpec {
+                kind: Some("comment".into()),
+                start: Some(r"^\s*<!--".into()),
+                end: Some(r"-->".into()),
+                nested: Some(false),
+                opaque: true,
+                prefix: Some("<!--".into()),
+                collapsed_text: Some("… -->".into()),
+                ..Default::default()
+            },
+            FoldingRuleSpec {
+                kind: Some("region".into()),
+                section: Some(r"^\s*(#{1,6})(?:\s+|$)".into()),
+                ..Default::default()
+            },
+        ];
+        let md = analyze_structure_with_rules(md_src, 4, None, &md_rules);
+        // `# Chapter 1` (line 0) folds through line 19 (`Done.`)
+        assert!(
+            md.fold_regions
+                .iter()
+                .any(|r| r.start_line == 0 && r.end_line == 19),
+            "expected H1 fold 0..=19, got {:?}",
+            md.fold_regions
+        );
+        // `## Code Block` (line 4) stops before `## Summary` (line 17), trimming blank line 16 -> 4..=15
+        assert!(
+            md.fold_regions
+                .iter()
+                .any(|r| r.start_line == 4 && r.end_line == 15),
+            "expected H2 fold 4..=15, got {:?}",
+            md.fold_regions
+        );
+        // Fenced code block (lines 6..=10) folds cleanly AND suppresses line 7 (`# Not a heading!`)
+        assert!(
+            md.fold_regions
+                .iter()
+                .any(|r| r.start_line == 6 && r.end_line == 10),
+            "expected fenced code fold 6..=10, got {:?}",
+            md.fold_regions
+        );
+        assert!(
+            !md.fold_regions.iter().any(|r| r.start_line == 7),
+            "heading inside opaque code fence must not fold: {:?}",
+            md.fold_regions
+        );
+        // HTML comment (lines 12..=15) folds with `<!--` prefix & `… -->` placeholder
+        let html_cmt = md
+            .fold_regions
+            .iter()
+            .find(|r| r.start_line == 12 && r.end_line == 15)
+            .expect("expected HTML comment fold 12..=15");
+        assert_eq!(html_cmt.start_column, Some(4));
+        assert_eq!(html_cmt.collapsed_text.as_deref(), Some("… -->"));
+        // `## Summary` (line 17..=19)
+        assert!(
+            md.fold_regions
+                .iter()
+                .any(|r| r.start_line == 17 && r.end_line == 19),
+            "expected H2 Summary fold 17..=19, got {:?}",
+            md.fold_regions
+        );
+
+        // 2. Code-style consecutive groups, symmetric docstrings, region markers, & delimiters
+        //    (verifies lifetimes `'a`, char literal `'{'`, single-line `/* ok */`, and unindented `{}`)
+        let code_src = "\
+use std::fs;
+use std::io;
+use std::path::Path;
+
+/* single line comment */
+/*
+ * block comment
+ */
+// #region Demo
+fn demo<'a>(x: &'a str) {
+let ch = '{';
+let s = \"}\";
+// } ignored comment brace
+let ok = x;
+}
+// #endregion
+";
+        let lang_ctx = LanguageFoldingContext {
+            line_comment: Some("//".into()),
+            block_comment: Some(("/*".into(), "*/".into())),
+            single_quote_strings: false,
+            backtick_strings: false,
+            off_side: false,
+            start_marker: Some(r"^\s*//\s*#?region\b".into()),
+            end_marker: Some(r"^\s*//\s*#?endregion\b".into()),
+        };
+        let code_rules = vec![
+            FoldingRuleSpec {
+                kind: Some("comment".into()),
+                start: Some(r"^\s*/\*".into()),
+                end: Some(r"\*/".into()),
+                nested: Some(false),
+                opaque: true,
+                prefix: Some("/*".into()),
+                collapsed_text: Some("… */".into()),
+                ..Default::default()
+            },
+            FoldingRuleSpec {
+                kind: Some("imports".into()),
+                group: Some(r"^\s*use\b".into()),
+                prefix: Some("use".into()),
+                ..Default::default()
+            },
+            FoldingRuleSpec {
+                delimiters: Some(("{".into(), "}".into())),
+                ..Default::default()
+            },
+        ];
+        let code = analyze_structure_with_rules(code_src, 4, Some(&lang_ctx), &code_rules);
+        // `use` group (0..=2) with `start_column = 3` (`use …`)
+        let uses = code
+            .fold_regions
+            .iter()
+            .find(|r| r.start_line == 0 && r.end_line == 2)
+            .expect("expected use import group fold 0..=2");
+        assert_eq!(uses.start_column, Some(3));
+        // Single-line `/* single line comment */` (line 4) must NOT fold
+        assert!(!code.fold_regions.iter().any(|r| r.start_line == 4));
+        // Multi-line `/* ... */` (5..=7) folds as `/* … */`
+        let cmt = code
+            .fold_regions
+            .iter()
+            .find(|r| r.start_line == 5 && r.end_line == 7)
+            .expect("expected block comment fold 5..=7");
+        assert_eq!(cmt.start_column, Some(2));
+        assert_eq!(cmt.collapsed_text.as_deref(), Some("… */"));
+        // `#region` .. `#endregion` from language-configuration.json (8..=15)
+        assert!(
+            code.fold_regions
+                .iter()
+                .any(|r| r.start_line == 8 && r.end_line == 15),
+            "expected #region fold 8..=15, got {:?}",
+            code.fold_regions
+        );
+        // Unindented `{ ... }` block on line 9..=13 (line 14 is `}`) despite `'a`, `'{'`, `"}"`, `// }`!
+        assert!(
+            code.fold_regions
+                .iter()
+                .any(|r| r.start_line == 9 && r.end_line == 13),
+            "expected unindented brace fold 9..=13, got {:?}",
+            code.fold_regions
+        );
+
+        // 3. Symmetric toggle delimiter (e.g. triple-quoted docstring `"""`)
+        let py_src = "\
+def run():
+    \"\"\"single line\"\"\"
+    \"\"\"
+    multi-line
+    docstring
+    \"\"\"
+    return 1
+";
+        let py_rules = vec![FoldingRuleSpec {
+            kind: Some("comment".into()),
+            start: Some("\"\"\"".into()),
+            end: Some("\"\"\"".into()),
+            nested: Some(false),
+            opaque: true,
+            prefix: Some("\"\"\"".into()),
+            collapsed_text: Some("… \"\"\"".into()),
+            ..Default::default()
+        }];
+        let py = analyze_structure_with_rules(py_src, 4, None, &py_rules);
+        // Line 1 single-line docstring does NOT fold; lines 2..=5 DO fold!
+        assert!(!py.fold_regions.iter().any(|r| r.start_line == 1));
+        let doc = py
+            .fold_regions
+            .iter()
+            .find(|r| r.start_line == 2 && r.end_line == 5)
+            .expect("expected multi-line docstring fold 2..=5");
+        assert_eq!(doc.start_column, Some(7));
+        assert_eq!(doc.collapsed_text.as_deref(), Some("… \"\"\""));
+        // Outer `def run():` folds via indentation fallback (0..=6)
+        assert!(py.fold_regions.iter().any(|r| r.start_line == 0 && r.end_line == 6));
     }
 }

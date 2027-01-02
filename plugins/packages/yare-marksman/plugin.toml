@@ -1,0 +1,63 @@
+id = "yare.marksman"
+name = "Markdown (Marksman)"
+version = "1.0.0"
+description = "Markdown heading & wiki-link completion, cross-document go-to-definition, broken-link diagnostics, hover, and section folding via Marksman."
+author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+homepage = "https://github.com/artempyanykh/marksman"
+categories = ["Programming Languages", "Linters"]
+keywords = ["markdown", "marksman", "wiki", "lsp", "remote"]
+readme = "./README.md"
+
+[[languages]]
+id = "markdown"
+aliases = ["Markdown", "md"]
+extensions = ["md", "markdown", "mdx", "mkd"]
+
+[[folding]]
+kind = "region"
+fence = '^\s*(`{3,}|~{3,})'
+
+[[folding]]
+kind = "comment"
+start = '^\s*<!--(?!\s*#?(?:end)?region\b)'
+end = '-->'
+nested = false
+opaque = true
+prefix = "<!--"
+collapsed_text = "… -->"
+
+[[folding]]
+kind = "region"
+section = '^\s*(#{1,6})(?:\s+|$)'
+
+[lsp]
+command = "marksman"
+args = ["server"]
+languages = ["markdown"]
+trigger_characters = ["[", "#", "/"]
+root_markers = [".marksman.toml", ".git"]
+install_hint = "Downloads official prebuilt Marksman binaries directly into yare's managed bin directory, or installs via Homebrew / winget."
+
+[[lsp.install]]
+kind = "github_release"
+repo = "artempyanykh/marksman"
+binary = "marksman"
+label = "Download official Marksman binary (GitHub Release)"
+
+[lsp.install.assets]
+"linux-x86_64" = { file = "marksman-linux-x64", archive = "raw" }
+"linux-aarch64" = { file = "marksman-linux-arm64", archive = "raw" }
+"windows-x86_64" = { file = "marksman.exe", archive = "raw" }
+"macos-aarch64" = { file = "marksman-macos", archive = "raw" }
+
+[[lsp.install]]
+kind = "package"
+manager = "brew"
+package = "marksman"
+
+[[lsp.install]]
+kind = "package"
+manager = "winget"
+package = "Artempyanykh.Marksman"

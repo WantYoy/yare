@@ -21,9 +21,10 @@ use yare_lsp::{
     apply_semantic_tokens_edits, apply_text_edits_to_string, path_to_uri, uri_to_path,
 };
 use yare_plugin::{
-    FoldDisplayRule, GrammarEngine, LoadedSnippet, OpenVsxExtension, PluginRegistry,
-    ResolvedLspPlugin, download_vsix, fetch_openvsx_details, find_local_workspace_root,
-    install_extension_file, install_vsix_bytes, remove_plugin_at, save_extension_lsp_config,
+    FoldRule, GrammarEngine, LanguageConfiguration, LoadedSnippet, LspInstallMethod,
+    OpenVsxExtension, PluginRegistry, ResolvedLspPlugin, TargetEnvironment, download_vsix,
+    fetch_openvsx_details, find_local_workspace_root, install_extension_file, install_vsix_bytes,
+    parse_remote_probe_output, remote_probe_command, remove_plugin_at, save_extension_lsp_config,
     save_plugin_manifest, search_openvsx,
 };
 use yare_remote::{
@@ -33,8 +34,8 @@ use yare_remote::{
     remote_file_name, save_config,
 };
 use yare_syntax::{
-    ExternalGrammarSpec, GrammarBackend, SyntaxEngine, TokenColorRuleInput, TokenPalette,
-    analyze_structure,
+    ExternalGrammarSpec, FoldingRuleSpec, GrammarBackend, LanguageFoldingContext, SyntaxEngine,
+    TokenColorRuleInput, TokenPalette, analyze_structure_with_rules,
 };
 
 use crate::dialogs::{self, DialogOutcome};
@@ -43,10 +44,11 @@ use crate::state::{
     AppEvent, BottomPanelTab, CallHierarchyDirection, CallHierarchyState, CodeActionPopupState,
     CompletionPopupState, ConnectModalState, DialogKind, EditorTab, ExplorerMode,
     ExtensionDetailState, ExtensionDetailTab, FileTreeState, FindBarState, GrammarChoice,
-    HoverPopupState, LspKey, LspProgressEntry, LspScope, LspServerSlot, MAX_DIRECT_OPEN_BYTES,
-    PathPromptState, PendingGoto, PluginFormState, QuickRunState, ReferenceEntry, RenameModalState,
-    SidebarView, SignatureHelpPopupState, SymbolOutlineState, TabSource, TerminalTab, ToastMessage,
-    UnsavedClosePrompt, WorkspaceState, WorkspaceSymbolState, path_is_within_root,
+    HoverPopupState, LspBinaryStatus, LspKey, LspProgressEntry, LspScope, LspServerSlot,
+    MAX_DIRECT_OPEN_BYTES, PathPromptState, PendingGoto, PluginFormState, QuickRunState,
+    ReferenceEntry, RenameModalState, SidebarView, SignatureHelpPopupState, SymbolOutlineState,
+    TabSource, TerminalTab, ToastMessage, UnsavedClosePrompt, WorkspaceState,
+    WorkspaceSymbolState, path_is_within_root,
 };
 use crate::ui::activity_bar::{ActivityBarAction, show_activity_bar};
 use crate::ui::connect_modal::{ConnectModalAction, show_connect_modal};
@@ -112,6 +114,10 @@ pub struct YareApp {
     extension_detail: Option<ExtensionDetailState>,
     lsp_servers: HashMap<LspKey, LspServerSlot>,
     lsp_progress: HashMap<(LspKey, String), LspProgressEntry>,
+    local_env: TargetEnvironment,
+    remote_env: Option<TargetEnvironment>,
+    lsp_binary_status: HashMap<LspKey, LspBinaryStatus>,
+    installing_lsp_plugins: HashSet<String>,
     pending_remote_root_probes: HashSet<(String, String)>,
     workspace_diagnostics: HashMap<(LspScope, String), Vec<LspDiagnostic>>,
     completion: CompletionPopupState,
@@ -214,6 +220,10 @@ impl YareApp {
             extension_detail: None,
             lsp_servers: HashMap::new(),
             lsp_progress: HashMap::new(),
+            local_env: TargetEnvironment::local_current(),
+            remote_env: None,
+            lsp_binary_status: HashMap::new(),
+            installing_lsp_plugins: HashSet::new(),
             pending_remote_root_probes: HashSet::new(),
             workspace_diagnostics: HashMap::new(),
             completion: CompletionPopupState::default(),
@@ -828,6 +838,9 @@ impl YareApp {
         }
         self.remote_workspace.close();
         self.pending_remote_root_probes.clear();
+        self.remote_env = None;
+        self.lsp_binary_status
+            .retain(|(scope, _), _| *scope != LspScope::Remote);
         self.remote_tree = FileTreeState::default();
         self.explorer_mode = ExplorerMode::Local;
         self.connection_info = None;
@@ -1086,7 +1099,6 @@ impl YareApp {
 
         let doc = Document::from_utf8(&content);
         let _ = editor.set_document(doc, &mut measurer);
-        let mut structure = analyze_structure(&content, usize::from(self.config.editor.tab_size));
 
         let path = source.display_path();
         let title = match &source {
@@ -1102,14 +1114,20 @@ impl YareApp {
         };
         apply_language_config_to_editor(&mut editor, resolved_lang.as_ref());
         let language_id = resolved_lang.as_ref().map(|l| l.id.clone());
-        if let Some(lang_id) = language_id.as_deref() {
-            let fold_rules = self.plugins.folding_rules_for_language(lang_id);
-            apply_fold_display_rules(
-                &mut structure.fold_regions,
-                editor.document(),
-                &fold_rules,
-            );
-        }
+        let lang_fold_ctx = resolved_lang
+            .as_ref()
+            .and_then(|l| l.configuration.as_ref())
+            .map(to_language_folding_context);
+        let fold_specs = language_id
+            .as_deref()
+            .map(|lang_id| to_folding_rule_specs(&self.plugins.folding_rules_for_language(lang_id)))
+            .unwrap_or_default();
+        let structure = analyze_structure_with_rules(
+            &content,
+            usize::from(self.config.editor.tab_size),
+            lang_fold_ctx.as_ref(),
+            &fold_specs,
+        );
         if !structure.fold_regions.is_empty() {
             let _ = editor.set_fold_regions(&structure.fold_regions);
         }
@@ -1291,6 +1309,13 @@ impl YareApp {
                     self.remote_tree.children.insert(root.clone(), root_entries);
                     self.explorer_mode = ExplorerMode::Remote;
                     self.sidebar_visible = true;
+                    self.remote_env = Some(TargetEnvironment::default_remote(
+                        info.remote_os.as_deref(),
+                        info.remote_arch.as_deref(),
+                    ));
+                    self.lsp_binary_status
+                        .retain(|(scope, _), _| *scope != LspScope::Remote);
+                    self.spawn_remote_env_probe();
                     self.show_toast(format!("Connected to {}", info.label), false);
 
                     // Auto-launch an interactive remote shell ready to build/run code!
@@ -1439,6 +1464,44 @@ impl YareApp {
                     {
                         let key = (LspScope::Remote, plugin_id);
                         self.attach_or_start_lsp_with_root(key, plugin, root_dir);
+                    }
+                }
+                AppEvent::RemoteEnvProbed(env) => {
+                    tracing::info!("Remote environment probed: {}", env.summary_label());
+                    self.remote_env = Some(env);
+                }
+                AppEvent::LspBinaryChecked { key, found_path } => {
+                    let status = match found_path {
+                        Some(path) => LspBinaryStatus::Found(path),
+                        None => LspBinaryStatus::Missing,
+                    };
+                    self.lsp_binary_status.insert(key, status);
+                }
+                AppEvent::LspInstallFinished {
+                    plugin_id,
+                    plugin_name,
+                    scope,
+                    ok,
+                    detail,
+                } => {
+                    self.installing_lsp_plugins.remove(&plugin_id);
+                    if ok {
+                        self.show_toast(
+                            format!("Installed `{plugin_name}` LSP — restarting server..."),
+                            false,
+                        );
+                        if scope == LspScope::Remote {
+                            self.spawn_remote_env_probe();
+                        } else {
+                            self.local_env = TargetEnvironment::local_current();
+                        }
+                        self.spawn_lsp_binary_check(&plugin_id);
+                        self.restart_plugin_lsp(&plugin_id);
+                    } else {
+                        self.show_toast(
+                            format!("Failed to install `{plugin_name}` LSP: {detail}"),
+                            true,
+                        );
                     }
                 }
                 AppEvent::LspServerFailed { key, error } => {
@@ -2623,6 +2686,34 @@ impl YareApp {
                         .map(|l| l.display_name.clone())
                         .unwrap_or_else(|| "Plain Text".to_string());
                     apply_language_config_to_editor(&mut tab.editor, resolved.as_ref());
+                    if !tab.lsp_folding_active
+                        && let Some(text) = tab.editor.document().map(|d| d.text_utf8())
+                    {
+                        let lang_fold_ctx = resolved
+                            .as_ref()
+                            .and_then(|l| l.configuration.as_ref())
+                            .map(to_language_folding_context);
+                        let fold_specs = tab
+                            .language_id
+                            .as_deref()
+                            .map(|lang_id| {
+                                to_folding_rule_specs(
+                                    &self.plugins.folding_rules_for_language(lang_id),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let structure = analyze_structure_with_rules(
+                            &text,
+                            usize::from(self.config.editor.tab_size),
+                            lang_fold_ctx.as_ref(),
+                            &fold_specs,
+                        );
+                        let _ = tab.editor.set_fold_regions(&structure.fold_regions);
+                        if tab.sweetline_session.is_none() {
+                            let _ = tab.editor.set_indent_guides(&structure.indent_guides);
+                        }
+                        tab.render_model = None;
+                    }
                 }
             }
             self.resolve_tab_highlighter(i);
@@ -2651,10 +2742,25 @@ impl YareApp {
             let Some(text) = self.tabs[i].editor.document().map(|d| d.text_utf8()) else {
                 continue;
             };
-            let structure = analyze_structure(&text, tab_size);
+            let resolved_lang = if matches!(self.tabs[i].source, TabSource::Untitled { .. }) {
+                None
+            } else {
+                self.plugins.resolve_language_for_path(&self.tabs[i].path)
+            };
+            let lang_fold_ctx = resolved_lang
+                .as_ref()
+                .and_then(|l| l.configuration.as_ref())
+                .map(to_language_folding_context);
+            let fold_specs = self.tabs[i]
+                .language_id
+                .as_deref()
+                .map(|lang_id| to_folding_rule_specs(&self.plugins.folding_rules_for_language(lang_id)))
+                .unwrap_or_default();
+            let structure =
+                analyze_structure_with_rules(&text, tab_size, lang_fold_ctx.as_ref(), &fold_specs);
 
             // SweetLine tabs update their syntax spans incrementally in `refresh_sweetline_for_tab`;
-            // here we only refresh TextMate spans and fallback indentation fold regions.
+            // here we only refresh TextMate spans and plugin/indentation fold regions.
             let is_sweetline = self.tabs[i].sweetline_session.is_some();
             if !is_sweetline {
                 let grammar_id = self.tabs[i].active_grammar_id.clone();
@@ -2675,12 +2781,7 @@ impl YareApp {
 
             let tab = &mut self.tabs[i];
             if !tab.lsp_folding_active {
-                let mut regions = structure.fold_regions;
-                if let Some(lang_id) = tab.language_id.as_deref() {
-                    let fold_rules = self.plugins.folding_rules_for_language(lang_id);
-                    apply_fold_display_rules(&mut regions, tab.editor.document(), &fold_rules);
-                }
-                let _ = tab.editor.set_fold_regions(&regions);
+                let _ = tab.editor.set_fold_regions(&structure.fold_regions);
             }
             tab.render_model = None;
         }
@@ -3005,24 +3106,13 @@ impl YareApp {
                 self.restart_plugin_lsp(&plugin_id);
                 self.show_toast(format!("Restarted LSP for `{plugin_id}`"), false);
             }
-            PluginsPanelAction::RunInstallServer {
+            PluginsPanelAction::InstallLspServer {
+                plugin_id,
                 plugin_name,
                 command,
+                interactive,
             } => {
-                if self.connection_info.is_some() {
-                    self.bottom_panel_tab = BottomPanelTab::Terminal;
-                    self.run_command_in_terminal(command);
-                    self.show_toast(
-                        format!("Installing `{plugin_name}` server in remote terminal..."),
-                        false,
-                    );
-                } else {
-                    self.egui_ctx.copy_text(command.clone());
-                    self.show_toast(
-                        format!("Copied install command for `{plugin_name}` to clipboard"),
-                        false,
-                    );
-                }
+                self.install_lsp_server(plugin_id, plugin_name, command, interactive);
             }
             PluginsPanelAction::OpenPluginsFolder => {
                 if let Some(dir) = self.plugins_dir.clone() {
@@ -3206,16 +3296,242 @@ impl YareApp {
             ExtensionDetailAction::RestartLsp(id) => {
                 self.handle_plugins_panel_action(PluginsPanelAction::RestartLsp(id));
             }
-            ExtensionDetailAction::RunInstallServer {
+            ExtensionDetailAction::ProbeEnvironment => {
+                if self.backend.is_some() {
+                    self.spawn_remote_env_probe();
+                    self.show_toast("Probing remote host environment...", false);
+                } else {
+                    self.local_env = TargetEnvironment::local_current();
+                    self.show_toast(
+                        format!("Local environment: {}", self.local_env.summary_label()),
+                        false,
+                    );
+                }
+            }
+            ExtensionDetailAction::CheckLspBinary(plugin_id) => {
+                self.spawn_lsp_binary_check(&plugin_id);
+            }
+            ExtensionDetailAction::InstallLspServer {
+                plugin_id,
                 plugin_name,
                 command,
+                interactive,
             } => {
-                self.handle_plugins_panel_action(PluginsPanelAction::RunInstallServer {
-                    plugin_name,
-                    command,
-                });
+                self.install_lsp_server(plugin_id, plugin_name, command, interactive);
             }
         }
+    }
+
+    fn active_target_env(&self) -> &TargetEnvironment {
+        if self.connection_info.is_some()
+            && let Some(ref env) = self.remote_env
+        {
+            env
+        } else {
+            &self.local_env
+        }
+    }
+
+    fn target_env_for_scope(&self, scope: LspScope) -> TargetEnvironment {
+        match scope {
+            LspScope::Remote => self.remote_env.clone().unwrap_or_else(|| {
+                let info = self.connection_info.as_ref();
+                TargetEnvironment::default_remote(
+                    info.and_then(|i| i.remote_os.as_deref()),
+                    info.and_then(|i| i.remote_arch.as_deref()),
+                )
+            }),
+            LspScope::Local => self.local_env.clone(),
+        }
+    }
+
+    fn spawn_remote_env_probe(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let os_hint = self
+            .remote_env
+            .as_ref()
+            .map(|e| e.os)
+            .or_else(|| {
+                self.connection_info
+                    .as_ref()
+                    .and_then(|i| i.remote_os.as_deref())
+                    .map(yare_plugin::HostOs::parse_loose)
+            });
+        let probe_cmd = remote_probe_command(os_hint);
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            if let Ok(out) = backend.exec_command(probe_cmd, None).await {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if stdout.contains("YARE_OS=") {
+                    let env = parse_remote_probe_output(&stdout);
+                    let _ = tx.send(AppEvent::RemoteEnvProbed(env));
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn spawn_lsp_binary_check(&mut self, plugin_id: &str) {
+        let Some(lsp_cfg) = self
+            .plugins
+            .get_plugin(plugin_id)
+            .and_then(|p| p.manifest.lsp.clone())
+        else {
+            return;
+        };
+        let scope = if self.backend.is_some() {
+            LspScope::Remote
+        } else {
+            LspScope::Local
+        };
+        let env = self.target_env_for_scope(scope);
+        let check_cmd = lsp_cfg.binary_check_command_for(&env);
+        let key = (scope, plugin_id.to_string());
+        self.lsp_binary_status
+            .insert(key.clone(), LspBinaryStatus::Checking);
+
+        let backend_opt = if scope == LspScope::Remote {
+            self.backend.clone()
+        } else {
+            None
+        };
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let found_path = match backend_opt {
+                Some(backend) => backend
+                    .exec_command(&check_cmd, None)
+                    .await
+                    .ok()
+                    .filter(|o| o.exit_status == Some(0))
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(String::from)
+                    }),
+                None => run_local_shell_command(&check_cmd)
+                    .await
+                    .ok()
+                    .filter(|(ok, _, _)| *ok)
+                    .and_then(|(_, stdout, _)| {
+                        stdout
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .map(String::from)
+                    }),
+            };
+            let _ = tx.send(AppEvent::LspBinaryChecked { key, found_path });
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_lsp_server(
+        &mut self,
+        plugin_id: String,
+        plugin_name: String,
+        command: String,
+        interactive: bool,
+    ) {
+        if command.trim().is_empty() {
+            return;
+        }
+        let is_remote = self.backend.is_some();
+        if interactive {
+            if is_remote {
+                self.bottom_panel_tab = BottomPanelTab::Terminal;
+                self.run_command_in_terminal(command);
+                self.show_toast(
+                    format!("Running `{plugin_name}` installer in remote terminal..."),
+                    false,
+                );
+            } else {
+                self.egui_ctx.copy_text(command);
+                self.show_toast(
+                    format!("Copied interactive install command for `{plugin_name}` to clipboard"),
+                    false,
+                );
+            }
+            return;
+        }
+
+        if !self.installing_lsp_plugins.insert(plugin_id.clone()) {
+            return;
+        }
+        let scope = if is_remote {
+            LspScope::Remote
+        } else {
+            LspScope::Local
+        };
+        let scope_label = if is_remote { "remote host" } else { "local machine" };
+        self.show_toast(
+            format!("Installing `{plugin_name}` LSP on {scope_label}..."),
+            false,
+        );
+
+        let backend_opt = if is_remote {
+            self.backend.clone()
+        } else {
+            None
+        };
+        let tx = self.event_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let (ok, detail) = match backend_opt {
+                Some(backend) => match backend.exec_command(&command, None).await {
+                    Ok(out) => {
+                        let success = out.exit_status == Some(0);
+                        let msg = if success {
+                            "ok".to_string()
+                        } else {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            let tail = stderr
+                                .lines()
+                                .rev()
+                                .chain(stdout.lines().rev())
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("non-zero exit status");
+                            format!("exit {:?}: {tail}", out.exit_status)
+                        };
+                        (success, msg)
+                    }
+                    Err(err) => (false, format!("{err:#}")),
+                },
+                None => match run_local_shell_command(&command).await {
+                    Ok((success, stdout, stderr)) => {
+                        let msg = if success {
+                            "ok".to_string()
+                        } else {
+                            let tail = stderr
+                                .lines()
+                                .rev()
+                                .chain(stdout.lines().rev())
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("non-zero exit status");
+                            tail.to_string()
+                        };
+                        (success, msg)
+                    }
+                    Err(err) => (false, format!("{err:#}")),
+                },
+            };
+            let _ = tx.send(AppEvent::LspInstallFinished {
+                plugin_id,
+                plugin_name,
+                scope,
+                ok,
+                detail,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn restart_plugin_lsp(&mut self, plugin_id: &str) {
@@ -3554,14 +3870,12 @@ impl YareApp {
         let tx = self.event_tx.clone();
         let ctx = self.egui_ctx.clone();
         let root_uri = path_to_uri(&primary_root, is_remote);
+        let target_env = self.target_env_for_scope(scope);
         let display_cmd = plugin.command.clone();
-        let launch_cmd = if is_remote || cfg!(unix) {
-            plugin.unix_launch_command
-        } else {
-            plugin.command
-        };
+        let launch_cmd = plugin.launch_command_for(&target_env);
         let server_name = plugin.plugin_name;
         let init_opts = plugin.initialization_options;
+        let workspace_settings = plugin.settings;
         let extra_triggers = plugin.trigger_characters;
 
         self.rt.spawn(async move {
@@ -3645,6 +3959,7 @@ impl YareApp {
                 lsp_folders,
                 server_name.clone(),
                 init_opts,
+                workspace_settings,
                 extra_triggers,
                 lsp_ev_tx,
             )
@@ -6782,6 +7097,7 @@ impl eframe::App for YareApp {
                         let runtime_status = self.collect_plugin_runtime_status();
                         let remote_connected = self.connection_info.is_some();
                         let active_theme_id = self.resolved_active_theme_id();
+                        let target_env = self.active_target_env().clone();
                         if let Some(act) = show_plugins_panel(
                             ui,
                             &self.plugins,
@@ -6789,6 +7105,8 @@ impl eframe::App for YareApp {
                             active_theme_id.as_deref(),
                             self.plugins_dir.as_deref(),
                             remote_connected,
+                            &target_env,
+                            &self.installing_lsp_plugins,
                             &mut self.plugin_form,
                         ) {
                             self.handle_plugins_panel_action(act);
@@ -6980,6 +7298,18 @@ impl eframe::App for YareApp {
                             .plugin_form
                             .installing_ids
                             .contains(&st.extension_id.to_ascii_lowercase());
+                        let is_installing_lsp = installed
+                            .is_some_and(|p| self.installing_lsp_plugins.contains(&p.manifest.id));
+                        let target_env = self.active_target_env().clone();
+                        let active_scope = if self.connection_info.is_some() {
+                            LspScope::Remote
+                        } else {
+                            LspScope::Local
+                        };
+                        let binary_status = installed.and_then(|p| {
+                            self.lsp_binary_status
+                                .get(&(active_scope, p.manifest.id.clone()))
+                        });
                         let act = show_extension_detail(
                             ui,
                             &mut st,
@@ -6987,7 +7317,10 @@ impl eframe::App for YareApp {
                             rt_status,
                             active_theme_id.as_deref(),
                             remote_label.as_deref(),
+                            &target_env,
+                            binary_status,
                             is_installing,
+                            is_installing_lsp,
                         );
                         self.extension_detail = Some(st);
                         act
@@ -7185,15 +7518,18 @@ impl eframe::App for YareApp {
             }
         }
 
-        let active_file = self
-            .active_tab
-            .and_then(|i| self.tabs.get(i))
+        let active_tab_ref = self.active_tab.and_then(|i| self.tabs.get(i));
+        let active_file = active_tab_ref
             .filter(|t| t.source.is_remote())
             .map(|t| t.path.clone());
+        let active_lang = active_tab_ref.and_then(|t| t.language_id.as_deref());
+        let target_os = self.active_target_env().os;
+        let plugin_tasks = self.plugins.tasks_for_language(active_lang, Some(target_os));
         let root_dir = self.remote_tree.root_dir.clone();
         if let Some(QuickRunAction::RunCommand(cmd)) = show_quick_run_modal(
             &ctx,
             &mut self.quick_run,
+            &plugin_tasks,
             &self.config.quick_run,
             active_file.as_deref(),
             &root_dir,
@@ -7689,7 +8025,18 @@ fn populate_detail_from_installed(
         };
         st.lsp_languages = langs.join(", ");
         st.lsp_triggers = lsp.trigger_characters.join(" ");
-        st.lsp_install_cmd = lsp.install_command.clone().unwrap_or_default();
+        st.lsp_install_cmd = lsp
+            .install
+            .iter()
+            .find_map(|m| match m {
+                LspInstallMethod::Command { label, command, .. }
+                    if label.as_deref() == Some("Custom override") =>
+                {
+                    Some(command.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
     } else {
         st.lsp_command.clear();
         st.lsp_args.clear();
@@ -7707,6 +8054,33 @@ fn populate_detail_from_installed(
         st.lsp_triggers = ".".to_string();
         st.lsp_install_cmd.clear();
     }
+}
+
+async fn run_local_shell_command(command: &str) -> anyhow::Result<(bool, String, String)> {
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-lc").arg(command);
+        c
+    };
+
+    #[cfg(windows)]
+    let mut cmd = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = tokio::process::Command::new("cmd.exe");
+        c.arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{command}\""))
+            .creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    let output = cmd.output().await?;
+    Ok((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
 }
 
 fn open_directory_in_os(dir: &Path) {
@@ -7873,41 +8247,44 @@ fn strip_vscode_snippet_placeholders(body: &str) -> String {
     out
 }
 
-fn apply_fold_display_rules(
-    regions: &mut [FoldRegion],
-    doc: Option<&Document>,
-    rules: &[FoldDisplayRule],
-) {
-    if rules.is_empty() {
-        return;
+fn to_language_folding_context(cfg: &LanguageConfiguration) -> LanguageFoldingContext {
+    LanguageFoldingContext {
+        line_comment: cfg.line_comment.clone(),
+        block_comment: cfg.block_comment.clone(),
+        single_quote_strings: cfg.auto_closing_pairs.contains(&('\'', '\'')),
+        backtick_strings: cfg.auto_closing_pairs.contains(&('`', '`')),
+        off_side: cfg.folding.as_ref().is_some_and(|f| f.off_side),
+        start_marker: cfg.folding.as_ref().and_then(|f| f.start_marker.clone()),
+        end_marker: cfg.folding.as_ref().and_then(|f| f.end_marker.clone()),
     }
-    let Some(doc_ref) = doc else {
-        return;
-    };
-    let line_count = doc_ref.line_count();
-    for region in regions {
-        if (region.start_line as usize) >= line_count {
-            continue;
-        }
-        let start_line_text = doc_ref.line_utf8(region.start_line as usize);
-        for rule in rules {
-            if let Some((rule_col, rule_text)) = rule.match_line(None, &start_line_text) {
-                if region.start_column.is_none() {
-                    region.start_column = rule_col;
-                }
-                if region.collapsed_text.is_none() {
-                    region.collapsed_text = rule_text;
-                }
-                break;
-            }
-        }
-    }
+}
+
+fn to_folding_rule_specs(rules: &[FoldRule]) -> Vec<FoldingRuleSpec> {
+    rules
+        .iter()
+        .map(|r| FoldingRuleSpec {
+            kind: r.kind.clone(),
+            start: r.start.clone(),
+            end: r.end.clone(),
+            nested: r.nested,
+            include_end: r.include_end,
+            opaque: r.opaque,
+            fence: r.fence.clone(),
+            group: r.group.clone(),
+            min_lines: r.min_lines,
+            section: r.section.clone(),
+            delimiters: r.delimiters.clone(),
+            prefix: r.prefix.clone(),
+            replace_line: r.replace_line,
+            collapsed_text: r.collapsed_text.clone(),
+        })
+        .collect()
 }
 
 fn resolve_lsp_fold_regions(
     ranges: &[LspFoldingRange],
     doc: Option<&Document>,
-    rules: &[FoldDisplayRule],
+    rules: &[FoldRule],
 ) -> Vec<FoldRegion> {
     let line_count = doc.map(Document::line_count).unwrap_or(0);
     ranges
@@ -8683,19 +9060,18 @@ mod tests {
             "import java.lang.String;\nimport java.util.List;\n/* license\n * MIT\n */\n",
         );
         let rules = vec![
-            FoldDisplayRule {
+            FoldRule {
                 languages: vec!["java".into()],
                 kind: Some("imports".into()),
                 prefix: Some("import".into()),
-                replace_line: false,
-                collapsed_text: None,
+                ..Default::default()
             },
-            FoldDisplayRule {
+            FoldRule {
                 languages: vec!["java".into()],
                 kind: Some("comment".into()),
                 prefix: Some("/*".into()),
-                replace_line: false,
                 collapsed_text: Some("… */".into()),
+                ..Default::default()
             },
         ];
 

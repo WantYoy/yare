@@ -1,0 +1,42 @@
+id = "yare.sweetline-markdown"
+name = "Markdown (SweetLine)"
+version = "1.1.0"
+description = "SweetLine incremental syntax highlighting and heading/code-fence folding for Markdown (.md, .markdown, .mdown, .mkd, .mdx) with automatic embedded code-block highlighting for installed SweetLine languages."
+author = "yare / SweetLine"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+categories = ["Programming Languages", "Syntax Highlighting"]
+readme = "./README.md"
+
+[[languages]]
+id = "markdown"
+aliases = ["Markdown", "md"]
+extensions = ["md", "markdown", "mdown", "mkd", "mdx"]
+configuration = "./language-configuration.json"
+
+[[grammars]]
+engine = "sweetline"
+language = "markdown"
+name = "markdown"
+path = "./syntaxes/markdown.json"
+inline_style = false
+
+# Fenced code blocks (``` or ~~~) — opaque so `#` lines inside code blocks never act as headings
+[[folding]]
+kind = "region"
+fence = '^\s*(`{3,}|~{3,})'
+
+# Multi-line HTML comments `<!-- ... -->` (excluding `<!-- #region -->` markers)
+[[folding]]
+kind = "comment"
+start = '^\s*<!--(?!\s*#?(?:end)?region\b)'
+end = '-->'
+nested = false
+opaque = true
+prefix = "<!--"
+collapsed_text = "… -->"
+
+# ATX hierarchical headings (`#` through `######`)
+[[folding]]
+kind = "region"
+section = '^\s*(#{1,6})(?:\s+|$)'

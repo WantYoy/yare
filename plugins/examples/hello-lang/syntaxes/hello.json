@@ -1,0 +1,71 @@
+{
+  "name": "hello",
+  "fileSuffixes": [".hello"],
+  "fileNames": ["Hellofile"],
+  "variables": {
+    "identifier": "[a-zA-Z_][a-zA-Z0-9_]*",
+    "whiteSpace": "[ \\t\\f]"
+  },
+  "keywords": {
+    "keyword": ["import", "fn", "let", "return", "if", "else", "true", "false"]
+  },
+  "delimited": [
+    {
+      "name": "doubleString",
+      "kind": "string",
+      "start": "\"",
+      "end": "\"",
+      "escape": "\\",
+      "multiLine": false,
+      "style": "string"
+    },
+    {
+      "name": "blockComment",
+      "kind": "blockComment",
+      "start": "/*",
+      "end": "*/",
+      "multiLine": true,
+      "style": "comment"
+    },
+    {
+      "name": "lineComment",
+      "kind": "lineComment",
+      "start": "//",
+      "style": "comment"
+    }
+  ],
+  "states": {
+    "default": [
+      {
+        "useDelimited": ["blockComment", "lineComment", "doubleString"]
+      },
+      {
+        "pattern": "\\b(fn)${whiteSpace}+(${identifier})",
+        "styles": [1, "keyword", 2, "method"]
+      },
+      {
+        "useKeywords": "keyword"
+      },
+      {
+        "pattern": "\\b[0-9]+(?:\\.[0-9]+)?\\b",
+        "style": "number"
+      },
+      {
+        "pattern": "[{}\\[\\]();,:=+\\-*/<>]",
+        "style": "punctuation"
+      }
+    ]
+  },
+  "scopeRules": {
+    "rules": [
+      { "kind": "delimiter", "start": "{", "end": "}" }
+    ]
+  },
+  "bracketRules": {
+    "pairs": [
+      { "start": "(", "end": ")" },
+      { "start": "[", "end": "]" },
+      { "start": "{", "end": "}" }
+    ]
+  }
+}

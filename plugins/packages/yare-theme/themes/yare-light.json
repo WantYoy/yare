@@ -1,0 +1,283 @@
+{
+  "name": "Yare Light",
+  "type": "light",
+  "colors": {
+    "editor.background": "#FFFFFF",
+    "editorGutter.background": "#FFFFFF",
+    "sideBar.background": "#F6F8FA",
+    "activityBar.background": "#F0F3F7",
+    "titleBar.activeBackground": "#F0F3F7",
+    "tab.inactiveBackground": "#EEF2F6",
+    "editorGroupHeader.tabsBackground": "#F0F3F7",
+    "terminal.background": "#FFFFFF",
+    "panel.background": "#F6F8FA",
+    "editorWidget.background": "#FFFFFF",
+    "menu.background": "#FFFFFF",
+    "dropdown.background": "#FFFFFF",
+    "input.background": "#FFFFFF",
+    "list.hoverBackground": "#E9EEF4",
+    "editor.lineHighlightBackground": "#F3F7FC",
+    "list.activeSelectionBackground": "#DCEBFA",
+    "list.inactiveSelectionBackground": "#E6EFF8",
+    "sideBar.border": "#DFE5EC",
+    "panel.border": "#DFE5EC",
+    "editorGroup.border": "#DFE5EC",
+    "tab.border": "#DFE5EC",
+    "input.border": "#C8D1DC",
+    "editorWidget.border": "#C8D1DC",
+    "editor.foreground": "#11151C",
+    "foreground": "#1B2129",
+    "sideBar.foreground": "#1B2129",
+    "descriptionForeground": "#3E4752",
+    "editorLineNumber.foreground": "#66707D",
+    "editorLineNumber.activeForeground": "#1B2129",
+    "button.background": "#0969DA",
+    "focusBorder": "#0969DA",
+    "statusBarItem.remoteBackground": "#117A54",
+    "editorCursor.foreground": "#0969DA",
+    "editor.selectionBackground": "#9CD0FF80",
+    "scrollbarSlider.background": "#6E778144",
+    "scrollbarSlider.hoverBackground": "#57606A78",
+    "scrollbarSlider.activeBackground": "#424A5399",
+    "editorError.foreground": "#CF222E",
+    "editorWarning.foreground": "#9A6700",
+    "gitDecoration.addedResourceForeground": "#1A7F37",
+    "terminal.ansiCyan": "#0B7285"
+  },
+  "tokenColors": [
+    {
+      "name": "Comments",
+      "scope": [
+        "comment",
+        "comment.line",
+        "comment.block",
+        "comment.block.documentation",
+        "punctuation.definition.comment"
+      ],
+      "settings": {
+        "foreground": "#576270",
+        "fontStyle": "italic"
+      }
+    },
+    {
+      "name": "Keywords & Control Flow",
+      "scope": [
+        "keyword",
+        "keyword.control",
+        "storage",
+        "storage.type"
+      ],
+      "settings": {
+        "foreground": "#0550AE"
+      }
+    },
+    {
+      "name": "Modifiers, Lifetimes, Decorators, Preprocessor",
+      "scope": [
+        "storage.modifier",
+        "storage.modifier.lifetime",
+        "entity.name.label",
+        "meta.decorator",
+        "entity.other.attribute-name",
+        "meta.preprocessor"
+      ],
+      "settings": {
+        "foreground": "#8250DF"
+      }
+    },
+    {
+      "name": "Operators",
+      "scope": [
+        "keyword.operator",
+        "operator"
+      ],
+      "settings": {
+        "foreground": "#424A53"
+      }
+    },
+    {
+      "name": "Punctuation & Delimiters",
+      "scope": [
+        "punctuation"
+      ],
+      "settings": {
+        "foreground": "#57606A"
+      }
+    },
+    {
+      "name": "Strings",
+      "scope": [
+        "string",
+        "string.quoted",
+        "string.template"
+      ],
+      "settings": {
+        "foreground": "#116329"
+      }
+    },
+    {
+      "name": "String Escapes & RegExp",
+      "scope": [
+        "constant.character.escape",
+        "string.regexp"
+      ],
+      "settings": {
+        "foreground": "#0B7285"
+      }
+    },
+    {
+      "name": "Numbers & Language Constants",
+      "scope": [
+        "constant.numeric",
+        "constant.language",
+        "support.constant",
+        "constant.other"
+      ],
+      "settings": {
+        "foreground": "#B54708"
+      }
+    },
+    {
+      "name": "Functions, Methods & Macros",
+      "scope": [
+        "entity.name.function",
+        "entity.name.function.method",
+        "entity.name.function.macro",
+        "support.function"
+      ],
+      "settings": {
+        "foreground": "#953800"
+      }
+    },
+    {
+      "name": "Types, Classes, Structs, Namespaces",
+      "scope": [
+        "entity.name.type",
+        "entity.name.class",
+        "entity.name.namespace",
+        "support.type",
+        "support.class"
+      ],
+      "settings": {
+        "foreground": "#0B7285"
+      }
+    },
+    {
+      "name": "Variables",
+      "scope": [
+        "variable",
+        "variable.other"
+      ],
+      "settings": {
+        "foreground": "#14181F"
+      }
+    },
+    {
+      "name": "Parameters",
+      "scope": [
+        "variable.parameter"
+      ],
+      "settings": {
+        "foreground": "#9A3412"
+      }
+    },
+    {
+      "name": "Properties & Fields",
+      "scope": [
+        "variable.other.property",
+        "support.type.property-name",
+        "variable.other.enummember"
+      ],
+      "settings": {
+        "foreground": "#1D4ED8"
+      }
+    },
+    {
+      "name": "Tags",
+      "scope": [
+        "entity.name.tag"
+      ],
+      "settings": {
+        "foreground": "#116329"
+      }
+    },
+    {
+      "name": "Markdown Headings",
+      "scope": [
+        "markup.heading"
+      ],
+      "settings": {
+        "foreground": "#0550AE",
+        "fontStyle": "bold"
+      }
+    },
+    {
+      "name": "Markdown Bold",
+      "scope": [
+        "markup.bold"
+      ],
+      "settings": {
+        "foreground": "#0B0F17",
+        "fontStyle": "bold"
+      }
+    },
+    {
+      "name": "Markdown Italic",
+      "scope": [
+        "markup.italic"
+      ],
+      "settings": {
+        "foreground": "#6639BA",
+        "fontStyle": "italic"
+      }
+    },
+    {
+      "name": "Markdown Inline & Fenced Code",
+      "scope": [
+        "markup.inline.raw",
+        "markup.fenced_code"
+      ],
+      "settings": {
+        "foreground": "#953800"
+      }
+    },
+    {
+      "name": "Markdown Links",
+      "scope": [
+        "markup.underline.link"
+      ],
+      "settings": {
+        "foreground": "#0969DA"
+      }
+    },
+    {
+      "name": "Markdown Quotes",
+      "scope": [
+        "markup.quote"
+      ],
+      "settings": {
+        "foreground": "#57606A",
+        "fontStyle": "italic"
+      }
+    },
+    {
+      "name": "Markdown List Markers",
+      "scope": [
+        "markup.list"
+      ],
+      "settings": {
+        "foreground": "#0550AE"
+      }
+    },
+    {
+      "name": "Invalid / Error",
+      "scope": [
+        "invalid",
+        "invalid.illegal"
+      ],
+      "settings": {
+        "foreground": "#CF222E"
+      }
+    }
+  ]
+}

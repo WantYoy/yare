@@ -1,0 +1,155 @@
+# =============================================================================
+# yare 插件完整开发示例（HelloLang）
+#
+# 本目录本身就是一个可直接被 yare 热加载的插件源码目录：
+#   1. 调试开发：将本目录复制到 `~/.config/yare/plugins/example.hello-lang/`
+#      （Windows: `%APPDATA%\yare\plugins\example.hello-lang\`）
+#      或当前项目的 `<workspace>/.yare/plugins/example.hello-lang/`，保存文件即热重载。
+#   2. 打包分发：在仓库根目录运行
+#      python3 plugins/pack.py plugins/examples/hello-lang
+#      即可生成可直接拖入 yare 安装的 `.yare` 插件包。
+# =============================================================================
+
+# --- 1. 基本元信息（id 和 name 为必填项） ---
+id = "example.hello-lang"
+name = "HelloLang (Plugin Example)"
+version = "0.1.0"
+description = "完整的 yare 原生插件开发参考模板：演示语言注册、SweetLine 语法高亮、代码折叠、语言配置、代码片段、主题与 LSP 声明。"
+author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+categories = ["Programming Languages", "Syntax Highlighting", "Snippets", "Themes"]
+keywords = ["example", "template", "sweetline", "folding"]
+readme = "./README.md"
+
+# --- 2. 语言声明（可声明多个 [[languages]]） ---
+[[languages]]
+id = "hello"
+aliases = ["HelloLang", "Hello"]
+extensions = ["hello"]                 # 不带前导点，大小写不敏感
+filenames = ["Hellofile"]              # 精确匹配的文件名（可选）
+configuration = "./language-configuration.json"
+
+# --- 3. 语法高亮（支持 sweetline 与 textmate 双引擎） ---
+[[grammars]]
+engine = "sweetline"                   # "sweetline" | "textmate"
+language = "hello"
+name = "hello"                         # SweetLine JSON 中的 "name"（TextMate 用 scope_name）
+path = "./syntaxes/hello.json"
+inline_style = false                   # false = 自动跟随当前激活主题配色；true = 使用语法内联 styles[]
+# macros = []                          # 可选：SweetLine #ifdef 宏开关
+
+# 如需接入 TextMate 语法（.tmLanguage.json / .tmLanguage / .sublime-syntax），写法如下：
+# [[grammars]]
+# engine = "textmate"
+# language = "hello"
+# scope_name = "source.hello"
+# path = "./syntaxes/hello.tmLanguage.json"
+
+# --- 4. 声明式代码折叠（支持 5 种区域识别模式 + 折叠展示定制） ---
+
+# 模式 A：不透明围栏块（fence），捕获组 1 为围栏符号；内部内容不触发其他折叠规则
+[[folding]]
+kind = "region"
+fence = '^\s*(`{3,})'
+
+# 模式 B：成对起止标记（start / end 正则）+ 折叠展示定制（prefix + collapsed_text）
+# 折叠后显示为：`/* … */`
+[[folding]]
+kind = "comment"
+start = '^\s*/\*'
+end = '\*/'
+nested = false                         # false = 不可嵌套；true = 允许嵌套（如 Rust /* /* */ */ 或 #if/#endif）
+include_end = true                     # true = 隐藏结束行（默认）；false = 保留结束行可见
+opaque = true                          # true = 内部行屏蔽其他折叠规则（防止注释掉的代码误触发）
+prefix = "/*"                          # 保留行首缩进 + `/*` 并保留语法高亮
+collapsed_text = "… */"                # 折叠胶囊文本（省略时默认显示 `…`）
+
+# 模式 C：连续行分组（group 正则，默认 >= 2 行即折叠）
+# 连续 `import ...` 行折叠为 `import …`
+[[folding]]
+kind = "imports"
+group = '^\s*import\b'
+min_lines = 2
+prefix = "import"
+
+# 连续 `///` 文档注释折叠为 `/// …`
+[[folding]]
+kind = "comment"
+group = '^\s*///'
+prefix = "///"
+
+# 模式 D：层级章节标题（section 正则，捕获组 1 的长度表示标题层级）
+# 例如 `## 标题`（层级 2）会自动折叠至下一个 <= 2 级标题之前
+[[folding]]
+kind = "region"
+section = '^\s*//\s*(={2,4})\s+\S'
+
+# 模式 E：字符串与注释感知的平衡定界符（delimiters）
+# 自动借助 language-configuration.json 的注释/引号规则跳过字符串与注释中的括号
+[[folding]]
+delimiters = ["{", "}"]
+include_end = false                    # 保持 `}` 行独立可见（VS Code 风格）
+
+# --- 5. 代码片段（VS Code JSONC 格式，支持 ${1:placeholder} 与 $0 Tabstop） ---
+[[snippets]]
+language = "hello"
+path = "./snippets/hello.json"
+
+# --- 6. 自定义配色主题（可选，VS Code Theme JSON 格式） ---
+[[themes]]
+label = "Hello Example Dark"
+ui_theme = "vs-dark"                   # "vs-dark" | "vs" | "hc-black"
+path = "./themes/hello-dark.json"
+
+# --- 7. 快速运行任务（可选；在 F5 / Ctrl+Shift+R Quick Run 中按语言自动展示） ---
+[[tasks]]
+name = "Hello Echo File"
+command = "echo \"Running {file} in {root}\""
+description = "演示插件贡献 Quick Run 任务（支持 {file}/{dir}/{root} 占位符）"
+
+# --- 8. LSP 语言服务器（可选；演示跨平台环境感知安装 [[lsp.install]] 与动态配置 [lsp.settings]） ---
+# [lsp]
+# command = "hello-lsp"
+# args = ["--stdio"]
+# languages = ["hello"]
+# fallback_commands = ["hello-lsp-fallback --stdio"]
+# trigger_characters = [".", ":"]
+# root_markers = ["hello.toml", ".git"]         # 用于单文件打开时自动探测本地/远端项目根
+# extra_paths = ["$HOME/.hello/bin"]            # 可选：额外注入 LSP 启动 PATH
+# install_hint = "yare 会根据远端/本地探测到的 OS、架构与工具链自动挑选最优安装方案。"
+#
+# [lsp.env]                                     # 可选：LSP 进程环境变量
+# HELLO_LOG = "info"
+#
+# [lsp.platform.windows]                        # 可选：按平台覆盖启动命令/参数/环境变量
+# command = "hello-lsp.exe"
+#
+# # 方案 1：优先通过工具链 / 包管理器安装（自动适配工具存在性与 sudo）
+# [[lsp.install]]
+# kind = "package"
+# manager = "cargo"                             # rustup|cargo|go|npm|pnpm|yarn|uv|pipx|pip|apt|dnf|pacman|apk|zypper|brew|winget|scoop|choco
+# package = "hello-lsp"
+#
+# # 方案 2：无工具链 / 无 root 时直接下载 GitHub Release 预编译二进制至 yare 托管 bin 目录
+# [[lsp.install]]
+# kind = "github_release"
+# repo = "example/hello-lsp"
+# binary = "hello-lsp"
+# [lsp.install.assets]
+# "linux-x86_64" = { file = "hello-lsp-linux-x86_64.tar.gz", archive = "tar_gz", bin_path = "hello-lsp" }
+# "windows-x86_64" = { file = "hello-lsp-windows-x86_64.zip", archive = "zip", bin_path = "hello-lsp.exe" }
+#
+# # 方案 3：自定义脚本兜底（显式限制 OS / 架构 / 所需命令）
+# [[lsp.install]]
+# kind = "command"
+# label = "Custom curl installer"
+# os = ["linux"]
+# requires = ["curl"]
+# command = "curl -fsSL https://example.com/install.sh | sh"
+#
+# [lsp.initialization_options]                  # initialize.initializationOptions
+# checkOnSave = true
+#
+# [lsp.settings.hello]                          # 响应 LSP workspace/configuration 请求
+# strict = true

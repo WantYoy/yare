@@ -219,32 +219,9 @@ fn default_identity_file() -> String {
 }
 
 fn default_quick_run_presets() -> Vec<QuickRunPreset> {
-    vec![
-        QuickRunPreset {
-            name: "Cargo Run".to_string(),
-            command: "cargo run".to_string(),
-        },
-        QuickRunPreset {
-            name: "Cargo Test".to_string(),
-            command: "cargo test".to_string(),
-        },
-        QuickRunPreset {
-            name: "Python Current File".to_string(),
-            command: "python3 \"{file}\"".to_string(),
-        },
-        QuickRunPreset {
-            name: "Node Current File".to_string(),
-            command: "node \"{file}\"".to_string(),
-        },
-        QuickRunPreset {
-            name: "Go Run Dir".to_string(),
-            command: "go run \"{dir}\"".to_string(),
-        },
-        QuickRunPreset {
-            name: "Make".to_string(),
-            command: "make".to_string(),
-        },
-    ]
+    // Strictly zero hardcoded language tasks in the kernel; language-specific tasks are
+    // contributed dynamically by external `.yare` plugins (`[[tasks]]`).
+    Vec::new()
 }
 
 /// Returns `%APPDATA%\yare\config.toml` on Windows and `~/.config/yare/config.toml` on Linux.

@@ -1,0 +1,92 @@
+id = "yare.sweetline-golang"
+name = "Go (SweetLine)"
+version = "1.1.0"
+description = "SweetLine incremental syntax highlighting, code folding, and editor configuration for Go (.go, go.mod, go.work, go.sum)."
+author = "yare / SweetLine"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+categories = ["Programming Languages", "Syntax Highlighting"]
+readme = "./README.md"
+
+[[languages]]
+id = "go"
+aliases = ["Go", "Golang"]
+extensions = ["go"]
+configuration = "./language-configuration.json"
+
+[[languages]]
+id = "go-mod"
+aliases = ["Go Module"]
+filenames = ["go.mod", "go.work"]
+configuration = "./language-configuration.json"
+
+[[languages]]
+id = "go-sum"
+aliases = ["Go Checksum"]
+filenames = ["go.sum"]
+
+[[grammars]]
+engine = "sweetline"
+language = "go"
+name = "go"
+path = "./syntaxes/go.json"
+inline_style = false
+
+[[grammars]]
+engine = "sweetline"
+language = "go-mod"
+name = "go-mod"
+path = "./syntaxes/go-mod.json"
+inline_style = false
+
+[[grammars]]
+engine = "sweetline"
+language = "go-sum"
+name = "go-sum"
+path = "./syntaxes/go-sum.json"
+inline_style = false
+
+# Multi-line block comments `/* ... */`
+[[folding]]
+languages = ["go"]
+kind = "comment"
+start = '^\s*/\*'
+end = '\*/'
+nested = false
+opaque = true
+prefix = "/*"
+collapsed_text = "… */"
+
+# Grouped Go `import ( ... )` block -> `import (… )`
+[[folding]]
+languages = ["go"]
+kind = "imports"
+start = '^\s*import\s*\('
+end = '^\s*\)'
+nested = false
+include_end = true
+prefix = "import ("
+collapsed_text = "… )"
+
+# Consecutive single-line `import "..."` statements -> `import …`
+[[folding]]
+languages = ["go"]
+kind = "imports"
+group = '^\s*import\s+["`]'
+prefix = "import"
+
+# Consecutive `//` line comments
+[[folding]]
+languages = ["go", "go-mod"]
+kind = "comment"
+group = '^\s*//(?!\s*#?(?:end)?region\b)'
+prefix = "//"
+
+# Balanced blocks (`{ ... }` in Go, `require ( ... )` / `replace ( ... )` in go.mod/go.work)
+[[folding]]
+languages = ["go"]
+delimiters = ["{", "}"]
+
+[[folding]]
+languages = ["go", "go-mod"]
+delimiters = ["(", ")"]

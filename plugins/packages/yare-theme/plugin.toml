@@ -1,0 +1,19 @@
+id = "yare.theme"
+name = "Yare Themes"
+version = "1.0.0"
+description = "Official Yare Dark (pure black) and Yare Light color themes for workbench UI, SweetLine, TextMate, and LSP semantic tokens."
+author = "yare"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+categories = ["Themes"]
+readme = "./README.md"
+
+[[themes]]
+label = "Yare Dark"
+ui_theme = "vs-dark"
+path = "./themes/yare-dark.json"
+
+[[themes]]
+label = "Yare Light"
+ui_theme = "vs"
+path = "./themes/yare-light.json"

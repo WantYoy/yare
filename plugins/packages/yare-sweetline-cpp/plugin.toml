@@ -1,0 +1,80 @@
+id = "yare.sweetline-cpp"
+name = "C/C++ (SweetLine)"
+version = "1.1.0"
+description = "SweetLine incremental syntax highlighting, code folding, and editor configuration for C (.c, .h) and C++ (.cpp, .cc, .cxx, .hpp, .hh, .hxx, .h++, .ipp)."
+author = "yare / SweetLine"
+license = "MIT"
+repository = "https://github.com/WantYoy/yare"
+categories = ["Programming Languages", "Syntax Highlighting"]
+readme = "./README.md"
+
+[[languages]]
+id = "c"
+aliases = ["C"]
+extensions = ["c", "h"]
+configuration = "./language-configuration.json"
+
+[[languages]]
+id = "cpp"
+aliases = ["C++", "Cpp"]
+extensions = ["cpp", "cxx", "cc", "hpp", "hxx", "hh", "h++", "ipp"]
+configuration = "./language-configuration.json"
+
+[[grammars]]
+engine = "sweetline"
+language = "c"
+name = "c"
+path = "./syntaxes/c.json"
+inline_style = false
+
+[[grammars]]
+engine = "sweetline"
+language = "cpp"
+name = "cpp"
+path = "./syntaxes/cpp.json"
+inline_style = false
+
+# Multi-line C/C++ block comments `/* ... */`
+[[folding]]
+kind = "comment"
+start = '^\s*/\*'
+end = '\*/'
+nested = false
+opaque = true
+prefix = "/*"
+collapsed_text = "… */"
+
+# Consecutive `#include` directives -> `#include …`
+[[folding]]
+kind = "imports"
+group = '^\s*#\s*include\b'
+prefix = "#include"
+
+# Preprocessor conditional blocks `#if` / `#ifdef` / `#ifndef` .. `#endif`
+[[folding]]
+kind = "region"
+start = '^\s*#\s*if(?:n?def)?\b'
+end = '^\s*#\s*endif\b'
+nested = true
+include_end = false
+
+# Consecutive Doxygen `///` & `//` line comments
+[[folding]]
+kind = "comment"
+group = '^\s*///'
+prefix = "///"
+
+[[folding]]
+kind = "comment"
+group = '^\s*//(?!/)(?!\s*#?(?:end)?region\b)'
+prefix = "//"
+
+# Balanced blocks (handles unindented `namespace`, `extern "C"`, functions, structs, classes)
+[[folding]]
+delimiters = ["{", "}"]
+
+[[folding]]
+delimiters = ["(", ")"]
+
+[[folding]]
+delimiters = ["[", "]"]

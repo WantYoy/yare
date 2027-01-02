@@ -26,6 +26,8 @@ pub struct ConnectionInfo {
     pub port: u16,
     pub username: String,
     pub root_dir: String,
+    pub remote_os: Option<String>,
+    pub remote_arch: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
