@@ -330,6 +330,52 @@ impl Editor {
         })
     }
 
+    pub fn set_batch_line_inlay_hints(
+        &mut self,
+        entries: &[(u32, Vec<InlayHint>)],
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let bytes = protocol::encode_set_batch_line_inlay_hints(entries);
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_set_batch_line_inlay_hints(
+                self.handle,
+                bytes.as_ptr(),
+                bytes.len(),
+                out_size,
+            )
+        })
+    }
+
+    pub fn clear_inlay_hints(
+        &mut self,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action(measurer, |out_size| unsafe {
+            sys::editor_clear_inlay_hints(self.handle, out_size)
+        })
+    }
+
+    pub fn set_batch_line_document_highlights(
+        &mut self,
+        entries: &[(u32, Vec<DocumentHighlight>)],
+    ) -> Result<EditorActionResult, ProtocolError> {
+        let bytes = protocol::encode_set_batch_line_document_highlights(entries);
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_set_batch_line_document_highlights(
+                self.handle,
+                bytes.as_ptr(),
+                bytes.len(),
+                out_size,
+            )
+        })
+    }
+
+    pub fn clear_document_highlights(&mut self) -> Result<EditorActionResult, ProtocolError> {
+        self.call_action_no_measure(|out_size| unsafe {
+            sys::editor_clear_document_highlights(self.handle, out_size)
+        })
+    }
+
     pub fn set_fold_regions(
         &mut self,
         regions: &[FoldRegion],

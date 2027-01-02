@@ -11,11 +11,15 @@ use yare_remote::StdioEvent;
 use crate::framing::{LspFrameDecoder, encode_lsp_message};
 use crate::transport::LspTransport;
 use crate::types::{
-    LspCompletionItem, LspContentChange, LspDocumentDiagnosticReport, LspEvent, LspFileChangeType,
-    LspFoldingRange, LspHover, LspLocation, LspRange, LspSemanticToken, LspSemanticTokensLegend,
-    LspTextDocumentSyncKind, LspTextEdit, decode_semantic_tokens, extract_markup_text,
-    parse_completion_item, parse_diagnostic, parse_document_diagnostic_report, parse_folding_range,
-    parse_locations, parse_progress, parse_range, parse_text_edit,
+    LspCodeAction, LspCompletionItem, LspContentChange, LspDiagnostic, LspDocumentDiagnosticReport,
+    LspDocumentHighlight, LspDocumentSymbol, LspEvent, LspFileChangeType, LspFoldingRange,
+    LspHover, LspInlayHint, LspLocation, LspPrepareRename, LspRange, LspSemanticToken,
+    LspSemanticTokensLegend, LspSignatureHelp, LspTextDocumentSyncKind, LspTextEdit,
+    LspWorkspaceEdit, decode_semantic_tokens, extract_markup_text, parse_code_action,
+    parse_completion_item, parse_diagnostic, parse_document_diagnostic_report,
+    parse_document_highlight, parse_document_symbols, parse_folding_range, parse_inlay_hint,
+    parse_locations, parse_prepare_rename, parse_progress, parse_range, parse_signature_help,
+    parse_text_edit, parse_workspace_edit, sort_text_edits_descending,
 };
 
 type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>;
@@ -27,12 +31,26 @@ pub struct LspClient {
     pending: PendingMap,
     next_id: AtomicI64,
     trigger_chars: Vec<String>,
+    signature_trigger_chars: Vec<String>,
+    signature_retrigger_chars: Vec<String>,
     sync_kind: LspTextDocumentSyncKind,
     save_include_text: bool,
+    supports_completion_resolve: bool,
     supports_formatting: bool,
     supports_range_formatting: bool,
     supports_folding_range: bool,
     supports_pull_diagnostics: bool,
+    supports_inlay_hint: bool,
+    supports_document_highlight: bool,
+    supports_signature_help: bool,
+    supports_references: bool,
+    supports_implementation: bool,
+    supports_type_definition: bool,
+    supports_document_symbol: bool,
+    supports_code_action: bool,
+    supports_code_action_resolve: bool,
+    supports_rename: bool,
+    supports_prepare_rename: bool,
     diagnostic_identifier: Option<String>,
     semantic_tokens_legend: Option<LspSemanticTokensLegend>,
     _closer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -129,12 +147,26 @@ impl LspClient {
             pending,
             next_id: AtomicI64::new(1),
             trigger_chars: vec![".".to_string(), ":".to_string()],
+            signature_trigger_chars: vec!["(".to_string(), ",".to_string()],
+            signature_retrigger_chars: vec![",".to_string()],
             sync_kind: LspTextDocumentSyncKind::Full,
             save_include_text: false,
+            supports_completion_resolve: false,
             supports_formatting: true,
             supports_range_formatting: false,
             supports_folding_range: false,
             supports_pull_diagnostics: false,
+            supports_inlay_hint: false,
+            supports_document_highlight: false,
+            supports_signature_help: false,
+            supports_references: false,
+            supports_implementation: false,
+            supports_type_definition: false,
+            supports_document_symbol: false,
+            supports_code_action: false,
+            supports_code_action_resolve: false,
+            supports_rename: false,
+            supports_prepare_rename: false,
             diagnostic_identifier: None,
             semantic_tokens_legend: None,
             _closer: Mutex::new(Some(closer)),
@@ -167,16 +199,75 @@ impl LspClient {
                         "completionItem": {
                             "snippetSupport": true,
                             "documentationFormat": ["plaintext", "markdown"],
-                            "insertReplaceSupport": true
+                            "insertReplaceSupport": true,
+                            "resolveSupport": {
+                                "properties": ["documentation", "detail", "additionalTextEdits"]
+                            }
                         }
                     },
                     "hover": {
                         "dynamicRegistration": false,
                         "contentFormat": ["plaintext", "markdown"]
                     },
+                    "signatureHelp": {
+                        "dynamicRegistration": false,
+                        "contextSupport": true,
+                        "signatureInformation": {
+                            "documentationFormat": ["plaintext", "markdown"],
+                            "parameterInformation": { "labelOffsetSupport": true },
+                            "activeParameterSupport": true
+                        }
+                    },
                     "definition": {
                         "dynamicRegistration": false,
                         "linkSupport": true
+                    },
+                    "implementation": {
+                        "dynamicRegistration": false,
+                        "linkSupport": true
+                    },
+                    "typeDefinition": {
+                        "dynamicRegistration": false,
+                        "linkSupport": true
+                    },
+                    "references": {
+                        "dynamicRegistration": false
+                    },
+                    "documentHighlight": {
+                        "dynamicRegistration": false
+                    },
+                    "documentSymbol": {
+                        "dynamicRegistration": false,
+                        "hierarchicalDocumentSymbolSupport": true
+                    },
+                    "inlayHint": {
+                        "dynamicRegistration": false
+                    },
+                    "codeAction": {
+                        "dynamicRegistration": false,
+                        "isPreferredSupport": true,
+                        "dataSupport": true,
+                        "resolveSupport": {
+                            "properties": ["edit"]
+                        },
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "",
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "refactor.rewrite",
+                                    "source",
+                                    "source.organizeImports"
+                                ]
+                            }
+                        }
+                    },
+                    "rename": {
+                        "dynamicRegistration": false,
+                        "prepareSupport": true
                     },
                     "formatting": {
                         "dynamicRegistration": false
@@ -263,19 +354,83 @@ impl LspClient {
                         .unwrap_or(false);
                 }
             }
-            if let Some(chars) = caps
-                .get("completionProvider")
-                .and_then(|c| c.get("triggerCharacters"))
-                .and_then(Value::as_array)
-            {
-                let parsed: Vec<String> = chars
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect();
-                if !parsed.is_empty() {
-                    client.trigger_chars = parsed;
+            if let Some(comp_cap) = caps.get("completionProvider") {
+                if let Some(chars) = comp_cap
+                    .get("triggerCharacters")
+                    .and_then(Value::as_array)
+                {
+                    let parsed: Vec<String> = chars
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect();
+                    if !parsed.is_empty() {
+                        client.trigger_chars = parsed;
+                    }
                 }
+                client.supports_completion_resolve = comp_cap
+                    .get("resolveProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            if let Some(sig_cap) = caps.get("signatureHelpProvider")
+                && !sig_cap.is_null()
+                && sig_cap.as_bool() != Some(false)
+            {
+                client.supports_signature_help = true;
+                if let Some(chars) = sig_cap.get("triggerCharacters").and_then(Value::as_array) {
+                    let parsed: Vec<String> = chars
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect();
+                    if !parsed.is_empty() {
+                        client.signature_trigger_chars = parsed;
+                    }
+                }
+                if let Some(chars) = sig_cap
+                    .get("retriggerCharacters")
+                    .and_then(Value::as_array)
+                {
+                    let parsed: Vec<String> = chars
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect();
+                    if !parsed.is_empty() {
+                        client.signature_retrigger_chars = parsed;
+                    }
+                }
+            }
+            let cap_enabled = |key: &str| {
+                caps.get(key)
+                    .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+            };
+            client.supports_inlay_hint = cap_enabled("inlayHintProvider");
+            client.supports_document_highlight = cap_enabled("documentHighlightProvider");
+            client.supports_references = cap_enabled("referencesProvider");
+            client.supports_implementation = cap_enabled("implementationProvider");
+            client.supports_type_definition = cap_enabled("typeDefinitionProvider");
+            client.supports_document_symbol = cap_enabled("documentSymbolProvider");
+            if let Some(ca_cap) = caps.get("codeActionProvider")
+                && !ca_cap.is_null()
+                && ca_cap.as_bool() != Some(false)
+            {
+                client.supports_code_action = true;
+                client.supports_code_action_resolve = ca_cap
+                    .get("resolveProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            if let Some(rn_cap) = caps.get("renameProvider")
+                && !rn_cap.is_null()
+                && rn_cap.as_bool() != Some(false)
+            {
+                client.supports_rename = true;
+                client.supports_prepare_rename = rn_cap
+                    .get("prepareProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             }
             if let Some(fmt_cap) = caps.get("documentFormattingProvider") {
                 client.supports_formatting =
@@ -356,6 +511,14 @@ impl LspClient {
         &self.trigger_chars
     }
 
+    pub fn signature_trigger_characters(&self) -> &[String] {
+        &self.signature_trigger_chars
+    }
+
+    pub fn signature_retrigger_characters(&self) -> &[String] {
+        &self.signature_retrigger_chars
+    }
+
     pub fn sync_kind(&self) -> LspTextDocumentSyncKind {
         self.sync_kind
     }
@@ -366,6 +529,10 @@ impl LspClient {
 
     pub fn save_include_text(&self) -> bool {
         self.save_include_text
+    }
+
+    pub fn supports_completion_resolve(&self) -> bool {
+        self.supports_completion_resolve
     }
 
     pub fn supports_formatting(&self) -> bool {
@@ -382,6 +549,50 @@ impl LspClient {
 
     pub fn supports_pull_diagnostics(&self) -> bool {
         self.supports_pull_diagnostics
+    }
+
+    pub fn supports_inlay_hint(&self) -> bool {
+        self.supports_inlay_hint
+    }
+
+    pub fn supports_document_highlight(&self) -> bool {
+        self.supports_document_highlight
+    }
+
+    pub fn supports_signature_help(&self) -> bool {
+        self.supports_signature_help
+    }
+
+    pub fn supports_references(&self) -> bool {
+        self.supports_references
+    }
+
+    pub fn supports_implementation(&self) -> bool {
+        self.supports_implementation
+    }
+
+    pub fn supports_type_definition(&self) -> bool {
+        self.supports_type_definition
+    }
+
+    pub fn supports_document_symbol(&self) -> bool {
+        self.supports_document_symbol
+    }
+
+    pub fn supports_code_action(&self) -> bool {
+        self.supports_code_action
+    }
+
+    pub fn supports_code_action_resolve(&self) -> bool {
+        self.supports_code_action_resolve
+    }
+
+    pub fn supports_rename(&self) -> bool {
+        self.supports_rename
+    }
+
+    pub fn supports_prepare_rename(&self) -> bool {
+        self.supports_prepare_rename
     }
 
     pub fn supports_semantic_tokens(&self) -> bool {
@@ -512,13 +723,33 @@ impl LspClient {
             return Ok(Vec::new());
         };
 
+        let retain_raw = self.supports_completion_resolve;
         let mut items: Vec<LspCompletionItem> = raw_items
             .iter()
-            .filter_map(parse_completion_item)
+            .filter_map(|raw| {
+                let mut item = parse_completion_item(raw)?;
+                if retain_raw && item.additional_text_edits.is_empty() {
+                    item.raw_item = Some(raw.clone());
+                }
+                Some(item)
+            })
             .collect();
         items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
         items.truncate(80);
         Ok(items)
+    }
+
+    /// Resolves lazy fields (e.g. `additionalTextEdits` for auto-imports) on a completion item.
+    pub async fn resolve_completion_item(&self, raw_item: &Value) -> Result<LspCompletionItem> {
+        let val = self
+            .request_with_timeout(
+                "completionItem/resolve",
+                raw_item.clone(),
+                Duration::from_secs(5),
+            )
+            .await?;
+        parse_completion_item(&val)
+            .ok_or_else(|| anyhow!("failed to parse resolved completion item"))
     }
 
     pub async fn hover(&self, uri: &str, line: u32, character: u32) -> Result<Option<LspHover>> {
@@ -682,6 +913,295 @@ impl LspClient {
         Ok(decode_semantic_tokens(&nums, legend))
     }
 
+    /// Requests inline type/parameter hints (`textDocument/inlayHint`) for `range`.
+    pub async fn inlay_hints(&self, uri: &str, range: LspRange) -> Result<Vec<LspInlayHint>> {
+        if !self.supports_inlay_hint {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": range.start.line, "character": range.start.character },
+                "end": { "line": range.end.line, "character": range.end.character },
+            }
+        });
+        let val = self
+            .request_with_timeout("textDocument/inlayHint", params, Duration::from_secs(6))
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr.iter().filter_map(parse_inlay_hint).collect())
+    }
+
+    /// Requests same-symbol occurrences in the active document (`textDocument/documentHighlight`).
+    pub async fn document_highlights(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<LspDocumentHighlight>> {
+        if !self.supports_document_highlight {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/documentHighlight",
+                params,
+                Duration::from_secs(4),
+            )
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr.iter().filter_map(parse_document_highlight).collect())
+    }
+
+    /// Requests active call signature & parameter info (`textDocument/signatureHelp`).
+    pub async fn signature_help(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        trigger_character: Option<&str>,
+        is_retrigger: bool,
+    ) -> Result<Option<LspSignatureHelp>> {
+        if !self.supports_signature_help {
+            return Ok(None);
+        }
+        let mut context = json!({
+            "triggerKind": if trigger_character.is_some() { 2 } else { 1 },
+            "isRetrigger": is_retrigger,
+        });
+        if let Some(ch) = trigger_character {
+            context["triggerCharacter"] = Value::String(ch.to_string());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+            "context": context,
+        });
+        let val = self
+            .request_with_timeout("textDocument/signatureHelp", params, Duration::from_secs(4))
+            .await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        Ok(parse_signature_help(&val))
+    }
+
+    /// Finds all symbol references across the workspace (`textDocument/references`).
+    pub async fn references(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        include_declaration: bool,
+    ) -> Result<Vec<LspLocation>> {
+        if !self.supports_references {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+            "context": { "includeDeclaration": include_declaration },
+        });
+        let val = self
+            .request_with_timeout("textDocument/references", params, Duration::from_secs(8))
+            .await?;
+        if val.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(parse_locations(&val))
+    }
+
+    /// Navigates to trait/interface implementations (`textDocument/implementation`).
+    pub async fn goto_implementation(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<LspLocation>> {
+        if !self.supports_implementation {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/implementation",
+                params,
+                Duration::from_secs(6),
+            )
+            .await?;
+        if val.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(parse_locations(&val))
+    }
+
+    /// Navigates to a symbol's type definition (`textDocument/typeDefinition`).
+    pub async fn goto_type_definition(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Vec<LspLocation>> {
+        if !self.supports_type_definition {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/typeDefinition",
+                params,
+                Duration::from_secs(6),
+            )
+            .await?;
+        if val.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(parse_locations(&val))
+    }
+
+    /// Requests document outline symbols (`textDocument/documentSymbol`).
+    pub async fn document_symbols(&self, uri: &str) -> Result<Vec<LspDocumentSymbol>> {
+        if !self.supports_document_symbol {
+            return Ok(Vec::new());
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+        });
+        let val = self
+            .request_with_timeout(
+                "textDocument/documentSymbol",
+                params,
+                Duration::from_secs(6),
+            )
+            .await?;
+        Ok(parse_document_symbols(&val))
+    }
+
+    /// Requests Quick Fixes and refactorings at `range` (`textDocument/codeAction`).
+    pub async fn code_actions(
+        &self,
+        uri: &str,
+        range: LspRange,
+        diagnostics: &[LspDiagnostic],
+    ) -> Result<Vec<LspCodeAction>> {
+        if !self.supports_code_action {
+            return Ok(Vec::new());
+        }
+        let encoded_diags: Vec<Value> = diagnostics
+            .iter()
+            .map(|d| {
+                let mut obj = json!({
+                    "range": {
+                        "start": { "line": d.range.start.line, "character": d.range.start.character },
+                        "end": { "line": d.range.end.line, "character": d.range.end.character },
+                    },
+                    "severity": d.severity as u32,
+                    "message": d.message,
+                });
+                if let Some(code) = &d.code {
+                    obj["code"] = Value::String(code.clone());
+                }
+                if let Some(src) = &d.source {
+                    obj["source"] = Value::String(src.clone());
+                }
+                obj
+            })
+            .collect();
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": range.start.line, "character": range.start.character },
+                "end": { "line": range.end.line, "character": range.end.character },
+            },
+            "context": {
+                "diagnostics": encoded_diags,
+            }
+        });
+        let val = self
+            .request_with_timeout("textDocument/codeAction", params, Duration::from_secs(6))
+            .await?;
+        let Some(arr) = val.as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut actions: Vec<LspCodeAction> = arr.iter().filter_map(parse_code_action).collect();
+        actions.sort_by_key(|a| !a.is_preferred);
+        Ok(actions)
+    }
+
+    /// Resolves a lazy `CodeAction`'s workspace edit (`codeAction/resolve`).
+    pub async fn resolve_code_action(&self, raw_action: &Value) -> Result<Option<LspCodeAction>> {
+        if !self.supports_code_action_resolve {
+            return Ok(None);
+        }
+        let val = self
+            .request_with_timeout(
+                "codeAction/resolve",
+                raw_action.clone(),
+                Duration::from_secs(6),
+            )
+            .await?;
+        Ok(parse_code_action(&val))
+    }
+
+    /// Checks whether the symbol at `(line, character)` can be renamed (`textDocument/prepareRename`).
+    pub async fn prepare_rename(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Option<LspPrepareRename>> {
+        if !self.supports_prepare_rename {
+            return Ok(None);
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+        });
+        let val = self
+            .request_with_timeout("textDocument/prepareRename", params, Duration::from_secs(5))
+            .await?;
+        Ok(parse_prepare_rename(&val))
+    }
+
+    /// Renames a symbol across the workspace (`textDocument/rename`).
+    pub async fn rename(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        new_name: &str,
+    ) -> Result<Option<LspWorkspaceEdit>> {
+        if !self.supports_rename {
+            return Ok(None);
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character },
+            "newName": new_name,
+        });
+        let val = self
+            .request_with_timeout("textDocument/rename", params, Duration::from_secs(8))
+            .await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        Ok(parse_workspace_edit(&val))
+    }
+
     pub async fn shutdown(&self) {
         let _ = self
             .request_with_timeout("shutdown", Value::Null, Duration::from_secs(2))
@@ -742,13 +1262,7 @@ fn parse_sorted_text_edits(val: &Value) -> Vec<LspTextEdit> {
         return Vec::new();
     };
     let mut edits: Vec<LspTextEdit> = arr.iter().filter_map(parse_text_edit).collect();
-    // Sort bottom-to-top so applying edits sequentially never shifts earlier coordinates.
-    edits.sort_by(|a, b| {
-        b.range
-            .start
-            .cmp(&a.range.start)
-            .then_with(|| b.range.end.cmp(&a.range.end))
-    });
+    sort_text_edits_descending(&mut edits);
     edits
 }
 
@@ -791,6 +1305,18 @@ async fn handle_incoming_message(
                         .map(|a| a.len())
                         .unwrap_or(1);
                     Value::Array(vec![Value::Object(Default::default()); count])
+                }
+                "workspace/applyEdit" => {
+                    if let Some(edit) = msg
+                        .get("params")
+                        .and_then(|p| p.get("edit"))
+                        .and_then(parse_workspace_edit)
+                    {
+                        let _ = event_tx.send(LspEvent::ApplyEdit(edit));
+                        json!({ "applied": true })
+                    } else {
+                        json!({ "applied": false })
+                    }
                 }
                 _ => Value::Null,
             };

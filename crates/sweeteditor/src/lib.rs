@@ -297,4 +297,95 @@ mod tests {
             "clicking custom fold placeholder should unfold line 1"
         );
     }
+
+    #[test]
+    fn inlay_hints_and_document_highlights_render_in_model() {
+        let mut measurer = FixedMonospaceMeasurer::default();
+        let mut editor = Editor::new(&EditorOptions::default(), &mut measurer);
+        let doc = Document::from_utf8("let count = 42;\nprintln!(\"{count}\");\n");
+        editor.set_document(doc, &mut measurer).unwrap();
+        editor.set_viewport(800, 400, &mut measurer).unwrap();
+        editor
+            .set_range_effect_styles(&EditorRangeEffectStyles {
+                document_highlight_read: RangeEffectStyle {
+                    background_color: 0x403B82F6_u32 as i32,
+                    ..Default::default()
+                },
+                document_highlight_write: RangeEffectStyle {
+                    background_color: 0x48D97706_u32 as i32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+
+        editor
+            .set_batch_line_inlay_hints(&[(0, vec![InlayHint::text(9, ": usize")])], &mut measurer)
+            .unwrap();
+        editor
+            .set_batch_line_document_highlights(&[
+                (
+                    0,
+                    vec![DocumentHighlight {
+                        column: 4,
+                        length: 5,
+                        kind: DocumentHighlightKind::Write,
+                    }],
+                ),
+                (
+                    1,
+                    vec![DocumentHighlight {
+                        column: 11,
+                        length: 5,
+                        kind: DocumentHighlightKind::Read,
+                    }],
+                ),
+            ])
+            .unwrap();
+
+        let model = editor.build_render_model(&mut measurer).unwrap();
+        let line0 = model
+            .lines
+            .iter()
+            .find(|l| l.logical_line == 0)
+            .expect("line 0");
+        assert!(
+            line0
+                .runs
+                .iter()
+                .any(|r| r.run_type == VisualRunType::InlayHint && r.text == ": usize"),
+            "expected InlayHint run `: usize`, got {:?}",
+            line0.runs
+        );
+        assert!(
+            model
+                .range_effects
+                .iter()
+                .any(|e| e.kind == RangeEffectKind::DocumentHighlightWrite),
+            "expected DocumentHighlightWrite range effect"
+        );
+        assert!(
+            model
+                .range_effects
+                .iter()
+                .any(|e| e.kind == RangeEffectKind::DocumentHighlightRead),
+            "expected DocumentHighlightRead range effect"
+        );
+
+        editor.clear_inlay_hints(&mut measurer).unwrap();
+        editor.clear_document_highlights().unwrap();
+        let cleared = editor.build_render_model(&mut measurer).unwrap();
+        assert!(
+            !cleared.lines[0]
+                .runs
+                .iter()
+                .any(|r| r.run_type == VisualRunType::InlayHint)
+        );
+        assert!(
+            !cleared.range_effects.iter().any(|e| matches!(
+                e.kind,
+                RangeEffectKind::DocumentHighlightRead | RangeEffectKind::DocumentHighlightWrite
+            ))
+        );
+    }
 }

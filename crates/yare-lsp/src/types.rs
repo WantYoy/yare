@@ -135,7 +135,10 @@ pub struct LspCompletionItem {
     pub filter_text: String,
     pub sort_text: String,
     pub text_edit: Option<LspTextEdit>,
+    pub additional_text_edits: Vec<LspTextEdit>,
     pub is_snippet: bool,
+    /// Optional raw JSON item retained for lazy `completionItem/resolve` (e.g. auto-imports).
+    pub raw_item: Option<Value>,
 }
 
 impl LspCompletionItem {
@@ -218,6 +221,120 @@ pub struct LspSemanticToken {
     pub modifiers: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspInlayHintKind {
+    Type = 1,
+    Parameter = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspInlayHint {
+    pub position: LspPosition,
+    pub label: String,
+    pub kind: Option<LspInlayHintKind>,
+    pub padding_left: bool,
+    pub padding_right: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspDocumentHighlightKind {
+    Text = 1,
+    Read = 2,
+    Write = 3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDocumentHighlight {
+    pub range: LspRange,
+    pub kind: LspDocumentHighlightKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspParameterLabel {
+    Simple(String),
+    Offsets(u32, u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspParameterInfo {
+    pub label: LspParameterLabel,
+    pub documentation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSignatureInfo {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<LspParameterInfo>,
+    pub active_parameter: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSignatureHelp {
+    pub signatures: Vec<LspSignatureInfo>,
+    pub active_signature: usize,
+    pub active_parameter: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LspWorkspaceEdit {
+    /// Ordered list of `(file_uri, bottom_to_top_sorted_edits)`.
+    pub changes: Vec<(String, Vec<LspTextEdit>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub edit: Option<LspWorkspaceEdit>,
+    /// Retained raw JSON when `edit` is not yet populated so `codeAction/resolve` can fetch it.
+    pub raw_action: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspPrepareRename {
+    pub range: LspRange,
+    pub placeholder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDocumentSymbol {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: u32,
+    pub range: LspRange,
+    pub selection_range: LspRange,
+    pub container_name: Option<String>,
+    pub depth: usize,
+}
+
+impl LspDocumentSymbol {
+    pub fn kind_badge(&self) -> &'static str {
+        match self.kind {
+            2 => "mod",
+            3 => "ns",
+            4 => "pkg",
+            5 => "cls",
+            6 => "mth",
+            7 => "prp",
+            8 => "fld",
+            9 => "new",
+            10 => "enm",
+            11 => "ifc",
+            12 => "fn",
+            13 => "var",
+            14 => "cst",
+            22 => "mem",
+            23 => "str",
+            24 => "evt",
+            25 => "op",
+            26 => "typ",
+            _ => "sym",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum LspEvent {
     Diagnostics {
@@ -225,6 +342,7 @@ pub enum LspEvent {
         diagnostics: Vec<LspDiagnostic>,
     },
     Progress(LspProgress),
+    ApplyEdit(LspWorkspaceEdit),
     LogMessage(String),
     Exited(Option<u32>),
 }
@@ -544,6 +662,16 @@ pub(crate) fn parse_completion_item(v: &Value) -> Option<LspCompletionItem> {
         .unwrap_or(&label)
         .to_string();
 
+    let additional_text_edits = v
+        .get("additionalTextEdits")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut edits: Vec<LspTextEdit> = arr.iter().filter_map(parse_text_edit).collect();
+            sort_text_edits_descending(&mut edits);
+            edits
+        })
+        .unwrap_or_default();
+
     Some(LspCompletionItem {
         label,
         kind,
@@ -553,8 +681,350 @@ pub(crate) fn parse_completion_item(v: &Value) -> Option<LspCompletionItem> {
         filter_text,
         sort_text,
         text_edit,
+        additional_text_edits,
         is_snippet,
+        raw_item: None,
     })
+}
+
+pub(crate) fn sort_text_edits_descending(edits: &mut [LspTextEdit]) {
+    edits.sort_by(|a, b| {
+        b.range
+            .start
+            .cmp(&a.range.start)
+            .then_with(|| b.range.end.cmp(&a.range.end))
+    });
+}
+
+/// Applies UTF-16 `LspTextEdit`s cleanly to an in-memory UTF-8 document string.
+/// Used for applying `WorkspaceEdit`s to unopened local or remote files without local disk caches.
+pub fn apply_text_edits_to_string(source: &str, edits: &[LspTextEdit]) -> String {
+    if edits.is_empty() {
+        return source.to_string();
+    }
+    let mut sorted = edits.to_vec();
+    sort_text_edits_descending(&mut sorted);
+
+    let mut text = source.to_string();
+    for edit in &sorted {
+        let start_byte = utf16_pos_to_byte_offset(&text, edit.range.start);
+        let end_byte = utf16_pos_to_byte_offset(&text, edit.range.end).max(start_byte);
+        text.replace_range(start_byte..end_byte, &edit.new_text);
+    }
+    text
+}
+
+fn utf16_pos_to_byte_offset(text: &str, pos: LspPosition) -> usize {
+    let mut line_idx = 0u32;
+    let mut line_start = 0usize;
+    let bytes = text.as_bytes();
+    while line_idx < pos.line && line_start < bytes.len() {
+        if let Some(rel) = bytes[line_start..].iter().position(|&b| b == b'\n') {
+            line_start += rel + 1;
+            line_idx += 1;
+        } else {
+            return bytes.len();
+        }
+    }
+    if line_idx < pos.line {
+        return bytes.len();
+    }
+    let line_end = bytes[line_start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|rel| line_start + rel)
+        .unwrap_or(bytes.len());
+    let line_end_no_cr = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    };
+    let line_str = &text[line_start..line_end_no_cr];
+    let mut acc_u16 = 0u32;
+    for (byte_rel, ch) in line_str.char_indices() {
+        if acc_u16 >= pos.character {
+            return line_start + byte_rel;
+        }
+        acc_u16 += ch.len_utf16() as u32;
+    }
+    line_end_no_cr
+}
+
+pub(crate) fn parse_inlay_hint(v: &Value) -> Option<LspInlayHint> {
+    let pos_val = v.get("position")?;
+    let position = LspPosition {
+        line: pos_val.get("line")?.as_u64()? as u32,
+        character: pos_val.get("character")?.as_u64()? as u32,
+    };
+    let label = match v.get("label")? {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(s) = p.get("value").and_then(Value::as_str) {
+                    out.push_str(s);
+                }
+            }
+            out
+        }
+        _ => return None,
+    };
+    if label.is_empty() {
+        return None;
+    }
+    let kind = match v.get("kind").and_then(Value::as_u64) {
+        Some(1) => Some(LspInlayHintKind::Type),
+        Some(2) => Some(LspInlayHintKind::Parameter),
+        _ => None,
+    };
+    let padding_left = v
+        .get("paddingLeft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let padding_right = v
+        .get("paddingRight")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(LspInlayHint {
+        position,
+        label,
+        kind,
+        padding_left,
+        padding_right,
+    })
+}
+
+pub(crate) fn parse_document_highlight(v: &Value) -> Option<LspDocumentHighlight> {
+    let range = parse_range(v.get("range")?)?;
+    let kind = match v.get("kind").and_then(Value::as_u64) {
+        Some(2) => LspDocumentHighlightKind::Read,
+        Some(3) => LspDocumentHighlightKind::Write,
+        _ => LspDocumentHighlightKind::Text,
+    };
+    Some(LspDocumentHighlight { range, kind })
+}
+
+pub(crate) fn parse_signature_help(v: &Value) -> Option<LspSignatureHelp> {
+    let sigs_arr = v.get("signatures")?.as_array()?;
+    let mut signatures = Vec::with_capacity(sigs_arr.len());
+    for s in sigs_arr {
+        let Some(label) = s.get("label").and_then(Value::as_str) else {
+            continue;
+        };
+        let documentation = s.get("documentation").and_then(extract_markup_text);
+        let active_parameter = s
+            .get("activeParameter")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let parameters = s
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let lbl = match p.get("label")? {
+                            Value::String(st) => LspParameterLabel::Simple(st.clone()),
+                            Value::Array(pair) if pair.len() == 2 => LspParameterLabel::Offsets(
+                                pair[0].as_u64()? as u32,
+                                pair[1].as_u64()? as u32,
+                            ),
+                            _ => return None,
+                        };
+                        let doc = p.get("documentation").and_then(extract_markup_text);
+                        Some(LspParameterInfo {
+                            label: lbl,
+                            documentation: doc,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        signatures.push(LspSignatureInfo {
+            label: label.to_string(),
+            documentation,
+            parameters,
+            active_parameter,
+        });
+    }
+    if signatures.is_empty() {
+        return None;
+    }
+    let active_signature = v
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).min(signatures.len() - 1))
+        .unwrap_or(0);
+    let active_parameter = signatures[active_signature]
+        .active_parameter
+        .or_else(|| {
+            v.get("activeParameter")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+        })
+        .unwrap_or(0);
+    Some(LspSignatureHelp {
+        signatures,
+        active_signature,
+        active_parameter,
+    })
+}
+
+pub(crate) fn parse_workspace_edit(v: &Value) -> Option<LspWorkspaceEdit> {
+    fn push_edits(
+        by_uri: &mut Vec<(String, Vec<LspTextEdit>)>,
+        uri: String,
+        mut edits: Vec<LspTextEdit>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = by_uri.iter_mut().find(|(u, _)| u == &uri) {
+            existing.append(&mut edits);
+        } else {
+            by_uri.push((uri, edits));
+        }
+    }
+
+    let mut by_uri: Vec<(String, Vec<LspTextEdit>)> = Vec::new();
+    if let Some(doc_changes) = v.get("documentChanges").and_then(Value::as_array) {
+        for entry in doc_changes {
+            if let Some(td) = entry.get("textDocument")
+                && let Some(uri) = td.get("uri").and_then(Value::as_str)
+                && let Some(edits_arr) = entry.get("edits").and_then(Value::as_array)
+            {
+                let edits: Vec<LspTextEdit> =
+                    edits_arr.iter().filter_map(parse_text_edit).collect();
+                push_edits(&mut by_uri, uri.to_string(), edits);
+            }
+        }
+    }
+    if by_uri.is_empty()
+        && let Some(changes_obj) = v.get("changes").and_then(Value::as_object)
+    {
+        for (uri, edits_val) in changes_obj {
+            if let Some(arr) = edits_val.as_array() {
+                let edits: Vec<LspTextEdit> = arr.iter().filter_map(parse_text_edit).collect();
+                push_edits(&mut by_uri, uri.clone(), edits);
+            }
+        }
+    }
+
+    if by_uri.is_empty() {
+        return None;
+    }
+    for (_, edits) in &mut by_uri {
+        sort_text_edits_descending(edits);
+    }
+    Some(LspWorkspaceEdit { changes: by_uri })
+}
+
+pub(crate) fn parse_code_action(v: &Value) -> Option<LspCodeAction> {
+    // Ignore bare `Command` entries without `edit` or resolve payload
+    let title = v.get("title")?.as_str()?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let kind = v.get("kind").and_then(Value::as_str).map(String::from);
+    let is_preferred = v
+        .get("isPreferred")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let edit = v.get("edit").and_then(parse_workspace_edit);
+    let has_data = v.get("data").is_some();
+    if edit.is_none() && !has_data {
+        return None;
+    }
+    let raw_action = if edit.is_none() { Some(v.clone()) } else { None };
+    Some(LspCodeAction {
+        title,
+        kind,
+        is_preferred,
+        edit,
+        raw_action,
+    })
+}
+
+pub(crate) fn parse_prepare_rename(v: &Value) -> Option<LspPrepareRename> {
+    if v.is_null() {
+        return None;
+    }
+    if let Some(range) = v.get("range").and_then(parse_range) {
+        let placeholder = v
+            .get("placeholder")
+            .and_then(Value::as_str)
+            .map(String::from);
+        return Some(LspPrepareRename { range, placeholder });
+    }
+    // Plain `Range` response
+    parse_range(v).map(|range| LspPrepareRename {
+        range,
+        placeholder: None,
+    })
+}
+
+pub(crate) fn parse_document_symbols(v: &Value) -> Vec<LspDocumentSymbol> {
+    fn flatten_hierarchical(
+        items: &[Value],
+        container: Option<&str>,
+        depth: usize,
+        out: &mut Vec<LspDocumentSymbol>,
+    ) {
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = item.get("kind").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let detail = item
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(range) = item.get("range").and_then(parse_range) {
+                let selection_range = item
+                    .get("selectionRange")
+                    .and_then(parse_range)
+                    .unwrap_or(range);
+                out.push(LspDocumentSymbol {
+                    name: name.to_string(),
+                    detail,
+                    kind,
+                    range,
+                    selection_range,
+                    container_name: container.map(String::from),
+                    depth,
+                });
+                if let Some(children) = item.get("children").and_then(Value::as_array) {
+                    flatten_hierarchical(children, Some(name), depth + 1, out);
+                }
+            } else if let Some(loc) = item.get("location")
+                && let Some(range) = loc.get("range").and_then(parse_range)
+            {
+                // Flat `SymbolInformation`
+                let container_name = item
+                    .get("containerName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                out.push(LspDocumentSymbol {
+                    name: name.to_string(),
+                    detail,
+                    kind,
+                    range,
+                    selection_range: range,
+                    container_name,
+                    depth: 0,
+                });
+            }
+        }
+    }
+
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    flatten_hierarchical(arr, None, 0, &mut out);
+    out
 }
 
 pub(crate) fn parse_text_edit(v: &Value) -> Option<LspTextEdit> {

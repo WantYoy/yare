@@ -6,8 +6,9 @@ use std::time::Instant;
 
 use sweeteditor::{Editor, EditorRenderModel, SearchOptions, SearchState, TextChange};
 use yare_lsp::{
-    LspClient, LspCompletionItem, LspDiagnostic, LspFileChangeType, LspFoldingRange, LspHover,
-    LspLocation, LspProgress, LspSemanticToken, LspSeverity, LspTextEdit,
+    LspClient, LspCodeAction, LspCompletionItem, LspDiagnostic, LspDocumentHighlight,
+    LspDocumentSymbol, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint, LspLocation,
+    LspProgress, LspSemanticToken, LspSeverity, LspSignatureHelp, LspTextEdit, LspWorkspaceEdit,
 };
 use yare_plugin::{OpenVsxExtension, OpenVsxExtensionDetails};
 use yare_remote::{
@@ -139,8 +140,58 @@ pub struct PluginFormState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BottomPanelTab {
     Problems,
+    References,
     #[default]
     Terminal,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReferenceEntry {
+    pub path: String,
+    pub is_remote: bool,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Default)]
+pub struct SignatureHelpPopupState {
+    pub open: bool,
+    pub tab_path: String,
+    pub line: usize,
+    pub col: usize,
+    pub help: Option<LspSignatureHelp>,
+}
+
+#[derive(Default)]
+pub struct CodeActionPopupState {
+    pub open: bool,
+    pub tab_path: String,
+    pub line: usize,
+    pub col: usize,
+    pub actions: Vec<LspCodeAction>,
+    pub selected: usize,
+}
+
+#[derive(Default)]
+pub struct RenameModalState {
+    pub open: bool,
+    pub tab_idx: usize,
+    pub scope: Option<LspScope>,
+    pub uri: String,
+    pub line: usize,
+    pub col: usize,
+    pub new_name: String,
+    pub request_focus: bool,
+}
+
+#[derive(Default)]
+pub struct SymbolOutlineState {
+    pub open: bool,
+    pub tab_path: String,
+    pub query: String,
+    pub symbols: Vec<LspDocumentSymbol>,
+    pub selected: usize,
+    pub request_focus: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -342,6 +393,61 @@ pub enum AppEvent {
         version: i32,
         tokens: Vec<LspSemanticToken>,
     },
+    LspInlayHints {
+        scope: LspScope,
+        uri: String,
+        version: i32,
+        hints: Vec<LspInlayHint>,
+    },
+    LspDocumentHighlights {
+        scope: LspScope,
+        uri: String,
+        line: usize,
+        col: usize,
+        highlights: Vec<LspDocumentHighlight>,
+    },
+    LspSignatureHelpResult {
+        tab_path: String,
+        line: usize,
+        col: usize,
+        help: Option<LspSignatureHelp>,
+    },
+    LspCodeActionsResult {
+        tab_path: String,
+        line: usize,
+        col: usize,
+        actions: Vec<LspCodeAction>,
+    },
+    LspWorkspaceEditReady {
+        scope: LspScope,
+        edit: LspWorkspaceEdit,
+        toast: String,
+    },
+    LspPrepareRenameResult {
+        tab_idx: usize,
+        scope: LspScope,
+        uri: String,
+        line: usize,
+        col: usize,
+        placeholder: String,
+    },
+    LspReferencesResult {
+        scope: LspScope,
+        title: String,
+        locations: Vec<LspLocation>,
+        jump_if_single: bool,
+    },
+    LspDocumentSymbolsResult {
+        tab_path: String,
+        symbols: Vec<LspDocumentSymbol>,
+    },
+    LspAdditionalEdits {
+        tab_path: String,
+        edits: Vec<LspTextEdit>,
+    },
+    RemoteWorkspaceEditDone {
+        message: String,
+    },
     // OpenVSX & .vsix dynamic extension loading events
     OpenVsxSearchFinished {
         total_size: u64,
@@ -410,6 +516,8 @@ pub struct EditorTab {
     pub lsp_folding_active: bool,
     pub lsp_diagnostic_result_id: Option<String>,
     pub last_lsp_edit_at: Option<Instant>,
+    pub last_highlight_cursor: Option<(usize, usize)>,
+    pub highlight_pending_since: Option<Instant>,
     pub diagnostics: Vec<LspDiagnostic>,
 }
 

@@ -3,6 +3,7 @@ pub mod connect_modal;
 pub mod editor_view;
 pub mod extension_detail;
 pub mod file_tree;
+pub mod lsp_popups;
 pub mod plugins_panel;
 pub mod problems_panel;
 pub mod quick_run;

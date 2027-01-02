@@ -409,6 +409,40 @@ impl UiTheme {
                 border_color: argb(0xFF, 0xEA, 0x5C, 0x00),
                 ..Default::default()
             },
+            document_highlight_text: RangeEffectStyle {
+                background_color: if self.is_light {
+                    argb(0x28, 0x3A, 0x6B, 0xB8)
+                } else {
+                    argb(0x38, 0x57, 0x7A, 0xA8)
+                },
+                ..Default::default()
+            },
+            document_highlight_read: RangeEffectStyle {
+                background_color: if self.is_light {
+                    argb(0x2E, 0x25, 0x72, 0xC8)
+                } else {
+                    argb(0x40, 0x3B, 0x82, 0xF6)
+                },
+                border_color: if self.is_light {
+                    argb(0x66, 0x25, 0x72, 0xC8)
+                } else {
+                    argb(0x66, 0x60, 0xA5, 0xFA)
+                },
+                ..Default::default()
+            },
+            document_highlight_write: RangeEffectStyle {
+                background_color: if self.is_light {
+                    argb(0x34, 0xC2, 0x6B, 0x1A)
+                } else {
+                    argb(0x48, 0xD9, 0x77, 0x06)
+                },
+                border_color: if self.is_light {
+                    argb(0x88, 0xC2, 0x6B, 0x1A)
+                } else {
+                    argb(0x88, 0xF5, 0x9E, 0x0B)
+                },
+                ..Default::default()
+            },
             bracket_match: RangeEffectStyle {
                 background_color: argb(0x40, 0x00, 0x64, 0x00),
                 border_color: argb(0xCC, 0x88, 0x88, 0x88),

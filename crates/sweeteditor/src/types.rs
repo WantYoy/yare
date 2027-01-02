@@ -783,6 +783,50 @@ pub struct IndentGuide {
     pub end: TextPosition,
 }
 
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InlayType {
+    #[default]
+    Text = 0,
+    Icon = 1,
+    Color = 2,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlayHint {
+    pub inlay_type: InlayType,
+    pub column: u32,
+    pub int_value: i32,
+    pub text: String,
+}
+
+impl InlayHint {
+    pub fn text(column: u32, text: impl Into<String>) -> Self {
+        Self {
+            inlay_type: InlayType::Text,
+            column,
+            int_value: 0,
+            text: text.into(),
+        }
+    }
+}
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DocumentHighlightKind {
+    #[default]
+    Text = 0,
+    Read = 1,
+    Write = 2,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DocumentHighlight {
+    pub column: u32,
+    pub length: u32,
+    pub kind: DocumentHighlightKind,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollMetrics {
     pub scale: f32,

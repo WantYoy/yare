@@ -323,6 +323,26 @@ unsafe extern "C" {
         editor_handle: isize,
         out_size: *mut usize,
     ) -> *const u8;
+    pub fn editor_set_batch_line_inlay_hints(
+        editor_handle: isize,
+        data: *const u8,
+        size: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_clear_inlay_hints(
+        editor_handle: isize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_set_batch_line_document_highlights(
+        editor_handle: isize,
+        data: *const u8,
+        size: usize,
+        out_size: *mut usize,
+    ) -> *const u8;
+    pub fn editor_clear_document_highlights(
+        editor_handle: isize,
+        out_size: *mut usize,
+    ) -> *const u8;
 
     // Code folding, structural guides & bracket matching
     pub fn editor_set_indent_guides(

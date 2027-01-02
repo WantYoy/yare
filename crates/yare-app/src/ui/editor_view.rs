@@ -60,6 +60,19 @@ impl TextMeasurer for EguiTextMeasurer<'_> {
         })
     }
 
+    fn measure_inlay_hint_width(&mut self, text: &str) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let font_id = FontId::monospace((self.font_size * 0.88).max(9.5));
+        self.ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_string(), font_id, Color32::WHITE)
+                .size()
+                .x
+        })
+    }
+
     fn font_metrics(&mut self) -> FontMetrics {
         let row_h = self.row_height();
         let ascent = (row_h * 0.78).max(1.0);
@@ -78,7 +91,16 @@ pub struct EditorViewOutput {
     pub accept_completion: Option<LspCompletionItem>,
     pub request_hover: Option<(usize, usize, bool)>,
     pub request_definition: Option<(usize, usize)>,
+    pub request_references: Option<(usize, usize)>,
+    pub request_implementation: Option<(usize, usize)>,
+    pub request_type_definition: Option<(usize, usize)>,
+    pub request_signature_help: Option<(usize, usize, Option<String>, bool)>,
+    pub dismiss_signature_help: bool,
+    pub request_code_action: Option<(usize, usize)>,
+    pub request_rename: Option<(usize, usize)>,
+    pub request_document_symbols: bool,
     pub request_format: bool,
+    pub canvas_rect: Rect,
     /// Set when the user clicks a choice on the inline multi-highlighter conflict banner.
     /// `Some(Some(grammar_id))` enables that plugin; `Some(None)` disables highlighting for this file type.
     pub select_grammar: Option<Option<String>>,
@@ -108,7 +130,16 @@ pub fn show_editor_view(
         accept_completion: None,
         request_hover: None,
         request_definition: None,
+        request_references: None,
+        request_implementation: None,
+        request_type_definition: None,
+        request_signature_help: None,
+        dismiss_signature_help: false,
+        request_code_action: None,
+        request_rename: None,
+        request_document_symbols: false,
         request_format: false,
+        canvas_rect: Rect::NOTHING,
         select_grammar: None,
     };
 
@@ -342,11 +373,23 @@ pub fn show_editor_view(
                             apply_action_result(&ctx, tab, &res, &mut needs_rebuild);
                             keep_cursor_comfortable = true;
                             let pos = tab.editor.cursor_position();
+                            let line_u = pos.line.max(0) as usize;
+                            let col_u = pos.column.max(0) as usize;
+                            if text == "(" || text == "," {
+                                output.request_signature_help = Some((
+                                    line_u,
+                                    col_u,
+                                    Some(text.clone()),
+                                    text == ",",
+                                ));
+                            } else if text == ")" {
+                                output.dismiss_signature_help = true;
+                            }
                             if lsp_trigger_chars.iter().any(|tc| tc == &text) {
                                 completion.auto_trigger_at = None;
                                 output.request_completion = Some((
-                                    pos.line.max(0) as usize,
-                                    pos.column.max(0) as usize,
+                                    line_u,
+                                    col_u,
                                     Some(text.clone()),
                                     false,
                                 ));
@@ -354,7 +397,6 @@ pub fn show_editor_view(
                                 .chars()
                                 .all(|c| c.is_ascii_alphanumeric() || c == '_')
                             {
-                                let line_u = pos.line.max(0) as usize;
                                 let prefix = extract_identifier_prefix(tab);
                                 let valid_ident = prefix
                                     .chars()
@@ -438,11 +480,25 @@ pub fn show_editor_view(
 
                     if hover.open && key == Key::Escape {
                         hover.open = false;
+                        output.dismiss_signature_help = true;
                         continue;
+                    }
+                    if key == Key::Escape {
+                        output.dismiss_signature_help = true;
                     }
 
                     // LSP keyboard shortcuts (VS Code bindings)
-                    if ctrl && key == Key::Space {
+                    if ctrl && mods.shift && !mods.alt && key == Key::Space {
+                        let pos = tab.editor.cursor_position();
+                        output.request_signature_help = Some((
+                            pos.line.max(0) as usize,
+                            pos.column.max(0) as usize,
+                            None,
+                            false,
+                        ));
+                        continue;
+                    }
+                    if ctrl && !mods.shift && key == Key::Space {
                         completion.auto_trigger_at = None;
                         let pos = tab.editor.cursor_position();
                         output.request_completion = Some((
@@ -453,10 +509,44 @@ pub fn show_editor_view(
                         ));
                         continue;
                     }
-                    if key == Key::F12 && !ctrl && !mods.alt {
+                    if key == Key::F12 && !ctrl && !mods.alt && !mods.shift {
                         let pos = tab.editor.cursor_position();
                         output.request_definition =
                             Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
+                    if key == Key::F12 && mods.shift && !ctrl && !mods.alt {
+                        let pos = tab.editor.cursor_position();
+                        output.request_references =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
+                    if key == Key::F12 && ctrl && !mods.alt && !mods.shift {
+                        let pos = tab.editor.cursor_position();
+                        output.request_implementation =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
+                    if key == Key::F12 && mods.alt && !ctrl && !mods.shift {
+                        let pos = tab.editor.cursor_position();
+                        output.request_type_definition =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
+                    if key == Key::F2 && !ctrl && !mods.alt && !mods.shift {
+                        let pos = tab.editor.cursor_position();
+                        output.request_rename =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
+                    if ctrl && !mods.shift && !mods.alt && key == Key::Period {
+                        let pos = tab.editor.cursor_position();
+                        output.request_code_action =
+                            Some((pos.line.max(0) as usize, pos.column.max(0) as usize));
+                        continue;
+                    }
+                    if ctrl && mods.shift && !mods.alt && key == Key::O {
+                        output.request_document_symbols = true;
                         continue;
                     }
                     if ctrl && !mods.shift && key == Key::K {
@@ -815,6 +905,7 @@ pub fn show_editor_view(
         }
     }
 
+    output.canvas_rect = rect;
     output
 }
 
@@ -915,6 +1006,26 @@ fn paint_render_model(
             }
             let top_y = run.y - ascent;
             let pos = origin + Vec2::new(run.x, top_y);
+
+            if run.run_type == VisualRunType::InlayHint {
+                let margin = run.margin.max(1.5);
+                let pill_w = (run.width - margin * 2.0).max(8.0);
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(pos.x + margin, pos.y + 1.5),
+                    Vec2::new(pill_w, (line_height - 3.0).max(11.0)),
+                );
+                let pill_bg = theme::bg_elevated().gamma_multiply(0.85);
+                text_painter.rect_filled(pill_rect, 3.0, pill_bg);
+                let hint_font = FontId::monospace((font_size * 0.88).max(9.5));
+                text_painter.text(
+                    pill_rect.center(),
+                    Align2::CENTER_CENTER,
+                    &run.text,
+                    hint_font,
+                    theme::text_muted(),
+                );
+                continue;
+            }
 
             if run.run_type == VisualRunType::FoldPlaceholder {
                 let trimmed = run.text.trim();
@@ -2019,6 +2130,8 @@ mod tests {
             lsp_folding_active: false,
             lsp_diagnostic_result_id: None,
             last_lsp_edit_at: None,
+            last_highlight_cursor: None,
+            highlight_pending_since: None,
             diagnostics: Vec::new(),
         }
     }
@@ -2444,7 +2557,9 @@ mod tests {
                     filter_text: "print!".to_string(),
                     sort_text: "0".to_string(),
                     text_edit: None,
+                    additional_text_edits: Vec::new(),
                     is_snippet: false,
+                    raw_item: None,
                 },
                 LspCompletionItem {
                     label: "println!".to_string(),
@@ -2455,7 +2570,9 @@ mod tests {
                     filter_text: "println!".to_string(),
                     sort_text: "1".to_string(),
                     text_edit: None,
+                    additional_text_edits: Vec::new(),
                     is_snippet: false,
+                    raw_item: None,
                 },
             ],
             selected: 0,

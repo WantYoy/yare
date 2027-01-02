@@ -7,10 +7,13 @@ pub use client::LspClient;
 pub use framing::{LspFrameDecoder, encode_lsp_message};
 pub use transport::LspTransport;
 pub use types::{
-    LspCompletionItem, LspContentChange, LspDiagnostic, LspDiagnosticRelated,
-    LspDocumentDiagnosticReport, LspEvent, LspFileChangeType, LspFoldingRange, LspHover,
-    LspLocation, LspPosition, LspProgress, LspProgressKind, LspRange, LspSemanticToken,
-    LspSemanticTokensLegend, LspSeverity, LspTextDocumentSyncKind, LspTextEdit,
+    LspCodeAction, LspCompletionItem, LspContentChange, LspDiagnostic, LspDiagnosticRelated,
+    LspDocumentDiagnosticReport, LspDocumentHighlight, LspDocumentHighlightKind,
+    LspDocumentSymbol, LspEvent, LspFileChangeType, LspFoldingRange, LspHover, LspInlayHint,
+    LspInlayHintKind, LspLocation, LspParameterInfo, LspParameterLabel, LspPosition,
+    LspPrepareRename, LspProgress, LspProgressKind, LspRange, LspSemanticToken,
+    LspSemanticTokensLegend, LspSeverity, LspSignatureHelp, LspSignatureInfo,
+    LspTextDocumentSyncKind, LspTextEdit, LspWorkspaceEdit, apply_text_edits_to_string,
     decode_semantic_tokens, path_to_uri, strip_snippet_placeholders, uri_to_path,
 };
 
@@ -45,6 +48,31 @@ mod tests {
         assert_eq!(
             strip_snippet_placeholders("fn ${1:name}($2) -> ${3|Result,Option|} {$0}"),
             "fn name() -> Result {}"
+        );
+    }
+
+    #[test]
+    fn apply_text_edits_to_string_handles_utf16_cjk_and_multi_edits() {
+        let src = "let 你好 = 1;\nlet count = 你好 + 2;\n";
+        let edits = vec![
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition { line: 0, character: 4 },
+                    end: LspPosition { line: 0, character: 6 },
+                },
+                new_text: "value".into(),
+            },
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition { line: 1, character: 12 },
+                    end: LspPosition { line: 1, character: 14 },
+                },
+                new_text: "value".into(),
+            },
+        ];
+        assert_eq!(
+            apply_text_edits_to_string(src, &edits),
+            "let value = 1;\nlet count = value + 2;\n"
         );
     }
 
@@ -105,9 +133,24 @@ mod tests {
                                                 "change": 2,
                                                 "save": { "includeText": false }
                                             },
-                                            "completionProvider": { "triggerCharacters": [".", ":"] },
+                                            "completionProvider": {
+                                                "triggerCharacters": [".", ":"],
+                                                "resolveProvider": true
+                                            },
                                             "hoverProvider": true,
+                                            "signatureHelpProvider": {
+                                                "triggerCharacters": ["(", ","],
+                                                "retriggerCharacters": [","]
+                                            },
                                             "definitionProvider": true,
+                                            "implementationProvider": true,
+                                            "typeDefinitionProvider": true,
+                                            "referencesProvider": true,
+                                            "documentHighlightProvider": true,
+                                            "documentSymbolProvider": true,
+                                            "inlayHintProvider": true,
+                                            "codeActionProvider": { "resolveProvider": true },
+                                            "renameProvider": { "prepareProvider": true },
                                             "documentFormattingProvider": true,
                                             "documentRangeFormattingProvider": true,
                                             "foldingRangeProvider": true,
@@ -398,6 +441,202 @@ mod tests {
                                 }),
                             );
                         }
+                        "completionItem/resolve" => {
+                            let mut item = msg["params"].clone();
+                            item["additionalTextEdits"] = json!([{
+                                "range": {
+                                    "start": { "line": 0, "character": 0 },
+                                    "end": { "line": 0, "character": 0 }
+                                },
+                                "newText": "use std::collections::HashMap;\n"
+                            }]);
+                            send(
+                                &server_out_tx,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": item }),
+                            );
+                        }
+                        "textDocument/inlayHint" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [
+                                        {
+                                            "position": { "line": 0, "character": 9 },
+                                            "label": ": i32",
+                                            "kind": 1
+                                        },
+                                        {
+                                            "position": { "line": 1, "character": 6 },
+                                            "label": [{ "value": "name" }, { "value": ": " }],
+                                            "kind": 2,
+                                            "paddingRight": true
+                                        }
+                                    ]
+                                }),
+                            );
+                        }
+                        "textDocument/documentHighlight" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [
+                                        {
+                                            "range": {
+                                                "start": { "line": 0, "character": 4 },
+                                                "end": { "line": 0, "character": 9 }
+                                            },
+                                            "kind": 3
+                                        },
+                                        {
+                                            "range": {
+                                                "start": { "line": 2, "character": 8 },
+                                                "end": { "line": 2, "character": 13 }
+                                            },
+                                            "kind": 2
+                                        }
+                                    ]
+                                }),
+                            );
+                        }
+                        "textDocument/signatureHelp" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "signatures": [{
+                                            "label": "fn greet(name: &str, count: usize)",
+                                            "parameters": [
+                                                { "label": [9, 19], "documentation": "Recipient name" },
+                                                { "label": [21, 33], "documentation": "Repeat count" }
+                                            ]
+                                        }],
+                                        "activeSignature": 0,
+                                        "activeParameter": 1
+                                    }
+                                }),
+                            );
+                        }
+                        "textDocument/references" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [
+                                        {
+                                            "uri": "file:///workspace/main.rs",
+                                            "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 9 } }
+                                        },
+                                        {
+                                            "uri": "file:///workspace/lib.rs",
+                                            "range": { "start": { "line": 3, "character": 2 }, "end": { "line": 3, "character": 7 } }
+                                        }
+                                    ]
+                                }),
+                            );
+                        }
+                        "textDocument/implementation" | "textDocument/typeDefinition" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "uri": "file:///workspace/impl.rs",
+                                        "range": { "start": { "line": 5, "character": 0 }, "end": { "line": 5, "character": 10 } }
+                                    }]
+                                }),
+                            );
+                        }
+                        "textDocument/documentSymbol" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "name": "App",
+                                        "kind": 23,
+                                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 10, "character": 1 } },
+                                        "selectionRange": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 10 } },
+                                        "children": [{
+                                            "name": "run",
+                                            "kind": 6,
+                                            "range": { "start": { "line": 2, "character": 4 }, "end": { "line": 5, "character": 5 } },
+                                            "selectionRange": { "start": { "line": 2, "character": 7 }, "end": { "line": 2, "character": 10 } }
+                                        }]
+                                    }]
+                                }),
+                            );
+                        }
+                        "textDocument/codeAction" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "title": "Import std::io::Result",
+                                        "kind": "quickfix",
+                                        "isPreferred": true,
+                                        "data": { "fixId": 1 }
+                                    }]
+                                }),
+                            );
+                        }
+                        "codeAction/resolve" => {
+                            let mut act = msg["params"].clone();
+                            act["edit"] = json!({
+                                "changes": {
+                                    "file:///workspace/main.rs": [{
+                                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                                        "newText": "use std::io::Result;\n"
+                                    }]
+                                }
+                            });
+                            send(
+                                &server_out_tx,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": act }),
+                            );
+                        }
+                        "textDocument/prepareRename" => {
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 9 } },
+                                        "placeholder": "hello"
+                                    }
+                                }),
+                            );
+                        }
+                        "textDocument/rename" => {
+                            let new_name = msg["params"]["newName"].as_str().unwrap();
+                            send(
+                                &server_out_tx,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "documentChanges": [{
+                                            "textDocument": { "uri": "file:///workspace/main.rs", "version": 2 },
+                                            "edits": [{
+                                                "range": { "start": { "line": 0, "character": 4 }, "end": { "line": 0, "character": 9 } },
+                                                "newText": new_name
+                                            }]
+                                        }]
+                                    }
+                                }),
+                            );
+                        }
                         "shutdown" => {
                             send(
                                 &server_out_tx,
@@ -555,13 +794,122 @@ mod tests {
         assert_eq!(range_edits.len(), 1);
         assert_eq!(range_edits[0].new_text, "let x = 1;");
 
-        // Completion (including snippet placeholder stripping)
+        // Completion (including snippet placeholder stripping & lazy completionItem/resolve auto-import)
         let items = client
             .completion("file:///workspace/main.rs", 0, 4, None)
             .await
             .unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].insert_text, "println!(\"msg\")");
+        assert!(client.supports_completion_resolve());
+        let resolved_item = client
+            .resolve_completion_item(items[0].raw_item.as_ref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resolved_item.additional_text_edits.len(), 1);
+        assert!(resolved_item.additional_text_edits[0].new_text.contains("HashMap"));
+
+        // Inlay hints (`textDocument/inlayHint`)
+        assert!(client.supports_inlay_hint());
+        let hints = client
+            .inlay_hints(
+                "file:///workspace/main.rs",
+                LspRange {
+                    start: LspPosition { line: 0, character: 0 },
+                    end: LspPosition { line: 10, character: 0 },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].label, ": i32");
+        assert_eq!(hints[1].label, "name: ");
+        assert!(hints[1].padding_right);
+
+        // Document highlights (`textDocument/documentHighlight`)
+        assert!(client.supports_document_highlight());
+        let dhs = client
+            .document_highlights("file:///workspace/main.rs", 0, 5)
+            .await
+            .unwrap();
+        assert_eq!(dhs.len(), 2);
+        assert_eq!(dhs[0].kind, LspDocumentHighlightKind::Write);
+        assert_eq!(dhs[1].kind, LspDocumentHighlightKind::Read);
+
+        // Signature help (`textDocument/signatureHelp`)
+        assert!(client.supports_signature_help());
+        let sig = client
+            .signature_help("file:///workspace/main.rs", 0, 15, Some(","), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig.active_parameter, 1);
+        assert_eq!(sig.signatures[0].parameters.len(), 2);
+
+        // References, Implementation & Type Definition
+        let refs = client
+            .references("file:///workspace/main.rs", 0, 5, true)
+            .await
+            .unwrap();
+        assert_eq!(refs.len(), 2);
+        let impls = client
+            .goto_implementation("file:///workspace/main.rs", 0, 5)
+            .await
+            .unwrap();
+        assert_eq!(impls[0].uri, "file:///workspace/impl.rs");
+        let tdefs = client
+            .goto_type_definition("file:///workspace/main.rs", 0, 5)
+            .await
+            .unwrap();
+        assert_eq!(tdefs[0].uri, "file:///workspace/impl.rs");
+
+        // Document symbols (`textDocument/documentSymbol` hierarchical flattening)
+        let syms = client
+            .document_symbols("file:///workspace/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].name, "App");
+        assert_eq!(syms[0].depth, 0);
+        assert_eq!(syms[1].name, "run");
+        assert_eq!(syms[1].depth, 1);
+        assert_eq!(syms[1].container_name.as_deref(), Some("App"));
+
+        // Code actions + lazy `codeAction/resolve`
+        let actions = client
+            .code_actions(
+                "file:///workspace/main.rs",
+                LspRange {
+                    start: LspPosition { line: 0, character: 4 },
+                    end: LspPosition { line: 0, character: 9 },
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].is_preferred);
+        let resolved_act = client
+            .resolve_code_action(actions[0].raw_action.as_ref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resolved_act.edit.is_some());
+
+        // Prepare rename + workspace rename
+        let prep = client
+            .prepare_rename("file:///workspace/main.rs", 0, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep.placeholder.as_deref(), Some("hello"));
+        let rename_edit = client
+            .rename("file:///workspace/main.rs", 0, 5, "greeting")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rename_edit.changes.len(), 1);
+        assert_eq!(rename_edit.changes[0].1[0].new_text, "greeting");
 
         // Hover
         let hover = client

@@ -339,6 +339,39 @@ pub fn encode_set_batch_line_spans(layer: SpanLayer, entries: &[(u32, Vec<StyleS
     w.into_bytes()
 }
 
+pub fn encode_set_batch_line_inlay_hints(entries: &[(u32, Vec<InlayHint>)]) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4 + entries.len() * 32);
+    w.write_u32(entries.len() as u32);
+    for (line, hints) in entries {
+        w.write_u32(*line);
+        w.write_u32(hints.len() as u32);
+        for h in hints {
+            w.write_i32(h.inlay_type as i32);
+            w.write_u32(h.column);
+            w.write_i32(h.int_value);
+            w.write_utf8(&h.text);
+        }
+    }
+    w.into_bytes()
+}
+
+pub fn encode_set_batch_line_document_highlights(
+    entries: &[(u32, Vec<DocumentHighlight>)],
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4 + entries.len() * 24);
+    w.write_u32(entries.len() as u32);
+    for (line, highlights) in entries {
+        w.write_u32(*line);
+        w.write_u32(highlights.len() as u32);
+        for h in highlights {
+            w.write_u32(h.column);
+            w.write_u32(h.length);
+            w.write_i32(h.kind as i32);
+        }
+    }
+    w.into_bytes()
+}
+
 pub fn encode_search_request(pattern: &str, opts: &SearchOptions) -> Vec<u8> {
     let mut w = Writer::with_capacity(24 + pattern.len());
     w.write_utf8(pattern);
